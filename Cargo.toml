@@ -1,6 +1,6 @@
 [package]
 name = "elementa-rl"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Syntren"]
 description = "1-to-1 physics-based elemental bending Deep RL (PPO) combat simulation in pure Rust — Winter (Water), Everest (Earth), Fenix (Fire), Avian (Air), and Aaizen (Avatar)."

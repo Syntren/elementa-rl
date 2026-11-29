@@ -25,9 +25,9 @@ enum Commands {
     /// Launch the interactive GUI arena & live training dashboard
     Gui,
 
-    /// Run headless multi-core PPO training at maximum speed
+    /// Run headless multi-core PPO training at maximum speed (auto-resumes existing checkpoints!)
     Train {
-        /// Total environment steps to simulate across parallel arenas
+        /// Additional environment steps to train in THIS run (added on top of loaded steps)
         #[arg(long, default_value_t = 500_000)]
         steps: u64,
 
@@ -39,9 +39,17 @@ enum Commands {
         #[arg(long, default_value_t = 512)]
         horizon: usize,
 
-        /// Output directory for trained neural network checkpoints
+        /// Directory for reading/saving trained neural network checkpoints
         #[arg(long, default_value = "models")]
         save: PathBuf,
+
+        /// Auto-save checkpoints every N additional steps (0 = only save at the end)
+        #[arg(long, default_value_t = 100_000)]
+        save_every: u64,
+
+        /// Start from freshly initialized neural networks instead of auto-resuming from --save
+        #[arg(long, default_value_t = false)]
+        fresh: bool,
     },
 
     /// Run the exact video tournament (Bo3 Groups -> Bo5 Grand Final -> Bo7 Grand Grand Final vs Aaizen)
@@ -71,33 +79,64 @@ fn main() {
             envs,
             horizon,
             save,
+            save_every,
+            fresh,
         } => {
             let mut pool = BrainPool::new();
-            if let Some(load_dir) = cli.load {
-                match pool.load_dir(&load_dir) {
-                    Ok(n) => println!("Loaded {} existing brains from {}", n, load_dir.display()),
-                    Err(e) => eprintln!("Warning loading checkpoints: {}", e),
+
+            if !fresh {
+                let load_src = cli.load.unwrap_or_else(|| save.clone());
+                match pool.load_dir(&load_src) {
+                    Ok(n) if n > 0 => println!(
+                        "Auto-resumed {} existing brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        n,
+                        load_src.display(),
+                        pool.total_env_steps,
+                        pool.simulated_hours()
+                    ),
+                    Ok(_) => println!(
+                        "No existing checkpoints in {} — starting fresh neural networks.",
+                        load_src.display()
+                    ),
+                    Err(e) => eprintln!("Warning loading checkpoints from {}: {} (starting fresh)", load_src.display(), e),
                 }
+            } else {
+                println!("--fresh flag set: starting from newly initialized neural networks.");
             }
 
+            let start_steps = pool.total_env_steps;
+            let target_steps = start_steps.saturating_add(steps);
+            let mut next_autosave = if save_every > 0 {
+                start_steps.saturating_add(save_every)
+            } else {
+                u64::MAX
+            };
+
             println!(
-                "Starting headless multi-core PPO training: target={} steps | envs={} | horizon={}",
-                steps, envs, horizon
+                "Starting headless multi-core PPO training: +{} steps (target={} total) | envs={} | horizon={} | save={}",
+                steps,
+                target_steps,
+                envs,
+                horizon,
+                save.display()
             );
             let start = Instant::now();
             let mut iter = 0u64;
 
-            while pool.total_env_steps < steps {
+            while pool.total_env_steps < target_steps {
                 iter += 1;
                 let metrics = pool.train_iteration(envs, horizon);
-                if iter % 5 == 0 || pool.total_env_steps >= steps {
+                let run_steps = pool.total_env_steps.saturating_sub(start_steps);
+
+                if iter % 5 == 0 || pool.total_env_steps >= target_steps {
                     let secs = start.elapsed().as_secs_f32().max(0.001);
-                    let sps = pool.total_env_steps as f32 / secs;
+                    let sps = run_steps as f32 / secs;
                     println!(
-                        "[Iter {:4}] Steps: {:>8}/{} ({:.0} steps/s | {:.2}h eq.) | Ep: {:>5} | Loss(P/V): {:.4}/{:.4} | Ent: {:.3}",
+                        "[Iter {:4}] Run: +{:>8}/{} | Total: {:>9} ({:.0} steps/s | {:.2}h eq.) | Ep: {:>5} | Loss(P/V): {:.4}/{:.4} | Ent: {:.3}",
                         iter,
-                        pool.total_env_steps,
+                        run_steps,
                         steps,
+                        pool.total_env_steps,
                         sps,
                         pool.simulated_hours(),
                         pool.total_episodes,
@@ -106,13 +145,22 @@ fn main() {
                         metrics.entropy
                     );
                 }
+
+                if pool.total_env_steps >= next_autosave && pool.total_env_steps < target_steps {
+                    if let Err(e) = pool.save_dir(&save) {
+                        eprintln!("Auto-save warning: {}", e);
+                    } else {
+                        println!("  [Auto-saved checkpoints to {}/ at {} total steps]", save.display(), pool.total_env_steps);
+                    }
+                    next_autosave = pool.total_env_steps.saturating_add(save_every);
+                }
             }
 
             if let Err(e) = pool.save_dir(&save) {
                 eprintln!("Failed to save models: {}", e);
                 std::process::exit(1);
             }
-            println!("\nSaved all 5 trained brains to {}/", save.display());
+            println!("\nSaved all 5 trained brains to {}/ (total {} steps / {:.2}h eq.)", save.display(), pool.total_env_steps, pool.simulated_hours());
             for e in Element::ALL {
                 let st = &pool.stats[e.index()];
                 println!(

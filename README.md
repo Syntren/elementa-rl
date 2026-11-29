@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.2.0</h1>
+<h1 align="center">ElementaRL v0.2.1</h1>
 
 <p align="center">
   <b>1-to-1 Physics-Based Elemental Bending Deep RL Arena in Pure Rust</b><br/>
@@ -68,11 +68,24 @@ cargo run --release
 cargo run --release -- --load models/
 ```
 
-### Accelerated Headless Training (CLI)
+### Accelerated Headless Training (CLI — Auto-Resumes!)
+
+`train` automatically loads existing checkpoints from `--save` and adds `--steps` more steps on top (with automatic periodic saving every `100,000` steps). Pass `--fresh` to reset weights.
 
 ```bash
+# Run 1: trains 0 -> 500,000 steps
 cargo run --release -- train --steps 500000 --envs 16 --horizon 512 --save models/
+
+# Run 2: auto-resumes and trains 500,000 -> 1,000,000 steps!
+cargo run --release -- train --steps 500000 --envs 16 --horizon 512 --save models/
+
+# Start completely from scratch:
+cargo run --release -- train --steps 500000 --save models/ --fresh
 ```
+
+### Train on Google Colab
+
+Open `notebooks/ElementaRL_Colab_Trainer.ipynb` in Google Colab to install Rust, compile headless (`--no-default-features`), train with auto-save to Google Drive, plot reward/win-rate curves, and download `models/*.json` for your local GUI.
 
 ### Run Championship Tournament (CLI)
 
