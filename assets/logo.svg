@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1a1f36"/>
+      <stop offset="100%" stop-color="#0b0e1a"/>
+    </radialGradient>
+    <linearGradient id="avatarGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00e5ff"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e040fb"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="48" fill="url(#bg)"/>
+  <circle cx="128" cy="128" r="96" fill="none" stroke="#2d3559" stroke-width="3" stroke-dasharray="8 6"/>
+  <!-- Fire (Top-Left) -->
+  <circle cx="76" cy="76" r="32" fill="#ff5722" fill-opacity="0.22" stroke="#ff7043" stroke-width="3"/>
+  <path d="M76 54 C84 68 92 74 88 86 C85 93 79 97 76 97 C71 97 64 91 65 82 C66 74 72 68 76 54 Z" fill="#ff7043"/>
+  <!-- Water (Top-Right) -->
+  <circle cx="180" cy="76" r="32" fill="#0288d1" fill-opacity="0.22" stroke="#4fc3f7" stroke-width="3"/>
+  <path d="M180 54 C190 70 194 78 194 84 A14 14 0 0 1 166 84 C166 78 170 70 180 54 Z" fill="#4fc3f7"/>
+  <!-- Earth (Bottom-Left) -->
+  <circle cx="76" cy="180" r="32" fill="#6d4c41" fill-opacity="0.28" stroke="#a1887f" stroke-width="3"/>
+  <polygon points="76,158 96,194 56,194" fill="#a1887f"/>
+  <!-- Air (Bottom-Right) -->
+  <circle cx="180" cy="180" r="32" fill="#80deea" fill-opacity="0.20" stroke="#e0f7fa" stroke-width="3"/>
+  <path d="M162 174 Q180 162 194 172 M160 184 Q180 176 198 184 M166 194 Q180 188 192 194" fill="none" stroke="#e0f7fa" stroke-width="4" stroke-linecap="round"/>
+  <!-- Center Avatar Neural Core -->
+  <circle cx="128" cy="128" r="28" fill="#0d1326" stroke="url(#avatarGlow)" stroke-width="4"/>
+  <circle cx="128" cy="128" r="10" fill="url(#avatarGlow)"/>
+  <line x1="98" y1="98" x2="108" y2="108" stroke="#ff7043" stroke-width="2.5"/>
+  <line x1="158" y1="98" x2="148" y2="108" stroke="#4fc3f7" stroke-width="2.5"/>
+  <line x1="98" y1="158" x2="108" y2="148" stroke="#a1887f" stroke-width="2.5"/>
+  <line x1="158" y1="158" x2="148" y2="148" stroke="#e0f7fa" stroke-width="2.5"/>
+</svg>

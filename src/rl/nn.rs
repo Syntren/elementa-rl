@@ -1,0 +1,409 @@
+use crate::sim::{Action, OBS_DIM};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+pub const HIDDEN_1: usize = 128;
+pub const HIDDEN_2: usize = 128;
+pub const ACTION_HEADS: [usize; 4] = [3, 2, 8, 5]; // move(3), jump(2), aim(8), ability(5)
+pub const TOTAL_LOGITS: usize = 3 + 2 + 8 + 5; // 18
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyProbs {
+    pub move_probs: [f32; 3],
+    pub jump_probs: [f32; 2],
+    pub aim_probs: [f32; 8],
+    pub ability_probs: [f32; 5],
+    pub value: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearLayer {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    /// Row-major weights: `out_dim * in_dim`
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+impl LinearLayer {
+    pub fn new_xavier(in_dim: usize, out_dim: usize, gain: f32, rng: &mut impl Rng) -> Self {
+        let limit = gain * (6.0 / (in_dim + out_dim) as f32).sqrt();
+        let mut w = Vec::with_capacity(in_dim * out_dim);
+        for _ in 0..(in_dim * out_dim) {
+            w.push(rng.gen_range(-limit..limit));
+        }
+        Self {
+            in_dim,
+            out_dim,
+            w,
+            b: vec![0.0; out_dim],
+        }
+    }
+
+    #[inline]
+    pub fn forward(&self, x: &[f32], out: &mut [f32]) {
+        for o in 0..self.out_dim {
+            let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
+            let mut sum = self.b[o];
+            for i in 0..self.in_dim {
+                sum += row[i] * x[i];
+            }
+            out[o] = sum;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LayerGrads {
+    pub dw: Vec<f32>,
+    pub db: Vec<f32>,
+}
+
+impl LayerGrads {
+    pub fn zeros(layer: &LinearLayer) -> Self {
+        Self {
+            dw: vec![0.0; layer.w.len()],
+            db: vec![0.0; layer.b.len()],
+        }
+    }
+
+    pub fn zero_out(&mut self) {
+        self.dw.fill(0.0);
+        self.db.fill(0.0);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdamLayerState {
+    pub mw: Vec<f32>,
+    pub vw: Vec<f32>,
+    pub mb: Vec<f32>,
+    pub vb: Vec<f32>,
+}
+
+impl AdamLayerState {
+    pub fn zeros(layer: &LinearLayer) -> Self {
+        Self {
+            mw: vec![0.0; layer.w.len()],
+            vw: vec![0.0; layer.w.len()],
+            mb: vec![0.0; layer.b.len()],
+            vb: vec![0.0; layer.b.len()],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NetGrads {
+    pub fc1: LayerGrads,
+    pub fc2: LayerGrads,
+    pub actor: LayerGrads,
+    pub critic: LayerGrads,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdamState {
+    pub step: u64,
+    pub fc1: AdamLayerState,
+    pub fc2: AdamLayerState,
+    pub actor: AdamLayerState,
+    pub critic: AdamLayerState,
+}
+
+/// Pure-Rust Actor-Critic MLP with exact analytical backpropagation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorCriticNet {
+    pub fc1: LinearLayer,
+    pub fc2: LinearLayer,
+    pub actor: LinearLayer,
+    pub critic: LinearLayer,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardCache {
+    pub h1: [f32; HIDDEN_1],
+    pub h2: [f32; HIDDEN_2],
+    pub logits: [f32; TOTAL_LOGITS],
+    pub value: f32,
+}
+
+impl ActorCriticNet {
+    pub fn new(rng: &mut impl Rng) -> Self {
+        Self {
+            fc1: LinearLayer::new_xavier(OBS_DIM, HIDDEN_1, 1.414, rng),
+            fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, rng),
+            actor: LinearLayer::new_xavier(HIDDEN_2, TOTAL_LOGITS, 0.1, rng),
+            critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, rng),
+        }
+    }
+
+    pub fn new_grads(&self) -> NetGrads {
+        NetGrads {
+            fc1: LayerGrads::zeros(&self.fc1),
+            fc2: LayerGrads::zeros(&self.fc2),
+            actor: LayerGrads::zeros(&self.actor),
+            critic: LayerGrads::zeros(&self.critic),
+        }
+    }
+
+    pub fn new_adam(&self) -> AdamState {
+        AdamState {
+            step: 0,
+            fc1: AdamLayerState::zeros(&self.fc1),
+            fc2: AdamLayerState::zeros(&self.fc2),
+            actor: AdamLayerState::zeros(&self.actor),
+            critic: AdamLayerState::zeros(&self.critic),
+        }
+    }
+
+    pub fn forward(&self, obs: &[f32; OBS_DIM]) -> ForwardCache {
+        let mut h1 = [0.0f32; HIDDEN_1];
+        self.fc1.forward(obs, &mut h1);
+        for v in &mut h1 {
+            *v = v.tanh();
+        }
+
+        let mut h2 = [0.0f32; HIDDEN_2];
+        self.fc2.forward(&h1, &mut h2);
+        for v in &mut h2 {
+            *v = v.tanh();
+        }
+
+        let mut logits = [0.0f32; TOTAL_LOGITS];
+        self.actor.forward(&h2, &mut logits);
+
+        let mut val = [0.0f32; 1];
+        self.critic.forward(&h2, &mut val);
+
+        ForwardCache {
+            h1,
+            h2,
+            logits,
+            value: val[0],
+        }
+    }
+
+    /// Sample a factored action from the policy and return `(action, log_prob, value)`.
+    pub fn sample_action(&self, obs: &[f32; OBS_DIM], rng: &mut impl Rng) -> (Action, f32, f32) {
+        let cache = self.forward(obs);
+        let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
+        let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
+        let (a, lp2) = sample_categorical(&cache.logits[5..13], rng);
+        let (ab, lp3) = sample_categorical(&cache.logits[13..18], rng);
+
+        (
+            Action {
+                move_dir: m,
+                jump: j,
+                aim: a,
+                ability: ab,
+            },
+            lp0 + lp1 + lp2 + lp3,
+            cache.value,
+        )
+    }
+
+    /// Deterministic argmax action for evaluation/tournaments (with optional tiny exploration).
+    pub fn act_greedy(&self, obs: &[f32; OBS_DIM]) -> (Action, PolicyProbs) {
+        let probs = self.action_probs(obs);
+        let act = Action {
+            move_dir: argmax(&probs.move_probs),
+            jump: argmax(&probs.jump_probs),
+            aim: argmax(&probs.aim_probs),
+            ability: argmax(&probs.ability_probs),
+        };
+        (act, probs)
+    }
+
+    pub fn action_probs(&self, obs: &[f32; OBS_DIM]) -> PolicyProbs {
+        let cache = self.forward(obs);
+        let mut p = PolicyProbs {
+            value: cache.value,
+            ..Default::default()
+        };
+        softmax_into(&cache.logits[0..3], &mut p.move_probs);
+        softmax_into(&cache.logits[3..5], &mut p.jump_probs);
+        softmax_into(&cache.logits[5..13], &mut p.aim_probs);
+        softmax_into(&cache.logits[13..18], &mut p.ability_probs);
+        p
+    }
+
+    /// Evaluate log-prob, entropy, and value for a given `(obs, action)` and backprop gradients
+    /// into `grads` given `d_logits` and `d_value`.
+    pub fn backward(
+        &self,
+        obs: &[f32; OBS_DIM],
+        cache: &ForwardCache,
+        d_logits: &[f32; TOTAL_LOGITS],
+        d_value: f32,
+        grads: &mut NetGrads,
+    ) {
+        let mut dh2 = [0.0f32; HIDDEN_2];
+
+        // Actor head backprop
+        for o in 0..TOTAL_LOGITS {
+            let g = d_logits[o];
+            grads.actor.db[o] += g;
+            let row_start = o * HIDDEN_2;
+            for i in 0..HIDDEN_2 {
+                grads.actor.dw[row_start + i] += g * cache.h2[i];
+                dh2[i] += self.actor.w[row_start + i] * g;
+            }
+        }
+
+        // Critic head backprop
+        grads.critic.db[0] += d_value;
+        for i in 0..HIDDEN_2 {
+            grads.critic.dw[i] += d_value * cache.h2[i];
+            dh2[i] += self.critic.w[i] * d_value;
+        }
+
+        // Tanh derivative on h2
+        for i in 0..HIDDEN_2 {
+            dh2[i] *= 1.0 - cache.h2[i] * cache.h2[i];
+        }
+
+        // fc2 backprop
+        let mut dh1 = [0.0f32; HIDDEN_1];
+        for o in 0..HIDDEN_2 {
+            let g = dh2[o];
+            grads.fc2.db[o] += g;
+            let row_start = o * HIDDEN_1;
+            for i in 0..HIDDEN_1 {
+                grads.fc2.dw[row_start + i] += g * cache.h1[i];
+                dh1[i] += self.fc2.w[row_start + i] * g;
+            }
+        }
+
+        // Tanh derivative on h1
+        for i in 0..HIDDEN_1 {
+            dh1[i] *= 1.0 - cache.h1[i] * cache.h1[i];
+        }
+
+        // fc1 backprop
+        for o in 0..HIDDEN_1 {
+            let g = dh1[o];
+            grads.fc1.db[o] += g;
+            let row_start = o * OBS_DIM;
+            for i in 0..OBS_DIM {
+                grads.fc1.dw[row_start + i] += g * obs[i];
+            }
+        }
+    }
+
+    /// Global L2 gradient norm clipping + Adam parameter update.
+    pub fn adam_step(&mut self, grads: &mut NetGrads, adam: &mut AdamState, lr: f32, max_grad_norm: f32) {
+        let mut norm_sq = 0.0f32;
+        for g in [
+            &grads.fc1.dw,
+            &grads.fc1.db,
+            &grads.fc2.dw,
+            &grads.fc2.db,
+            &grads.actor.dw,
+            &grads.actor.db,
+            &grads.critic.dw,
+            &grads.critic.db,
+        ] {
+            for &v in g {
+                norm_sq += v * v;
+            }
+        }
+        let norm = norm_sq.sqrt();
+        let scale = if norm > max_grad_norm && norm > 1e-8 {
+            max_grad_norm / norm
+        } else {
+            1.0
+        };
+
+        adam.step += 1;
+        let t = adam.step as f32;
+        let beta1 = 0.9f32;
+        let beta2 = 0.999f32;
+        let eps = 1e-8f32;
+        let bc1 = 1.0 - beta1.powf(t);
+        let bc2 = 1.0 - beta2.powf(t);
+
+        apply_adam(&mut self.fc1, &grads.fc1, &mut adam.fc1, lr, scale, beta1, beta2, eps, bc1, bc2);
+        apply_adam(&mut self.fc2, &grads.fc2, &mut adam.fc2, lr, scale, beta1, beta2, eps, bc1, bc2);
+        apply_adam(&mut self.actor, &grads.actor, &mut adam.actor, lr, scale, beta1, beta2, eps, bc1, bc2);
+        apply_adam(&mut self.critic, &grads.critic, &mut adam.critic, lr, scale, beta1, beta2, eps, bc1, bc2);
+
+        grads.fc1.zero_out();
+        grads.fc2.zero_out();
+        grads.actor.zero_out();
+        grads.critic.zero_out();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_adam(
+    layer: &mut LinearLayer,
+    grad: &LayerGrads,
+    state: &mut AdamLayerState,
+    lr: f32,
+    scale: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1: f32,
+    bc2: f32,
+) {
+    for i in 0..layer.w.len() {
+        let g = grad.dw[i] * scale;
+        state.mw[i] = beta1 * state.mw[i] + (1.0 - beta1) * g;
+        state.vw[i] = beta2 * state.vw[i] + (1.0 - beta2) * g * g;
+        let m_hat = state.mw[i] / bc1;
+        let v_hat = state.vw[i] / bc2;
+        layer.w[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+    }
+    for i in 0..layer.b.len() {
+        let g = grad.db[i] * scale;
+        state.mb[i] = beta1 * state.mb[i] + (1.0 - beta1) * g;
+        state.vb[i] = beta2 * state.vb[i] + (1.0 - beta2) * g * g;
+        let m_hat = state.mb[i] / bc1;
+        let v_hat = state.vb[i] / bc2;
+        layer.b[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+    }
+}
+
+pub fn softmax_into(logits: &[f32], out: &mut [f32]) {
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for (i, &l) in logits.iter().enumerate() {
+        let e = (l - max_l).exp();
+        out[i] = e;
+        sum += e;
+    }
+    let inv = 1.0 / sum.max(1e-12);
+    for v in out.iter_mut() {
+        *v *= inv;
+    }
+}
+
+fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
+    let mut probs = [0.0f32; 8];
+    let n = logits.len();
+    softmax_into(logits, &mut probs[..n]);
+    let mut r: f32 = rng.gen();
+    let mut chosen = n - 1;
+    for i in 0..n {
+        r -= probs[i];
+        if r <= 0.0 {
+            chosen = i;
+            break;
+        }
+    }
+    let lp = probs[chosen].max(1e-8).ln();
+    (chosen, lp)
+}
+
+fn argmax(vals: &[f32]) -> usize {
+    let mut best_i = 0;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in vals.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i
+}
