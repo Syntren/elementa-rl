@@ -2,165 +2,91 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL</h1>
+<h1 align="center">ElementaRL v0.2.0</h1>
 
 <p align="center">
-  <b>Physics-Based Elemental Bending Deep Reinforcement Learning Arena in Pure Rust</b><br/>
-  Fire • Water • Earth • Air • <b>Avatar</b>
+  <b>1-to-1 Physics-Based Elemental Bending Deep RL Arena in Pure Rust</b><br/>
+  Winter (Water) • Everest (Earth) • Fenix (Fire) • Avian (Air) • <b>Aaizen (Avatar)</b>
 </p>
 
 ---
 
-## Overview
+## What's New in V0.2.0
 
-**ElementaRL** is a self-contained, zero-Python **Deep Reinforcement Learning (PPO)** combat simulation written 100% in **Rust**. Inspired by physics-driven bending AI experiments (*Avatar: The Last Airbender* meets Deep RL), five independent neural networks learn to move, aim, dodge, deflect projectiles, launch themselves with Newtonian recoil and earth pillars, and battle each other in a 2D physics arena — including the **Avatar**, who masters all four elements and awakens the **Avatar State**.
-
-### Key Features
-
-- **Pure-Rust Deep RL (PPO + GAE + Adam)**: Custom Actor-Critic MLP (`38 -> 128 -> 128 -> 18 factored logits + 1 value`) with exact analytical backpropagation, gradient clipping, advantage normalization, and entropy regularization — no Python, PyTorch, or ONNX runtime required.
-- **Emergent Physics & Recoil Mechanics**:
-  - **Waterbenders** fire rapid *Hydro Streams* with real Newtonian recoil — aiming downward allows them to hover and fly across the arena.
-  - **Earthbenders** erupt solid, destructible *Earth Pillars* that block incoming projectiles and launch anyone standing above them sky-high.
-  - **Airbenders** unleash *Air Gusts* that physically deflect and reverse enemy projectiles back at the caster, plus persistent *Tornadoes*.
-  - **Firebenders** dominate mid-range with burning *Fireballs*, 3-way *Flame Waves*, and *Fire Jet* dashes.
-  - **Avatar** wields **all four elements** (*Fireball*, *Hydro Stream*, *Earth Pillar*, *Air Gust*) and awakens **Avatar State** below 38% HP (glowing cyan-white aura, orbiting 4-element rings, boosted damage, speed, cooldowns, and chi regen).
-- **Accelerated Multi-Core Training**:
-  - **GUI Turbo Mode**: Toggle `TURBO TRAIN (Multi-Core)` to run 12+ parallel Rayon arenas in the background while watching live updated weights fight in real time (`0.5x` to `20x` watch speeds).
-  - **Headless CLI Trainer**: Blast through hundreds of thousands of environment steps across all CPU cores and save checkpoints (`models/*.json`).
-- **Live Neural Network Inspector**: Watch real-time softmax ability probabilities and critic value estimates `V(s)` for both fighters during every match.
-- **5-Element Tournament & Play vs AI**: Run automated round-robin tournaments across all 5 elements or toggle **Play as P1** to fight your trained neural networks yourself.
-
----
-
-## Elemental Roster & Abilities
-
-| Element | HP | Ability 1 | Ability 2 | Ability 3 | Ability 4 | Special Mechanic |
-| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
-| **Fire** | 100 | Fireball | Flame Wave (3-spread) | Fire Jet (Dash) | — | Burn DoT on hit |
-| **Water** | 100 | Hydro Stream | Ice Lance (Slows) | Water Barrier | — | Strong recoil flight + barrier heal |
-| **Earth** | 115 | Boulder Toss | Earth Pillar | Seismic Slam | — | Solid destructible cover + pillar launch |
-| **Air** | 100 | Air Gust | Air Scooter (Dash) | Tornado Vortex | — | Projectile deflection & reversal |
-| **Avatar** | 115 | Fireball | Hydro Stream | Earth Pillar | Air Gust | **Avatar State** (< 38% HP: +32% power, +25% speed, orbiting 4-element aura) |
+Completely rebuilt 1-to-1 around the emergent physics bending format:
+- **Flat Elevated Island Stage with Ring-Out Ledges**: Win by **KO (0 HP)** or **knocking your opponent off the left/right cliff edge** (or through an excavated earth pit!).
+- **Pixel-Art Mountain Arena & Benders**: Misty layered mountains with snowy peak, clouds, grass-topped excavatable dirt stage, rectangular pixel-art benders (**Winter**, **Everest**, **Fenix**, **Avian**, **Aaizen** with blue Avatar arrow), greyscale KO state, and animated **`> > > O`** (push) / **`< < < O`** (pull) bending cursors.
+- **Real Matter Physics & Emergent Riding**:
+  - **Winter (Water)**: Pulls water from her hip pouch, throws waves, **draws water underfoot to ride/fly on a floating water cloud**, freezes water into **ice that sticks to opponents and makes them heavier**, and melts ice back to water.
+  - **Everest (Earth)**: Literally **carves holes out of the stage** to pull small chunks, medium blocks, or large columns of earth; draws earth blocks underfoot to **ride atop floating earth**, or hurls barrages.
+  - **Fenix (Fire)**: Generates orange fire & hotter **blue fire**, gathers fire into a **giant swirling fireball** to throw, and fires **lightning** that conducts through water puddles!
+  - **Avian (Air)**: Fires **air blasts**, wide **gusts**, **reverse pull**, protective **air shield bubble**, and **push/pull vortices** that deflect fire, water, ice, and earth.
+  - **Aaizen (Avatar)**: Wields **all four elements** (Fire/Blue Fire, Water/Ice, Earth terrain-carving, Air blast/shield, and Lightning).
+- **Real Elemental Interactions**:
+  - **Fire + Water → Steam**
+  - **Fire + Ice → Melts Ice into Water + Steam**
+  - **Fire + Earth → Heats Earth (glows orange) and shatters it**
+  - **Lightning + Water → Conducts through connected water puddles**
+  - **Air + Any Element → Deflects & pushes particles and blocks**
+- **Exact Championship Format**: 4-Element Round-Robin (Best of 3) → Grand Final (Best of 5) → **Grand Grand Final vs Aaizen the Avatar (Best of 7)** + **1st/2nd/3rd Podium**!
 
 ---
 
-## Neural Network & PPO Architecture
+## Neural Network & PPO Architecture (Pure Rust)
 
-- **Observation Space (`38` normalized floats)**:
-  - Self position, velocity, HP, Chi, grounded flag, facing, 4 cooldown timers, Avatar State flag, 5-dim element one-hot (`18`)
-  - Opponent relative position, velocity, HP, Chi, grounded flag, 5-dim element one-hot (`12`)
-  - Nearest 2 hostile projectiles relative `(dx, dy, dvx, dvy)` (`8`)
-- **Factored Multi-Discrete Action Space (`18` logits)**:
+- **Observation Space (`44` floats)**: Self kinematics, HP, Chi, grounded/riding state, stuck-ice weight, shield status, distances to both cliff edges, element one-hot, opponent relative state, nearest 2 EarthBlocks, and nearest 2 hostile element particles.
+- **Factored Multi-Discrete Action Space (`25` logits)**:
   - `Move` (`3`: Left / Idle / Right)
   - `Jump` (`2`: No / Yes)
-  - `Aim` (`8`: 8-way compass, including straight down for recoil/pillar launches)
-  - `Ability` (`5`: None / Slot 1 / Slot 2 / Slot 3 / Slot 4)
-- **PPO Hyperparameters**: `gamma = 0.99`, `gae_lambda = 0.95`, `clip_eps = 0.2`, `lr = 3e-4`, `vf_coef = 0.5`, `ent_coef = 0.015`, `epochs = 4`, `minibatch_size = 128`.
+  - `Cursor Angle` (`12`: 360° in 30° increments, including straight down for water/earth riding)
+  - `Cursor Range` (`2`: Near 64px / Far 170px)
+  - `Bend Mode` (`6`: Rest + 5 element-specific push/pull/transform modes)
+- **Pure-Rust PPO**: Actor-Critic MLP (`44 -> 128 -> 128 -> 25 + 1`), exact analytical backprop, Adam optimizer, GAE (`gamma=0.99`, `lambda=0.95`), clipped surrogate (`eps=0.2`), multi-core **Rayon** parallel rollouts.
 
 ---
 
-## Installation & Build
+## Build & Run
 
-### Prerequisites
-
-- **Rust** (`1.75+`, tested on `1.100.0`) via [rustup.rs](https://rustup.rs/)
-- On **Fedora Linux (Wayland/X11)** for the native GUI (`eframe`/`egui`):
-  ```bash
-  sudo dnf install -y gcc pkg-config libxkbcommon-devel wayland-devel libX11-devel libXcursor-devel libXi-devel mesa-libGL-devel
-  ```
-
-### Build
+### Prerequisites (Fedora Linux)
 
 ```bash
-# Release build (strongly recommended for fast RL training!)
-cargo build --release
-
-# Headless-only build (no GUI dependencies)
-cargo build --release --no-default-features
+sudo dnf install -y gcc pkg-config libxkbcommon-devel wayland-devel libX11-devel libXcursor-devel libXi-devel mesa-libGL-devel
 ```
 
----
+### Build & Test
 
-## Usage
+```bash
+cargo test --no-default-features
+cargo build --release
+```
 
-### 1. Launch Interactive GUI (Watch + Live Turbo Training)
+### Run Interactive GUI (with Multi-Core Turbo Training)
 
 ```bash
 cargo run --release
-```
-
-Load previously saved checkpoints directly into the GUI:
-
-```bash
+# Or load trained checkpoints:
 cargo run --release -- --load models/
 ```
 
-### 2. Accelerated Headless Training (CLI)
-
-Train all 5 elements across 16 parallel arenas for 500,000 steps:
+### Accelerated Headless Training (CLI)
 
 ```bash
 cargo run --release -- train --steps 500000 --envs 16 --horizon 512 --save models/
 ```
 
-Continue training from existing checkpoints:
+### Run Championship Tournament (CLI)
 
 ```bash
-cargo run --release -- --load models/ train --steps 1000000 --envs 16 --save models/
+cargo run --release -- --load models/ tournament
 ```
 
-### 3. Run a 5-Element Tournament (CLI)
+### Human Playtest Controls (`Play as Left` in GUI)
 
-```bash
-cargo run --release -- --load models/ tournament --rounds 30
-```
-
-### 4. Human Playtest Controls (`Play as P1` in GUI)
-
-- `A` / `D` or `Left` / `Right` — Move
-- `W` or `Space` — Jump
-- `S` — Aim straight down (Water recoil flight / Earth underfoot pillar launch!)
-- `1`, `2`, `3`, `4` (or `J`, `K`, `L`, `U`) — Cast Bending Abilities
-
----
-
-## Project Structure
-
-```text
-elementa-rl/
-├── assets/
-│   └── logo.svg               # Project emblem (4 elements + Avatar core)
-├── models/
-│   └── .gitkeep               # Saved JSON neural network checkpoints
-├── src/
-│   ├── main.rs                # CLI entrypoint (gui / train / tournament)
-│   ├── lib.rs                 # Crate root
-│   ├── tournament.rs          # Parallel 5-element round-robin evaluator
-│   ├── sim/
-│   │   ├── physics.rs         # 2D vectors, AABB/circle collisions, constants
-│   │   ├── elements.rs        # Fire, Water, Earth, Air, Avatar definitions
-│   │   └── arena.rs           # Physics step, abilities, Avatar State, obs/rewards
-│   ├── rl/
-│   │   ├── nn.rs              # Pure-Rust Actor-Critic MLP + backprop + Adam
-│   │   ├── ppo.rs             # GAE + clipped PPO surrogate update
-│   │   └── trainer.rs         # Multi-core Rayon BrainPool + checkpoint I/O
-│   └── ui/
-│       ├── renderer.rs        # 60 FPS custom egui 2D arena & FX renderer
-│       └── app.rs             # Dashboard, Turbo toggle, NN inspector, tournament UI
-├── tests/
-│   └── simulation_tests.rs    # Integration tests (physics, Avatar, PPO, tournament)
-├── Cargo.toml
-├── LICENSE
-└── README.md
-```
-
----
-
-## Running Tests
-
-```bash
-cargo test --no-default-features
-```
+- `A` / `D` — Move left / right
+- `W` / `Space` — Jump
+- `S` — Aim straight down underfoot (ride water cloud / lift earth!)
+- `Shift` — Near cursor range (shield / gather / ice)
+- `1–5` (or `J / K / L / U / I`) — Bending modes 1–5
 
 ## License
 

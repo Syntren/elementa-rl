@@ -1,9 +1,9 @@
 [package]
 name = "elementa-rl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "Physics-based elemental bending combat simulation with pure-Rust Deep Reinforcement Learning (PPO) — Fire, Water, Earth, Air, and Avatar."
+description = "1-to-1 physics-based elemental bending Deep RL (PPO) combat simulation in pure Rust — Winter (Water), Everest (Earth), Fenix (Fire), Avian (Air), and Aaizen (Avatar)."
 license = "MIT"
 readme = "README.md"
 keywords = ["reinforcement-learning", "ppo", "neural-network", "physics", "simulation"]

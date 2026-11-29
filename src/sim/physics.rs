@@ -1,11 +1,22 @@
 use serde::{Deserialize, Serialize};
 
-pub const WORLD_W: f32 = 1200.0;
-pub const WORLD_H: f32 = 680.0;
-pub const FLOOR_Y: f32 = 610.0;
-pub const GRAVITY: f32 = 1050.0;
+pub const WORLD_W: f32 = 1280.0;
+pub const WORLD_H: f32 = 720.0;
+
+/// Elevated flat island stage with open ring-out ledges on both left and right.
+pub const STAGE_LEFT: f32 = 140.0;
+pub const STAGE_RIGHT: f32 = 1140.0;
+pub const FLOOR_Y: f32 = 560.0;
+pub const TERRAIN_COLS: usize = 25;
+pub const TERRAIN_COL_W: f32 = (STAGE_RIGHT - STAGE_LEFT) / TERRAIN_COLS as f32; // 40.0
+
+pub const GRAVITY: f32 = 980.0;
 pub const DT: f32 = 1.0 / 60.0;
 pub const MAX_EPISODE_STEPS: u32 = 1800; // 30 seconds at 60 FPS
+
+/// Tall rectangular pixel-art bender dimensions (matching the video's proportions).
+pub const BENDER_W: f32 = 28.0;
+pub const BENDER_H: f32 = 52.0;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct Vec2 {
@@ -84,63 +95,17 @@ impl std::ops::Mul<f32> for Vec2 {
     }
 }
 
-/// Axis-aligned rectangle in world coordinates (y grows downward).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+/// 12-way target cursor angle (every 30 degrees) converted to unit vector.
+pub fn angle_index_to_dir(idx: usize) -> Vec2 {
+    let rad = (idx % 12) as f32 * (std::f32::consts::TAU / 12.0);
+    // y grows downward, so negate sin so idx=3 is straight Up and idx=9 is straight Down
+    Vec2::new(rad.cos(), -rad.sin())
 }
 
-impl Rect {
-    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
+/// Cursor distance from bender center for near (0 = riding/shield) vs far (1 = throwing/sniping).
+pub fn range_index_to_dist(idx: usize) -> f32 {
+    match idx % 2 {
+        0 => 64.0,
+        _ => 170.0,
     }
-
-    #[inline]
-    pub fn left(&self) -> f32 {
-        self.x
-    }
-    #[inline]
-    pub fn right(&self) -> f32 {
-        self.x + self.w
-    }
-    #[inline]
-    pub fn top(&self) -> f32 {
-        self.y
-    }
-    #[inline]
-    pub fn bottom(&self) -> f32 {
-        self.y + self.h
-    }
-    #[inline]
-    pub fn center(&self) -> Vec2 {
-        Vec2::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
-    }
-
-    #[inline]
-    pub fn intersects_circle(&self, c: Vec2, r: f32) -> bool {
-        let closest_x = c.x.clamp(self.left(), self.right());
-        let closest_y = c.y.clamp(self.top(), self.bottom());
-        let dx = c.x - closest_x;
-        let dy = c.y - closest_y;
-        dx * dx + dy * dy <= r * r
-    }
-}
-
-/// 8-way compass aim direction converted to unit vector.
-pub fn aim_index_to_dir(idx: usize) -> Vec2 {
-    const DIRS: [(f32, f32); 8] = [
-        (1.0, 0.0),          // 0: East
-        (0.7071, -0.7071),   // 1: North-East
-        (0.0, -1.0),         // 2: North (Up)
-        (-0.7071, -0.7071),  // 3: North-West
-        (-1.0, 0.0),         // 4: West
-        (-0.7071, 0.7071),   // 5: South-West
-        (0.0, 1.0),          // 6: South (Down — enables recoil flight!)
-        (0.7071, 0.7071),    // 7: South-East
-    ];
-    let (x, y) = DIRS[idx % 8];
-    Vec2::new(x, y)
 }

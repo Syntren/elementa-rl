@@ -13,7 +13,7 @@ pub struct ElementStats {
     pub losses: u64,
     pub draws: u64,
     pub total_steps: u64,
-    pub ability_uses: [u64; 4],
+    pub mode_uses: [u64; 6],
     pub reward_history: Vec<f32>,
     pub winrate_history: Vec<f32>,
 }
@@ -25,7 +25,7 @@ impl Default for ElementStats {
             losses: 0,
             draws: 0,
             total_steps: 0,
-            ability_uses: [0; 4],
+            mode_uses: [0; 6],
             reward_history: Vec::with_capacity(256),
             winrate_history: Vec::with_capacity(256),
         }
@@ -61,8 +61,6 @@ pub struct SavedBrain {
     pub stats: ElementStats,
 }
 
-/// Holds independent PPO neural networks for all 5 elements (Fire, Water, Earth, Air, Avatar)
-/// and runs parallel multi-core cross-element league training.
 pub struct BrainPool {
     pub nets: [ActorCriticNet; Element::COUNT],
     pub adams: [AdamState; Element::COUNT],
@@ -94,12 +92,14 @@ impl BrainPool {
         &self.nets[elem.index()]
     }
 
-    /// Collect parallel rollouts across `num_envs` arenas using Rayon, then run PPO updates
-    /// on every element's brain.
+    /// Equivalent simulated "training hours" at 60 FPS real-time (1 hour = 216,000 steps).
+    pub fn simulated_hours(&self) -> f32 {
+        self.total_env_steps as f32 / 216_000.0
+    }
+
     pub fn train_iteration(&mut self, num_envs: usize, steps_per_env: usize) -> UpdateMetrics {
         let frozen_nets = self.nets.clone();
 
-        // Each parallel worker runs a cross-element matchup and records transitions per element.
         let worker_outputs: Vec<WorkerBatch> = (0..num_envs)
             .into_par_iter()
             .map(|env_id| {
@@ -109,7 +109,7 @@ impl BrainPool {
                 let mut wins = [0u64; Element::COUNT];
                 let mut losses = [0u64; Element::COUNT];
                 let mut draws = [0u64; Element::COUNT];
-                let mut ab_uses = [[0u64; 4]; Element::COUNT];
+                let mut mode_uses = [[0u64; 6]; Element::COUNT];
                 let mut episodes = 0u64;
 
                 let mut e0 = Element::from_index(env_id % Element::COUNT);
@@ -144,9 +144,9 @@ impl BrainPool {
 
                     if outcome.done {
                         episodes += 1;
-                        for s in 0..4 {
-                            ab_uses[e0.index()][s] += arena.benders[0].ability_uses[s];
-                            ab_uses[e1.index()][s] += arena.benders[1].ability_uses[s];
+                        for s in 0..6 {
+                            mode_uses[e0.index()][s] += arena.benders[0].mode_uses[s];
+                            mode_uses[e1.index()][s] += arena.benders[1].mode_uses[s];
                         }
                         match outcome.winner {
                             Some(0) => {
@@ -163,7 +163,6 @@ impl BrainPool {
                             }
                         }
 
-                        // Rotate opponent for diverse cross-element training
                         e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
                         e1 = Element::from_index(rng.gen_range(0..Element::COUNT));
                         arena.reset(e0, e1);
@@ -175,13 +174,12 @@ impl BrainPool {
                     wins,
                     losses,
                     draws,
-                    ab_uses,
+                    mode_uses,
                     episodes,
                 }
             })
             .collect();
 
-        // Merge batches per element
         let mut merged: [Vec<Transition>; Element::COUNT] = std::array::from_fn(|_| Vec::new());
         for wb in worker_outputs {
             self.total_episodes += wb.episodes;
@@ -189,8 +187,8 @@ impl BrainPool {
                 self.stats[e].wins += wb.wins[e];
                 self.stats[e].losses += wb.losses[e];
                 self.stats[e].draws += wb.draws[e];
-                for s in 0..4 {
-                    self.stats[e].ability_uses[s] += wb.ab_uses[e][s];
+                for s in 0..6 {
+                    self.stats[e].mode_uses[s] += wb.mode_uses[e][s];
                 }
                 merged[e].extend(batch);
             }
@@ -198,7 +196,6 @@ impl BrainPool {
 
         self.total_env_steps += (num_envs * steps_per_env) as u64;
 
-        // Run PPO updates in parallel across all 5 element brains!
         let cfg = self.ppo_cfg.clone();
         let metrics_per_elem: Vec<(usize, UpdateMetrics, usize)> = self
             .nets
@@ -236,7 +233,6 @@ impl BrainPool {
         agg
     }
 
-    /// Save all 5 element neural networks and stats to a directory as JSON checkpoints.
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("Failed to create dir {:?}: {}", dir, e))?;
         for elem in Element::ALL {
@@ -254,7 +250,6 @@ impl BrainPool {
         Ok(())
     }
 
-    /// Load element checkpoints from a directory (gracefully keeps fresh brains for missing files).
     pub fn load_dir(&mut self, dir: &Path) -> Result<usize, String> {
         let mut loaded = 0;
         for elem in Element::ALL {
@@ -288,6 +283,6 @@ struct WorkerBatch {
     wins: [u64; Element::COUNT],
     losses: [u64; Element::COUNT],
     draws: [u64; Element::COUNT],
-    ab_uses: [[u64; 4]; Element::COUNT],
+    mode_uses: [[u64; 6]; Element::COUNT],
     episodes: u64,
 }

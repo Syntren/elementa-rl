@@ -4,15 +4,17 @@ use serde::{Deserialize, Serialize};
 
 pub const HIDDEN_1: usize = 128;
 pub const HIDDEN_2: usize = 128;
-pub const ACTION_HEADS: [usize; 4] = [3, 2, 8, 5]; // move(3), jump(2), aim(8), ability(5)
-pub const TOTAL_LOGITS: usize = 3 + 2 + 8 + 5; // 18
+/// move(3), jump(2), cursor_angle(12), cursor_range(2), bend_mode(6)
+pub const ACTION_HEADS: [usize; 5] = [3, 2, 12, 2, 6];
+pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 2 + 6; // 25
 
 #[derive(Debug, Clone, Default)]
 pub struct PolicyProbs {
     pub move_probs: [f32; 3],
     pub jump_probs: [f32; 2],
-    pub aim_probs: [f32; 8],
-    pub ability_probs: [f32; 5],
+    pub angle_probs: [f32; 12],
+    pub range_probs: [f32; 2],
+    pub mode_probs: [f32; 6],
     pub value: f32,
 }
 
@@ -20,7 +22,6 @@ pub struct PolicyProbs {
 pub struct LinearLayer {
     pub in_dim: usize,
     pub out_dim: usize,
-    /// Row-major weights: `out_dim * in_dim`
     pub w: Vec<f32>,
     pub b: Vec<f32>,
 }
@@ -109,7 +110,6 @@ pub struct AdamState {
     pub critic: AdamLayerState,
 }
 
-/// Pure-Rust Actor-Critic MLP with exact analytical backpropagation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorCriticNet {
     pub fc1: LinearLayer,
@@ -182,36 +182,25 @@ impl ActorCriticNet {
         }
     }
 
-    /// Sample a factored action from the policy and return `(action, log_prob, value)`.
     pub fn sample_action(&self, obs: &[f32; OBS_DIM], rng: &mut impl Rng) -> (Action, f32, f32) {
         let cache = self.forward(obs);
         let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
         let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
-        let (a, lp2) = sample_categorical(&cache.logits[5..13], rng);
-        let (ab, lp3) = sample_categorical(&cache.logits[13..18], rng);
+        let (ang, lp2) = sample_categorical(&cache.logits[5..17], rng);
+        let (rng_i, lp3) = sample_categorical(&cache.logits[17..19], rng);
+        let (mode, lp4) = sample_categorical(&cache.logits[19..25], rng);
 
         (
             Action {
                 move_dir: m,
                 jump: j,
-                aim: a,
-                ability: ab,
+                cursor_angle: ang,
+                cursor_range: rng_i,
+                bend_mode: mode,
             },
-            lp0 + lp1 + lp2 + lp3,
+            lp0 + lp1 + lp2 + lp3 + lp4,
             cache.value,
         )
-    }
-
-    /// Deterministic argmax action for evaluation/tournaments (with optional tiny exploration).
-    pub fn act_greedy(&self, obs: &[f32; OBS_DIM]) -> (Action, PolicyProbs) {
-        let probs = self.action_probs(obs);
-        let act = Action {
-            move_dir: argmax(&probs.move_probs),
-            jump: argmax(&probs.jump_probs),
-            aim: argmax(&probs.aim_probs),
-            ability: argmax(&probs.ability_probs),
-        };
-        (act, probs)
     }
 
     pub fn action_probs(&self, obs: &[f32; OBS_DIM]) -> PolicyProbs {
@@ -222,13 +211,12 @@ impl ActorCriticNet {
         };
         softmax_into(&cache.logits[0..3], &mut p.move_probs);
         softmax_into(&cache.logits[3..5], &mut p.jump_probs);
-        softmax_into(&cache.logits[5..13], &mut p.aim_probs);
-        softmax_into(&cache.logits[13..18], &mut p.ability_probs);
+        softmax_into(&cache.logits[5..17], &mut p.angle_probs);
+        softmax_into(&cache.logits[17..19], &mut p.range_probs);
+        softmax_into(&cache.logits[19..25], &mut p.mode_probs);
         p
     }
 
-    /// Evaluate log-prob, entropy, and value for a given `(obs, action)` and backprop gradients
-    /// into `grads` given `d_logits` and `d_value`.
     pub fn backward(
         &self,
         obs: &[f32; OBS_DIM],
@@ -239,7 +227,6 @@ impl ActorCriticNet {
     ) {
         let mut dh2 = [0.0f32; HIDDEN_2];
 
-        // Actor head backprop
         for o in 0..TOTAL_LOGITS {
             let g = d_logits[o];
             grads.actor.db[o] += g;
@@ -250,19 +237,16 @@ impl ActorCriticNet {
             }
         }
 
-        // Critic head backprop
         grads.critic.db[0] += d_value;
         for i in 0..HIDDEN_2 {
             grads.critic.dw[i] += d_value * cache.h2[i];
             dh2[i] += self.critic.w[i] * d_value;
         }
 
-        // Tanh derivative on h2
         for i in 0..HIDDEN_2 {
             dh2[i] *= 1.0 - cache.h2[i] * cache.h2[i];
         }
 
-        // fc2 backprop
         let mut dh1 = [0.0f32; HIDDEN_1];
         for o in 0..HIDDEN_2 {
             let g = dh2[o];
@@ -274,12 +258,10 @@ impl ActorCriticNet {
             }
         }
 
-        // Tanh derivative on h1
         for i in 0..HIDDEN_1 {
             dh1[i] *= 1.0 - cache.h1[i] * cache.h1[i];
         }
 
-        // fc1 backprop
         for o in 0..HIDDEN_1 {
             let g = dh1[o];
             grads.fc1.db[o] += g;
@@ -290,7 +272,6 @@ impl ActorCriticNet {
         }
     }
 
-    /// Global L2 gradient norm clipping + Adam parameter update.
     pub fn adam_step(&mut self, grads: &mut NetGrads, adam: &mut AdamState, lr: f32, max_grad_norm: f32) {
         let mut norm_sq = 0.0f32;
         for g in [
@@ -380,7 +361,7 @@ pub fn softmax_into(logits: &[f32], out: &mut [f32]) {
 }
 
 fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
-    let mut probs = [0.0f32; 8];
+    let mut probs = [0.0f32; 12];
     let n = logits.len();
     softmax_into(logits, &mut probs[..n]);
     let mut r: f32 = rng.gen();
@@ -394,16 +375,4 @@ fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
     }
     let lp = probs[chosen].max(1e-8).ln();
     (chosen, lp)
-}
-
-fn argmax(vals: &[f32]) -> usize {
-    let mut best_i = 0;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in vals.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i
 }

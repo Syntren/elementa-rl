@@ -50,7 +50,6 @@ pub struct UpdateMetrics {
     pub mean_reward: f32,
 }
 
-/// Compute Generalized Advantage Estimation (GAE) and value targets for a trajectory slice.
 pub fn compute_gae(transitions: &[Transition], gamma: f32, lambda: f32) -> (Vec<f32>, Vec<f32>) {
     let n = transitions.len();
     let mut advantages = vec![0.0f32; n];
@@ -73,7 +72,6 @@ pub fn compute_gae(transitions: &[Transition], gamma: f32, lambda: f32) -> (Vec<
     (advantages, returns)
 }
 
-/// Run a full clipped PPO update on `net` using collected `transitions`.
 pub fn ppo_update(
     net: &mut ActorCriticNet,
     adam: &mut AdamState,
@@ -88,7 +86,6 @@ pub fn ppo_update(
 
     let (mut advantages, returns) = compute_gae(transitions, cfg.gamma, cfg.gae_lambda);
 
-    // Normalize advantages
     let mean_adv = advantages.iter().sum::<f32>() / n as f32;
     let var_adv = advantages
         .iter()
@@ -124,11 +121,11 @@ pub fn ppo_update(
                 let chosen = [
                     tr.action.move_dir,
                     tr.action.jump,
-                    tr.action.aim,
-                    tr.action.ability,
+                    tr.action.cursor_angle,
+                    tr.action.cursor_range,
+                    tr.action.bend_mode,
                 ];
 
-                // Compute factored probs, log_prob, entropy
                 let mut probs = [0.0f32; TOTAL_LOGITS];
                 let mut new_log_prob = 0.0f32;
                 let mut entropy = 0.0f32;
@@ -148,14 +145,12 @@ pub fn ppo_update(
                     offset += size;
                 }
 
-                // PPO clipped surrogate ratio
                 let log_ratio = (new_log_prob - tr.old_log_prob).clamp(-10.0, 10.0);
                 let ratio = log_ratio.exp();
                 let surr1 = ratio * adv;
                 let surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv;
                 let pg_loss = -surr1.min(surr2);
 
-                // Gradient of pg_loss w.r.t. new_log_prob
                 let unclipped_active = if adv >= 0.0 {
                     ratio <= 1.0 + cfg.clip_eps
                 } else {
@@ -163,14 +158,12 @@ pub fn ppo_update(
                 };
                 let d_loss_d_logp = if unclipped_active { -ratio * adv } else { 0.0 };
 
-                // Gradient w.r.t. logits (policy gradient + entropy bonus)
                 let mut d_logits = [0.0f32; TOTAL_LOGITS];
                 let mut offset = 0;
                 for (h, &size) in ACTION_HEADS.iter().enumerate() {
                     let a = chosen[h].min(size - 1);
                     let p_slice = &probs[offset..offset + size];
 
-                    // Head entropy H = -sum p log p
                     let mut h_ent = 0.0f32;
                     for &p in p_slice {
                         if p > 1e-8 {
@@ -180,9 +173,7 @@ pub fn ppo_update(
 
                     for j in 0..size {
                         let one_hot = if j == a { 1.0 } else { 0.0 };
-                        // d(log p_a)/d(z_j) = one_hot - p_j
                         let d_pg_dz = d_loss_d_logp * (one_hot - p_slice[j]);
-                        // d(-ent_coef * H)/d(z_j) = ent_coef * p_j * (log(p_j) + H)
                         let log_pj = p_slice[j].max(1e-8).ln();
                         let d_ent_dz = cfg.ent_coef * p_slice[j] * (log_pj + h_ent);
 
@@ -191,7 +182,6 @@ pub fn ppo_update(
                     offset += size;
                 }
 
-                // Value loss: 0.5 * vf_coef * (v - ret)^2
                 let v_err = cache.value - ret;
                 let vf_loss = 0.5 * v_err * v_err;
                 let d_value = cfg.vf_coef * v_err * batch_scale;
