@@ -1,3 +1,5 @@
+#[cfg(feature = "gpu")]
+use crate::rl::gpu::GpuPpoEngine;
 use crate::rl::nn::{softmax_into, ActorCriticNet, AdamState, ACTION_HEADS, TOTAL_LOGITS};
 use crate::sim::{Action, OBS_DIM};
 use rand::seq::SliceRandom;
@@ -27,7 +29,7 @@ impl Default for PpoConfig {
             lr: 3e-4,
             max_grad_norm: 0.5,
             epochs: 4,
-            minibatch_size: 128,
+            minibatch_size: 256,
         }
     }
 }
@@ -72,6 +74,17 @@ pub fn compute_gae(transitions: &[Transition], gamma: f32, lambda: f32) -> (Vec<
     (advantages, returns)
 }
 
+fn normalize_advantages(advantages: &mut [f32]) {
+    let n = advantages.len().max(1) as f32;
+    let mean = advantages.iter().sum::<f32>() / n;
+    let var = advantages.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / n;
+    let std = var.sqrt() + 1e-8;
+    for a in advantages.iter_mut() {
+        *a = (*a - mean) / std;
+    }
+}
+
+/// CPU PPO update (runs in parallel across elements via Rayon).
 pub fn ppo_update(
     net: &mut ActorCriticNet,
     adam: &mut AdamState,
@@ -85,17 +98,7 @@ pub fn ppo_update(
     }
 
     let (mut advantages, returns) = compute_gae(transitions, cfg.gamma, cfg.gae_lambda);
-
-    let mean_adv = advantages.iter().sum::<f32>() / n as f32;
-    let var_adv = advantages
-        .iter()
-        .map(|a| (a - mean_adv) * (a - mean_adv))
-        .sum::<f32>()
-        / n as f32;
-    let std_adv = var_adv.sqrt() + 1e-8;
-    for a in &mut advantages {
-        *a = (*a - mean_adv) / std_adv;
-    }
+    normalize_advantages(&mut advantages);
 
     let mean_reward = transitions.iter().map(|t| t.reward).sum::<f32>() / n as f32;
     let mut indices: Vec<usize> = (0..n).collect();
@@ -195,6 +198,65 @@ pub fn ppo_update(
             }
 
             net.adam_step(&mut grads, adam, cfg.lr, cfg.max_grad_norm);
+        }
+    }
+
+    let denom = total_samples.max(1) as f32;
+    UpdateMetrics {
+        policy_loss: total_pg_loss / denom,
+        value_loss: total_vf_loss / denom,
+        entropy: total_ent / denom,
+        mean_reward,
+    }
+}
+
+/// GPU-accelerated PPO update via `wgpu` WGSL compute shaders!
+#[cfg(feature = "gpu")]
+pub fn ppo_update_gpu(
+    gpu: &GpuPpoEngine,
+    net: &mut ActorCriticNet,
+    adam: &mut AdamState,
+    transitions: &[Transition],
+    cfg: &PpoConfig,
+    rng: &mut impl Rng,
+) -> UpdateMetrics {
+    let n = transitions.len();
+    if n < 8 {
+        return UpdateMetrics::default();
+    }
+
+    let (mut advantages, returns) = compute_gae(transitions, cfg.gamma, cfg.gae_lambda);
+    normalize_advantages(&mut advantages);
+
+    let mean_reward = transitions.iter().map(|t| t.reward).sum::<f32>() / n as f32;
+    let mut indices: Vec<usize> = (0..n).collect();
+    let mut grads = net.new_grads();
+
+    let mut total_pg_loss = 0.0f32;
+    let mut total_vf_loss = 0.0f32;
+    let mut total_ent = 0.0f32;
+    let mut total_samples = 0usize;
+
+    let mb_size = cfg.minibatch_size.min(gpu.max_batch());
+
+    for _ in 0..cfg.epochs {
+        indices.shuffle(rng);
+
+        for chunk in indices.chunks(mb_size) {
+            let (pg, vf, ent) = gpu.compute_minibatch_grads(
+                net,
+                transitions,
+                chunk,
+                &advantages,
+                &returns,
+                cfg,
+                &mut grads,
+            );
+            net.adam_step(&mut grads, adam, cfg.lr, cfg.max_grad_norm);
+            total_pg_loss += pg;
+            total_vf_loss += vf;
+            total_ent += ent;
+            total_samples += chunk.len();
         }
     }
 

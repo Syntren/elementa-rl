@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.2.1</h1>
+<h1 align="center">ElementaRL v0.3.0</h1>
 
 <p align="center">
   <b>1-to-1 Physics-Based Elemental Bending Deep RL Arena in Pure Rust</b><br/>
@@ -10,6 +10,12 @@
 </p>
 
 ---
+
+## What's New in V0.3.0
+
+- **Pure-Rust GPU Compute Backend (`wgpu` / WGSL)**: Batched PPO Actor-Critic forward pass, clipped surrogate loss, activation backpropagation, and parallel parameter gradient reduction now run directly on **GPU** (Vulkan / Metal / DX12 — works on both **NVIDIA Tesla T4** in Google Colab and **Intel Iris Xe** on Fedora Linux!) with automatic fallback to multi-core Rayon CPU.
+- **Device & Minibatch CLI Flags**: `--device auto|gpu|cpu` and `--minibatch 512` (larger minibatches saturate GPU compute units).
+- **Headless GPU Build for Colab**: `cargo build --release --no-default-features --features gpu` compiles with zero X11/Wayland GUI dependencies.
 
 ## What's New in V0.2.0
 

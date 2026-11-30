@@ -1,4 +1,4 @@
-use crate::rl::{BrainPool, PolicyProbs};
+use crate::rl::{BrainPool, ComputeDevice, PolicyProbs};
 use crate::sim::{Action, Arena, Element};
 use crate::tournament::{run_video_tournament, VideoTournamentSummary};
 use crate::ui::renderer::draw_arena;
@@ -74,10 +74,10 @@ pub struct ElementaApp {
 }
 
 impl ElementaApp {
-    pub fn new(load_dir: Option<PathBuf>) -> Self {
-        let mut pool = BrainPool::new();
+    pub fn new(load_dir: Option<PathBuf>, device: ComputeDevice) -> Self {
+        let mut pool = BrainPool::new_with_device(device, 512).unwrap_or_else(|_| BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init"));
         let model_dir = load_dir.clone().unwrap_or_else(|| PathBuf::from("models"));
-        let mut status_msg = "Ready — press TURBO TRAIN to accelerate multi-core PPO training!".to_string();
+        let mut status_msg = format!("Backend: {} — press TURBO TRAIN to accelerate PPO!", pool.device_label);
 
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
@@ -301,7 +301,7 @@ impl eframe::App for ElementaApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(
-                    egui::RichText::new("ElementaRL v0.2")
+                    egui::RichText::new("ElementaRL v0.3")
                         .color(egui::Color32::from_rgb(72, 188, 255))
                         .strong(),
                 );
@@ -611,16 +611,16 @@ impl eframe::App for ElementaApp {
     }
 }
 
-pub fn run_gui(load_dir: Option<PathBuf>) -> Result<(), eframe::Error> {
+pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.2 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
+            .with_title("ElementaRL v0.3 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
             .with_inner_size([1380.0, 780.0]),
         ..Default::default()
     };
     eframe::run_native(
         "ElementaRL",
         options,
-        Box::new(move |_cc| Ok(Box::new(ElementaApp::new(load_dir)))),
+        Box::new(move |_cc| Ok(Box::new(ElementaApp::new(load_dir, device)))),
     )
 }

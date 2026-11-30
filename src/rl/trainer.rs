@@ -1,4 +1,8 @@
+#[cfg(feature = "gpu")]
+use crate::rl::gpu::GpuPpoEngine;
 use crate::rl::nn::{ActorCriticNet, AdamState};
+#[cfg(feature = "gpu")]
+use crate::rl::ppo::ppo_update_gpu;
 use crate::rl::ppo::{ppo_update, PpoConfig, Transition, UpdateMetrics};
 use crate::sim::{Arena, Element};
 use rand::Rng;
@@ -6,6 +10,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeDevice {
+    Auto,
+    Cpu,
+    Gpu,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElementStats {
@@ -69,30 +80,69 @@ pub struct BrainPool {
     pub total_env_steps: u64,
     pub total_episodes: u64,
     pub last_metrics: UpdateMetrics,
+    pub device_label: String,
+    #[cfg(feature = "gpu")]
+    gpu: Option<GpuPpoEngine>,
 }
 
 impl BrainPool {
     pub fn new() -> Self {
+        Self::new_with_device(ComputeDevice::Auto, 512).unwrap_or_else(|_| {
+            Self::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init cannot fail")
+        })
+    }
+
+    pub fn new_with_device(device: ComputeDevice, minibatch_size: usize) -> Result<Self, String> {
         let mut rng = rand::thread_rng();
         let nets = std::array::from_fn(|_| ActorCriticNet::new(&mut rng));
         let adams = std::array::from_fn(|i| nets[i].new_adam());
         let stats = std::array::from_fn(|_| ElementStats::default());
-        Self {
+        let mut ppo_cfg = PpoConfig::default();
+        ppo_cfg.minibatch_size = minibatch_size.max(32);
+
+        #[cfg(feature = "gpu")]
+        let (gpu, device_label) = match device {
+            ComputeDevice::Cpu => (None, "CPU (Rayon multi-core)".to_string()),
+            ComputeDevice::Auto => match GpuPpoEngine::try_new(ppo_cfg.minibatch_size) {
+                Ok(engine) => {
+                    let lbl = format!("GPU: {} ({})", engine.adapter_name, engine.backend_name);
+                    (Some(engine), lbl)
+                }
+                Err(_) => (None, "CPU (Rayon multi-core — no hardware GPU found)".to_string()),
+            },
+            ComputeDevice::Gpu => {
+                let engine = GpuPpoEngine::try_new(ppo_cfg.minibatch_size)?;
+                let lbl = format!("GPU: {} ({})", engine.adapter_name, engine.backend_name);
+                (Some(engine), lbl)
+            }
+        };
+
+        #[cfg(not(feature = "gpu"))]
+        let device_label = match device {
+            ComputeDevice::Gpu => {
+                return Err("Binary was compiled without `--features gpu`. Rebuild with `--features gpu`.".to_string());
+            }
+            _ => "CPU (Rayon multi-core)".to_string(),
+        };
+
+        Ok(Self {
             nets,
             adams,
             stats,
-            ppo_cfg: PpoConfig::default(),
+            ppo_cfg,
             total_env_steps: 0,
             total_episodes: 0,
             last_metrics: UpdateMetrics::default(),
-        }
+            device_label,
+            #[cfg(feature = "gpu")]
+            gpu,
+        })
     }
 
     pub fn net(&self, elem: Element) -> &ActorCriticNet {
         &self.nets[elem.index()]
     }
 
-    /// Equivalent simulated "training hours" at 60 FPS real-time (1 hour = 216,000 steps).
     pub fn simulated_hours(&self) -> f32 {
         self.total_env_steps as f32 / 216_000.0
     }
@@ -197,6 +247,32 @@ impl BrainPool {
         self.total_env_steps += (num_envs * steps_per_env) as u64;
 
         let cfg = self.ppo_cfg.clone();
+
+        #[cfg(feature = "gpu")]
+        let metrics_per_elem: Vec<(usize, UpdateMetrics, usize)> = if let Some(gpu) = &self.gpu {
+            let mut rng = rand::thread_rng();
+            (0..Element::COUNT)
+                .map(|e| {
+                    let count = merged[e].len();
+                    let m = ppo_update_gpu(gpu, &mut self.nets[e], &mut self.adams[e], &merged[e], &cfg, &mut rng);
+                    (e, m, count)
+                })
+                .collect()
+        } else {
+            self.nets
+                .par_iter_mut()
+                .zip(self.adams.par_iter_mut())
+                .enumerate()
+                .map(|(e, (net, adam))| {
+                    let mut rng = rand::thread_rng();
+                    let count = merged[e].len();
+                    let m = ppo_update(net, adam, &merged[e], &cfg, &mut rng);
+                    (e, m, count)
+                })
+                .collect()
+        };
+
+        #[cfg(not(feature = "gpu"))]
         let metrics_per_elem: Vec<(usize, UpdateMetrics, usize)> = self
             .nets
             .par_iter_mut()

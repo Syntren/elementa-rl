@@ -1,20 +1,44 @@
-use clap::{Parser, Subcommand};
-use elementa_rl::rl::BrainPool;
+use clap::{Parser, Subcommand, ValueEnum};
+use elementa_rl::rl::{BrainPool, ComputeDevice};
 use elementa_rl::sim::Element;
 use elementa_rl::tournament::run_video_tournament;
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum DeviceArg {
+    /// Automatically use hardware GPU (Vulkan/Metal/DX12) if available, otherwise CPU
+    Auto,
+    /// Force multi-core Rayon CPU
+    Cpu,
+    /// Force hardware GPU (errors if no GPU adapter is available)
+    Gpu,
+}
+
+impl From<DeviceArg> for ComputeDevice {
+    fn from(d: DeviceArg) -> Self {
+        match d {
+            DeviceArg::Auto => ComputeDevice::Auto,
+            DeviceArg::Cpu => ComputeDevice::Cpu,
+            DeviceArg::Gpu => ComputeDevice::Gpu,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "elementa-rl",
     version,
-    about = "1-to-1 Physics-Based Elemental Bending Deep RL Simulation in Pure Rust (Winter, Everest, Fenix, Avian, Aaizen)"
+    about = "1-to-1 Physics-Based Elemental Bending Deep RL Simulation in Pure Rust (CPU + wgpu GPU)"
 )]
 struct Cli {
     /// Directory containing saved element checkpoints (*.json) to load on startup
     #[arg(long, global = true)]
     load: Option<PathBuf>,
+
+    /// Compute device for PPO neural network training (auto, gpu, cpu)
+    #[arg(long, global = true, value_enum, default_value_t = DeviceArg::Auto)]
+    device: DeviceArg,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -25,7 +49,7 @@ enum Commands {
     /// Launch the interactive GUI arena & live training dashboard
     Gui,
 
-    /// Run headless multi-core PPO training at maximum speed (auto-resumes existing checkpoints!)
+    /// Run headless GPU/CPU PPO training at maximum speed (auto-resumes existing checkpoints!)
     Train {
         /// Additional environment steps to train in THIS run (added on top of loaded steps)
         #[arg(long, default_value_t = 500_000)]
@@ -38,6 +62,10 @@ enum Commands {
         /// Steps collected per arena before each PPO update
         #[arg(long, default_value_t = 512)]
         horizon: usize,
+
+        /// PPO minibatch size (larger values like 512-1024 saturate GPUs like Tesla T4!)
+        #[arg(long, default_value_t = 512)]
+        minibatch: usize,
 
         /// Directory for reading/saving trained neural network checkpoints
         #[arg(long, default_value = "models")]
@@ -58,12 +86,13 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
+    let compute_device: ComputeDevice = cli.device.into();
 
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Gui => {
             #[cfg(feature = "gui")]
             {
-                if let Err(e) = elementa_rl::ui::run_gui(cli.load) {
+                if let Err(e) = elementa_rl::ui::run_gui(cli.load, compute_device) {
                     eprintln!("GUI error: {}", e);
                     std::process::exit(1);
                 }
@@ -78,11 +107,19 @@ fn main() {
             steps,
             envs,
             horizon,
+            minibatch,
             save,
             save_every,
             fresh,
         } => {
-            let mut pool = BrainPool::new();
+            let mut pool = match BrainPool::new_with_device(compute_device, minibatch) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Failed to initialize compute device: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            println!("Compute Backend: {}", pool.device_label);
 
             if !fresh {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
@@ -113,11 +150,12 @@ fn main() {
             };
 
             println!(
-                "Starting headless multi-core PPO training: +{} steps (target={} total) | envs={} | horizon={} | save={}",
+                "Starting PPO training: +{} steps (target={} total) | envs={} | horizon={} | minibatch={} | save={}",
                 steps,
                 target_steps,
                 envs,
                 horizon,
+                minibatch,
                 save.display()
             );
             let start = Instant::now();
@@ -174,7 +212,7 @@ fn main() {
             }
         }
         Commands::Tournament => {
-            let mut pool = BrainPool::new();
+            let mut pool = BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init");
             let dir = cli.load.unwrap_or_else(|| PathBuf::from("models"));
             match pool.load_dir(&dir) {
                 Ok(n) => println!("Loaded {} brains from {}", n, dir.display()),

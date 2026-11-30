@@ -1,21 +1,25 @@
 [package]
 name = "elementa-rl"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "1-to-1 physics-based elemental bending Deep RL (PPO) combat simulation in pure Rust — Winter (Water), Everest (Earth), Fenix (Fire), Avian (Air), and Aaizen (Avatar)."
+description = "1-to-1 physics-based elemental bending Deep RL (PPO) combat simulation in pure Rust with wgpu GPU compute shaders — Winter, Everest, Fenix, Avian, and Aaizen (Avatar)."
 license = "MIT"
 readme = "README.md"
-keywords = ["reinforcement-learning", "ppo", "neural-network", "physics", "simulation"]
+keywords = ["reinforcement-learning", "ppo", "wgpu", "gpu", "physics"]
 categories = ["simulation", "science", "games"]
 
 [features]
-default = ["gui"]
+default = ["gui", "gpu"]
 gui = ["dep:eframe", "dep:egui"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
 eframe = { version = "0.29", optional = true }
 egui = { version = "0.29", optional = true }
+wgpu = { version = "22", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1.16", features = ["derive"], optional = true }
 rand = "0.8"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
