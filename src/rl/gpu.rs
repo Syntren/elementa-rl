@@ -43,7 +43,7 @@ struct GpuSampleMeta {
 
 /// Flattened weight layout matching both CPU `ActorCriticNet` and GPU `weights` buffer.
 const W1_OFFSET: usize = 0;
-const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 4864
+const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 5632
 const B1_OFFSET: usize = W1_OFFSET + W1_LEN;
 const B1_LEN: usize = HIDDEN_1; // 128
 
@@ -62,7 +62,11 @@ const WC_LEN: usize = HIDDEN_2; // 128
 const BC_OFFSET: usize = WC_OFFSET + WC_LEN;
 const BC_LEN: usize = 1;
 
-pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 24858 floats (~99 KB)
+pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 25626 floats (~100 KB)
+
+const _: () = assert!(
+    OBS_DIM == 44 && HIDDEN_1 == 128 && HIDDEN_2 == 128 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 25626
+);
 
 const WGSL_SHADER: &str = r#"
 struct PpoParams {
@@ -165,10 +169,10 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Compute factored softmax, log_prob, and entropy across the 5 heads: [3, 2, 12, 2, 6]
-    let meta = meta_buf[s];
+    let sample_meta = meta_buf[s];
     var head_offsets = array<u32, 5>(0u, 3u, 5u, 17u, 19u);
     var head_sizes = array<u32, 5>(3u, 2u, 12u, 2u, 6u);
-    var chosen = array<u32, 5>(meta.act_move, meta.act_jump, meta.act_angle, meta.act_range, meta.act_mode);
+    var chosen = array<u32, 5>(sample_meta.act_move, sample_meta.act_jump, sample_meta.act_angle, sample_meta.act_range, sample_meta.act_mode);
 
     var probs: array<f32, 25>;
     var head_ent: array<f32, 5>;
@@ -204,8 +208,8 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // PPO clipped surrogate
-    let adv = meta.advantage;
-    let ratio = exp(clamp(new_log_prob - meta.old_log_prob, -10.0, 10.0));
+    let adv = sample_meta.advantage;
+    let ratio = exp(clamp(new_log_prob - sample_meta.old_log_prob, -10.0, 10.0));
     let surr1 = ratio * adv;
     let surr2 = clamp(ratio, 1.0 - params.clip_eps, 1.0 + params.clip_eps) * adv;
     let pg_loss = -min(surr1, surr2);
@@ -231,7 +235,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Value loss & d_value
-    let v_err = val - meta.ret_target;
+    let v_err = val - sample_meta.ret_target;
     let vf_loss = 0.5 * v_err * v_err;
     let d_val = params.vf_coef * v_err * params.inv_batch;
     dval_buf[s] = d_val;
@@ -390,12 +394,25 @@ impl GpuPpoEngine {
             return Err(format!("Only software adapter '{}' found; skipping GPU", info.name));
         }
 
+        let adapter_limits = adapter.limits();
+        const REQUIRED_STORAGE_BUFFERS: u32 = 11;
+        if adapter_limits.max_storage_buffers_per_shader_stage < REQUIRED_STORAGE_BUFFERS {
+            return Err(format!(
+                "GPU adapter '{}' only supports {} storage buffers per shader stage (need {})",
+                info.name,
+                adapter_limits.max_storage_buffers_per_shader_stage,
+                REQUIRED_STORAGE_BUFFERS
+            ));
+        }
+        let mut required_limits = wgpu::Limits::downlevel_defaults();
+        required_limits.max_storage_buffers_per_shader_stage = REQUIRED_STORAGE_BUFFERS;
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("ElementaRL GPU PPO Device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
@@ -600,7 +617,7 @@ impl GpuPpoEngine {
             cpass.set_pipeline(&self.fwd_pipeline);
             cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
 
-            // Pass 2: Parallel Weight Gradient Reduction across all 24,858 parameters
+            // Pass 2: Parallel Weight Gradient Reduction across all 25,626 parameters
             cpass.set_pipeline(&self.red_pipeline);
             cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
         }
