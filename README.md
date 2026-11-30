@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.4.0</h1>
+<h1 align="center">ElementaRL v0.5.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,19 @@
 </p>
 
 ---
+
+## What's New in v0.5.0
+
+- **1-to-1 Video Pixel-Art Metaball Renderer (`160 × 90` RLE grid)**:
+  - **Water**: Continuous pixel-art liquid waves, puddles, splashes, and rideable water clouds with bright cyan surface rim, royal-blue interior, and deep navy core.
+  - **Ice**: Spiky frosted glacier chunks with bright white-cyan rim that shatter and stick to opponents.
+  - **Fire & Blue Fire**: Continuous dark-outlined pixel-art flame ribbons and giant **swirling fireballs** (tangential vortex gather).
+  - **Air**: Translucent pixel-art **crescent blast walls**, 7-wave expanding **fan gusts**, thick swirling **Air Shield rings**, and 6-arm spinning **Air Vortex pinwheels**.
+  - **Rotated Rigid Earth & KO Benders**: Earth blocks physically rotate and tumble with beveled 3D shading and molten-orange heat glow; KO'd benders tumble sideways in greyscale.
+- **4-Element + Avatar Combat Rebalance**:
+  - **Everest (Earth)**: `120 HP`, `0.72×` knockback resistance, cheaper chi costs, safe carving offset (no self-pit suicides), and **Earth blocks now physically block ALL enemy projectiles** (Fire, Water, Ice, and Air).
+  - **Avian (Air)**: Removed triple-stacked knockback; low direct HP chip (`1.8`) paired with crisp crescent deflection, high mobility, and skillful ring-out pressure.
+  - **Winter (Water)** & **Fenix (Fire)**: Long-lived `8.5s` SPH fluid puddles for freezing/riding/lightning conduction, balanced flame/blue-fire/ice DPS, and full checkpoint compatibility with `v0.4.0` (`56 → 192 → 192`).
 
 ## What's New in v0.4.0
 

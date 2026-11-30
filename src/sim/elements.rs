@@ -93,29 +93,40 @@ impl Element {
 
     pub fn max_hp(self) -> f32 {
         match self {
-            Element::Earth => 115.0,
+            Element::Earth => 120.0,
             Element::Avatar => 115.0,
             _ => 100.0,
         }
     }
 
+    /// Knockback resistance multiplier (lower = heavier stance, harder to ring out).
+    pub fn knockback_scale(self) -> f32 {
+        match self {
+            Element::Earth => 0.72,
+            Element::Avatar => 0.90,
+            Element::Water => 0.95,
+            Element::Fire => 1.00,
+            Element::Air => 1.08,
+        }
+    }
+
     pub fn move_speed(self) -> f32 {
         match self {
-            Element::Air => 310.0,
+            Element::Air => 315.0,
             Element::Avatar => 295.0,
             Element::Fire => 285.0,
-            Element::Water => 275.0,
-            Element::Earth => 255.0,
+            Element::Water => 278.0,
+            Element::Earth => 262.0,
         }
     }
 
     pub fn jump_speed(self) -> f32 {
         match self {
-            Element::Air => 560.0,
+            Element::Air => 565.0,
             Element::Avatar => 535.0,
-            Element::Fire => 510.0,
-            Element::Water => 505.0,
-            Element::Earth => 480.0,
+            Element::Fire => 515.0,
+            Element::Water => 510.0,
+            Element::Earth => 495.0,
         }
     }
 
@@ -124,24 +135,24 @@ impl Element {
         match self {
             Element::Water => [
                 "Rest",
-                "Pouch Water >",
-                "Draw Water <",
-                "Freeze / Ice",
+                "Water Wave >",
+                "Draw / Ride <",
+                "Freeze Ice",
                 "Melt Ice",
-                "Launch Water >",
+                "Tidal Surge >",
             ],
             Element::Earth => [
                 "Rest",
                 "Medium Block >",
-                "Draw Earth <",
-                "Small Chunks >",
-                "Large Column",
-                "Hurl All >",
+                "Lift / Ride <",
+                "Rock Chunks >",
+                "Earth Pillar",
+                "Hurl Barrage >",
             ],
             Element::Fire => [
                 "Rest",
                 "Fire Stream >",
-                "Gather Fire <",
+                "Swirl Ball <",
                 "Blue Fire >",
                 "Lightning",
                 "Throw Ball >",
@@ -149,7 +160,7 @@ impl Element {
             Element::Air => [
                 "Rest",
                 "Air Blast >",
-                "Reverse Pull <",
+                "Air Pull <",
                 "Air Gust >",
                 "Air Shield",
                 "Air Vortex",
