@@ -1,12 +1,12 @@
 [package]
 name = "elementa-rl"
-version = "0.3.0"
+version = "0.9.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "1-to-1 physics-based elemental bending Deep RL (PPO) combat simulation in pure Rust with wgpu GPU compute shaders — Winter, Everest, Fenix, Avian, and Aaizen (Avatar)."
+description = "Physics-based elemental bending Deep RL (PPO) simulation in pure Rust with SPH fluid water, 2D gas wind field, League Self-Play (PFSP + Elo + Hall of Fame), and wgpu GPU compute shaders."
 license = "MIT"
 readme = "README.md"
-keywords = ["reinforcement-learning", "ppo", "wgpu", "gpu", "physics"]
+keywords = ["reinforcement-learning", "ppo", "wgpu", "gpu", "physics", "sph"]
 categories = ["simulation", "science", "games"]
 
 [features]

@@ -1,6 +1,7 @@
 //! Pure-Rust GPU Compute Backend using `wgpu` (Vulkan / Metal / DX12).
 //! Executes batched PPO Actor-Critic forward pass, clipped surrogate loss + entropy gradients,
 //! activation backprop, and parallel weight gradient reduction directly on the GPU.
+//! Architecture: 56 -> 192 -> 192 -> 25 + 1 (53,018 parameters).
 
 use crate::rl::nn::{ActorCriticNet, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
 use crate::rl::ppo::{PpoConfig, Transition};
@@ -38,34 +39,34 @@ struct GpuSampleMeta {
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
-    _pad2: f32,
+    old_value: f32,
 }
 
 /// Flattened weight layout matching both CPU `ActorCriticNet` and GPU `weights` buffer.
 const W1_OFFSET: usize = 0;
-const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 5632
-const B1_OFFSET: usize = W1_OFFSET + W1_LEN;
-const B1_LEN: usize = HIDDEN_1; // 128
+const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 10752
+const B1_OFFSET: usize = W1_OFFSET + W1_LEN; // 10752
+const B1_LEN: usize = HIDDEN_1; // 192
 
-const W2_OFFSET: usize = B1_OFFSET + B1_LEN;
-const W2_LEN: usize = HIDDEN_2 * HIDDEN_1; // 16384
-const B2_OFFSET: usize = W2_OFFSET + W2_LEN;
-const B2_LEN: usize = HIDDEN_2; // 128
+const W2_OFFSET: usize = B1_OFFSET + B1_LEN; // 10944
+const W2_LEN: usize = HIDDEN_2 * HIDDEN_1; // 36864
+const B2_OFFSET: usize = W2_OFFSET + W2_LEN; // 47808
+const B2_LEN: usize = HIDDEN_2; // 192
 
-const WA_OFFSET: usize = B2_OFFSET + B2_LEN;
-const WA_LEN: usize = TOTAL_LOGITS * HIDDEN_2; // 3200
-const BA_OFFSET: usize = WA_OFFSET + WA_LEN;
+const WA_OFFSET: usize = B2_OFFSET + B2_LEN; // 48000
+const WA_LEN: usize = TOTAL_LOGITS * HIDDEN_2; // 4800
+const BA_OFFSET: usize = WA_OFFSET + WA_LEN; // 52800
 const BA_LEN: usize = TOTAL_LOGITS; // 25
 
-const WC_OFFSET: usize = BA_OFFSET + BA_LEN;
-const WC_LEN: usize = HIDDEN_2; // 128
-const BC_OFFSET: usize = WC_OFFSET + WC_LEN;
+const WC_OFFSET: usize = BA_OFFSET + BA_LEN; // 52825
+const WC_LEN: usize = HIDDEN_2; // 192
+const BC_OFFSET: usize = WC_OFFSET + WC_LEN; // 53017
 const BC_LEN: usize = 1;
 
-pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 25626 floats (~100 KB)
+pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 53018 floats (~212 KB)
 
 const _: () = assert!(
-    OBS_DIM == 44 && HIDDEN_1 == 128 && HIDDEN_2 == 128 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 25626
+    OBS_DIM == 56 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 53018
 );
 
 const WGSL_SHADER: &str = r#"
@@ -94,7 +95,7 @@ struct SampleMeta {
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
-    _pad2: f32,
+    old_value: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: PpoParams;
@@ -107,19 +108,19 @@ struct SampleMeta {
 @group(0) @binding(7) var<storage, read_write> dh2_buf: array<f32>;
 @group(0) @binding(8) var<storage, read_write> dlogits_buf: array<f32>;
 @group(0) @binding(9) var<storage, read_write> dval_buf: array<f32>;
-@group(0) @binding(10) var<storage, read_write> metrics_buf: array<f32>; // [pg, vf, ent] per sample
+@group(0) @binding(10) var<storage, read_write> metrics_buf: array<f32>; // [pg, vf, ent, approx_kl] per sample
 @group(0) @binding(11) var<storage, read_write> grads_out: array<f32>;
 
 const W1_OFF: u32 = 0u;
-const B1_OFF: u32 = 5632u;
-const W2_OFF: u32 = 5760u;
-const B2_OFF: u32 = 22144u;
-const WA_OFF: u32 = 22272u;
-const BA_OFF: u32 = 25472u;
-const WC_OFF: u32 = 25497u;
-const BC_OFF: u32 = 25625u;
+const B1_OFF: u32 = 10752u;
+const W2_OFF: u32 = 10944u;
+const B2_OFF: u32 = 47808u;
+const WA_OFF: u32 = 48000u;
+const BA_OFF: u32 = 52800u;
+const WC_OFF: u32 = 52825u;
+const BC_OFF: u32 = 53017u;
 
-// Pass 1: Forward + PPO Clipped Loss + Activation Backprop (1 thread per sample in minibatch)
+// Pass 1: Forward + PPO Clipped Loss + Value Clipping + Activation Backprop (1 thread per sample)
 @compute @workgroup_size(64)
 fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = gid.x;
@@ -127,26 +128,26 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let obs_base = s * 44u;
-    let h1_base = s * 128u;
-    let h2_base = s * 128u;
+    let obs_base = s * 56u;
+    let h1_base = s * 192u;
+    let h2_base = s * 192u;
     let lg_base = s * 25u;
 
     // Layer 1: h1 = tanh(W1 * obs + b1)
-    for (var o: u32 = 0u; o < 128u; o = o + 1u) {
+    for (var o: u32 = 0u; o < 192u; o = o + 1u) {
         var sum = weights[B1_OFF + o];
-        let row = W1_OFF + o * 44u;
-        for (var i: u32 = 0u; i < 44u; i = i + 1u) {
+        let row = W1_OFF + o * 56u;
+        for (var i: u32 = 0u; i < 56u; i = i + 1u) {
             sum = sum + weights[row + i] * obs_buf[obs_base + i];
         }
         h1_buf[h1_base + o] = tanh(sum);
     }
 
     // Layer 2: h2 = tanh(W2 * h1 + b2)
-    for (var o: u32 = 0u; o < 128u; o = o + 1u) {
+    for (var o: u32 = 0u; o < 192u; o = o + 1u) {
         var sum = weights[B2_OFF + o];
-        let row = W2_OFF + o * 128u;
-        for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+        let row = W2_OFF + o * 192u;
+        for (var i: u32 = 0u; i < 192u; i = i + 1u) {
             sum = sum + weights[row + i] * h1_buf[h1_base + i];
         }
         h2_buf[h2_base + o] = tanh(sum);
@@ -156,19 +157,19 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     var logits: array<f32, 25>;
     for (var o: u32 = 0u; o < 25u; o = o + 1u) {
         var sum = weights[BA_OFF + o];
-        let row = WA_OFF + o * 128u;
-        for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+        let row = WA_OFF + o * 192u;
+        for (var i: u32 = 0u; i < 192u; i = i + 1u) {
             sum = sum + weights[row + i] * h2_buf[h2_base + i];
         }
         logits[o] = sum;
     }
 
     var val = weights[BC_OFF];
-    for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+    for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         val = val + weights[WC_OFF + i] * h2_buf[h2_base + i];
     }
 
-    // Compute factored softmax, log_prob, and entropy across the 5 heads: [3, 2, 12, 2, 6]
+    // Factored softmax, log_prob, and entropy across 5 heads: [3, 2, 12, 2, 6]
     let sample_meta = meta_buf[s];
     var head_offsets = array<u32, 5>(0u, 3u, 5u, 17u, 19u);
     var head_sizes = array<u32, 5>(3u, 2u, 12u, 2u, 6u);
@@ -207,9 +208,11 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         new_log_prob = new_log_prob + log(max(probs[off + a], 1e-8));
     }
 
-    // PPO clipped surrogate
+    // PPO clipped surrogate + approximate KL
     let adv = sample_meta.advantage;
-    let ratio = exp(clamp(new_log_prob - sample_meta.old_log_prob, -10.0, 10.0));
+    let log_ratio = clamp(new_log_prob - sample_meta.old_log_prob, -10.0, 10.0);
+    let ratio = exp(log_ratio);
+    let approx_kl = (ratio - 1.0) - log_ratio;
     let surr1 = ratio * adv;
     let surr2 = clamp(ratio, 1.0 - params.clip_eps, 1.0 + params.clip_eps) * adv;
     let pg_loss = -min(surr1, surr2);
@@ -234,31 +237,40 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Value loss & d_value
+    // Clipped Value Loss (prevents critic explosion!)
     let v_err = val - sample_meta.ret_target;
-    let vf_loss = 0.5 * v_err * v_err;
-    let d_val = params.vf_coef * v_err * params.inv_batch;
+    let v_clipped = sample_meta.old_value + clamp(val - sample_meta.old_value, -params.clip_eps * 2.0, params.clip_eps * 2.0);
+    let v_err_clip = v_clipped - sample_meta.ret_target;
+    let vf_loss_unclipped = 0.5 * v_err * v_err;
+    let vf_loss_clipped = 0.5 * v_err_clip * v_err_clip;
+    let vf_loss = max(vf_loss_unclipped, vf_loss_clipped);
+
+    var d_val: f32 = 0.0;
+    if (vf_loss_unclipped >= vf_loss_clipped || abs(val - sample_meta.old_value) <= params.clip_eps * 2.0) {
+        d_val = params.vf_coef * v_err * params.inv_batch;
+    }
     dval_buf[s] = d_val;
 
-    metrics_buf[s * 3u + 0u] = pg_loss;
-    metrics_buf[s * 3u + 1u] = vf_loss;
-    metrics_buf[s * 3u + 2u] = total_ent;
+    metrics_buf[s * 4u + 0u] = pg_loss;
+    metrics_buf[s * 4u + 1u] = vf_loss;
+    metrics_buf[s * 4u + 2u] = total_ent;
+    metrics_buf[s * 4u + 3u] = approx_kl;
 
     // Backprop to h2
-    for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+    for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         var g = weights[WC_OFF + i] * d_val;
         for (var o: u32 = 0u; o < 25u; o = o + 1u) {
-            g = g + weights[WA_OFF + o * 128u + i] * dlogits_buf[lg_base + o];
+            g = g + weights[WA_OFF + o * 192u + i] * dlogits_buf[lg_base + o];
         }
         let h2v = h2_buf[h2_base + i];
         dh2_buf[h2_base + i] = g * (1.0 - h2v * h2v);
     }
 
     // Backprop to h1
-    for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+    for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         var g: f32 = 0.0;
-        for (var o: u32 = 0u; o < 128u; o = o + 1u) {
-            g = g + weights[W2_OFF + o * 128u + i] * dh2_buf[h2_base + o];
+        for (var o: u32 = 0u; o < 192u; o = o + 1u) {
+            g = g + weights[W2_OFF + o * 192u + i] * dh2_buf[h2_base + o];
         }
         let h1v = h1_buf[h1_base + i];
         dh1_buf[h1_base + i] = g * (1.0 - h1v * h1v);
@@ -269,7 +281,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= 25626u) {
+    if (p >= 53018u) {
         return;
     }
 
@@ -277,39 +289,39 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let B = params.batch_size;
 
     if (p < B1_OFF) {
-        // W1 [128 x 44]
-        let o = p / 44u;
-        let i = p % 44u;
+        // W1 [192 x 56]
+        let o = p / 56u;
+        let i = p % 56u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 128u + o] * obs_buf[s * 44u + i];
+            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 56u + i];
         }
     } else if (p < W2_OFF) {
-        // B1 [128]
+        // B1 [192]
         let o = p - B1_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 128u + o];
+            acc = acc + dh1_buf[s * 192u + o];
         }
     } else if (p < B2_OFF) {
-        // W2 [128 x 128]
+        // W2 [192 x 192]
         let local_p = p - W2_OFF;
-        let o = local_p / 128u;
-        let i = local_p % 128u;
+        let o = local_p / 192u;
+        let i = local_p % 192u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh2_buf[s * 128u + o] * h1_buf[s * 128u + i];
+            acc = acc + dh2_buf[s * 192u + o] * h1_buf[s * 192u + i];
         }
     } else if (p < WA_OFF) {
-        // B2 [128]
+        // B2 [192]
         let o = p - B2_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh2_buf[s * 128u + o];
+            acc = acc + dh2_buf[s * 192u + o];
         }
     } else if (p < BA_OFF) {
-        // WA [25 x 128]
+        // WA [25 x 192]
         let local_p = p - WA_OFF;
-        let o = local_p / 128u;
-        let i = local_p % 128u;
+        let o = local_p / 192u;
+        let i = local_p % 192u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 25u + o] * h2_buf[s * 128u + i];
+            acc = acc + dlogits_buf[s * 25u + o] * h2_buf[s * 192u + i];
         }
     } else if (p < WC_OFF) {
         // BA [25]
@@ -318,10 +330,10 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
             acc = acc + dlogits_buf[s * 25u + o];
         }
     } else if (p < BC_OFF) {
-        // WC [128]
+        // WC [192]
         let i = p - WC_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dval_buf[s] * h2_buf[s * 128u + i];
+            acc = acc + dval_buf[s] * h2_buf[s * 192u + i];
         }
     } else {
         // BC [1]
@@ -489,11 +501,11 @@ impl GpuPpoEngine {
         let dh2_buf = mk_buf("dh2", max_batch * HIDDEN_2 * 4, rw_stor);
         let dlogits_buf = mk_buf("dlogits", max_batch * TOTAL_LOGITS * 4, rw_stor);
         let dval_buf = mk_buf("dval", max_batch * 4, rw_stor);
-        let metrics_buf = mk_buf("metrics", max_batch * 3 * 4, rw_stor | wgpu::BufferUsages::COPY_SRC);
+        let metrics_buf = mk_buf("metrics", max_batch * 4 * 4, rw_stor | wgpu::BufferUsages::COPY_SRC);
         let grads_buf = mk_buf("grads", TOTAL_PARAMS * 4, rw_stor | wgpu::BufferUsages::COPY_SRC);
 
         let grads_staging = mk_buf("grads_staging", TOTAL_PARAMS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        let metrics_staging = mk_buf("metrics_staging", max_batch * 3 * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let metrics_staging = mk_buf("metrics_staging", max_batch * 4 * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PPO BindGroup"),
@@ -546,23 +558,21 @@ impl GpuPpoEngine {
     }
 
     /// Execute one PPO minibatch forward + loss + backprop + gradient reduction on the GPU.
-    /// Returns `(sum_pg_loss, sum_vf_loss, sum_entropy)` and writes exact gradients into `grads`.
+    /// Returns `(sum_pg_loss, sum_vf_loss, sum_entropy, sum_approx_kl)` and writes exact gradients into `grads`.
     pub fn compute_minibatch_grads(
         &self,
         net: &ActorCriticNet,
         transitions: &[Transition],
         indices: &[usize],
-        advantages: &[f32],
-        returns: &[f32],
         cfg: &PpoConfig,
+        ent_coef: f32,
         grads: &mut NetGrads,
-    ) -> (f32, f32, f32) {
+    ) -> (f32, f32, f32, f32) {
         let b = indices.len().min(self.max_batch);
         if b == 0 {
-            return (0.0, 0.0, 0.0);
+            return (0.0, 0.0, 0.0, 0.0);
         }
 
-        // Pack inputs
         let mut obs_flat = Vec::with_capacity(b * OBS_DIM);
         let mut metas = Vec::with_capacity(b);
         for &idx in &indices[..b] {
@@ -576,9 +586,9 @@ impl GpuPpoEngine {
                 act_mode: tr.action.bend_mode as u32,
                 _pad: 0,
                 old_log_prob: tr.old_log_prob,
-                advantage: advantages[idx],
-                ret_target: returns[idx],
-                _pad2: 0.0,
+                advantage: tr.advantage,
+                ret_target: tr.ret_target,
+                old_value: tr.value,
             });
         }
 
@@ -594,7 +604,7 @@ impl GpuPpoEngine {
             _pad2: 0,
             clip_eps: cfg.clip_eps,
             vf_coef: cfg.vf_coef,
-            ent_coef: cfg.ent_coef,
+            ent_coef,
             inv_batch: 1.0 / b as f32,
         };
 
@@ -617,13 +627,13 @@ impl GpuPpoEngine {
             cpass.set_pipeline(&self.fwd_pipeline);
             cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
 
-            // Pass 2: Parallel Weight Gradient Reduction across all 25,626 parameters
+            // Pass 2: Parallel Weight Gradient Reduction across all 53,018 parameters
             cpass.set_pipeline(&self.red_pipeline);
             cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
         }
 
         let grad_bytes = (TOTAL_PARAMS * 4) as u64;
-        let metric_bytes = (b * 3 * 4) as u64;
+        let metric_bytes = (b * 4 * 4) as u64;
         encoder.copy_buffer_to_buffer(&self.grads_buf, 0, &self.grads_staging, 0, grad_bytes);
         encoder.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, metric_bytes);
 
@@ -648,20 +658,21 @@ impl GpuPpoEngine {
         }
         self.grads_staging.unmap();
 
-        let (mut sum_pg, mut sum_vf, mut sum_ent) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         {
             let m_view = m_slice.get_mapped_range();
             let m_floats: &[f32] = bytemuck::cast_slice(&m_view);
             for s in 0..b {
-                sum_pg += m_floats[s * 3];
-                sum_vf += m_floats[s * 3 + 1];
-                sum_ent += m_floats[s * 3 + 2];
+                sum_pg += m_floats[s * 4];
+                sum_vf += m_floats[s * 4 + 1];
+                sum_ent += m_floats[s * 4 + 2];
+                sum_kl += m_floats[s * 4 + 3];
             }
         }
         self.metrics_staging.unmap();
 
         let _ = &self.bgl;
-        (sum_pg, sum_vf, sum_ent)
+        (sum_pg, sum_vf, sum_ent, sum_kl)
     }
 }
 

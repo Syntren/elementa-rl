@@ -14,6 +14,7 @@ pub struct PpoConfig {
     pub ent_coef: f32,
     pub lr: f32,
     pub max_grad_norm: f32,
+    pub target_kl: f32,
     pub epochs: usize,
     pub minibatch_size: usize,
 }
@@ -25,9 +26,10 @@ impl Default for PpoConfig {
             gae_lambda: 0.95,
             clip_eps: 0.2,
             vf_coef: 0.5,
-            ent_coef: 0.015,
+            ent_coef: 0.020,
             lr: 3e-4,
             max_grad_norm: 0.5,
+            target_kl: 0.03,
             epochs: 4,
             minibatch_size: 256,
         }
@@ -42,6 +44,10 @@ pub struct Transition {
     pub value: f32,
     pub reward: f32,
     pub done: bool,
+    /// Pre-computed per-trajectory GAE advantage (never corrupted across workers or mirror matches!).
+    pub advantage: f32,
+    /// Pre-computed per-trajectory lambda-return target.
+    pub ret_target: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,37 +56,49 @@ pub struct UpdateMetrics {
     pub value_loss: f32,
     pub entropy: f32,
     pub mean_reward: f32,
+    pub approx_kl: f32,
 }
 
-pub fn compute_gae(transitions: &[Transition], gamma: f32, lambda: f32) -> (Vec<f32>, Vec<f32>) {
-    let n = transitions.len();
-    let mut advantages = vec![0.0f32; n];
-    let mut returns = vec![0.0f32; n];
-    let mut gae = 0.0f32;
-
-    for t in (0..n).rev() {
-        let next_non_terminal = if transitions[t].done { 0.0 } else { 1.0 };
-        let next_value = if t + 1 < n && !transitions[t].done {
-            transitions[t + 1].value
-        } else {
-            0.0
-        };
-        let delta = transitions[t].reward + gamma * next_value * next_non_terminal - transitions[t].value;
-        gae = delta + gamma * lambda * next_non_terminal * gae;
-        advantages[t] = gae;
-        returns[t] = gae + transitions[t].value;
+/// Compute exact GAE advantages & returns strictly within a single continuous fighter trajectory,
+/// properly bootstrapping `last_value` if truncated at horizon end (or `0.0` if terminal).
+pub fn finalize_trajectory_gae(
+    traj: &mut [Transition],
+    last_value: f32,
+    gamma: f32,
+    lambda: f32,
+) {
+    let n = traj.len();
+    if n == 0 {
+        return;
     }
-
-    (advantages, returns)
+    let mut gae = 0.0f32;
+    for t in (0..n).rev() {
+        let non_terminal = if traj[t].done { 0.0 } else { 1.0 };
+        let next_v = if traj[t].done {
+            0.0
+        } else if t + 1 < n {
+            traj[t + 1].value
+        } else {
+            last_value
+        };
+        let delta = traj[t].reward + gamma * next_v * non_terminal - traj[t].value;
+        gae = delta + gamma * lambda * non_terminal * gae;
+        traj[t].advantage = gae;
+        traj[t].ret_target = gae + traj[t].value;
+    }
 }
 
-fn normalize_advantages(advantages: &mut [f32]) {
-    let n = advantages.len().max(1) as f32;
-    let mean = advantages.iter().sum::<f32>() / n;
-    let var = advantages.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / n;
+fn normalize_advantages_in_place(transitions: &mut [Transition]) {
+    let n = transitions.len().max(1) as f32;
+    let mean = transitions.iter().map(|t| t.advantage).sum::<f32>() / n;
+    let var = transitions
+        .iter()
+        .map(|t| (t.advantage - mean) * (t.advantage - mean))
+        .sum::<f32>()
+        / n;
     let std = var.sqrt() + 1e-8;
-    for a in advantages.iter_mut() {
-        *a = (*a - mean) / std;
+    for t in transitions.iter_mut() {
+        t.advantage = (t.advantage - mean) / std;
     }
 }
 
@@ -88,8 +106,10 @@ fn normalize_advantages(advantages: &mut [f32]) {
 pub fn ppo_update(
     net: &mut ActorCriticNet,
     adam: &mut AdamState,
-    transitions: &[Transition],
+    transitions: &mut [Transition],
     cfg: &PpoConfig,
+    lr: f32,
+    ent_coef: f32,
     rng: &mut impl Rng,
 ) -> UpdateMetrics {
     let n = transitions.len();
@@ -97,8 +117,7 @@ pub fn ppo_update(
         return UpdateMetrics::default();
     }
 
-    let (mut advantages, returns) = compute_gae(transitions, cfg.gamma, cfg.gae_lambda);
-    normalize_advantages(&mut advantages);
+    normalize_advantages_in_place(transitions);
 
     let mean_reward = transitions.iter().map(|t| t.reward).sum::<f32>() / n as f32;
     let mut indices: Vec<usize> = (0..n).collect();
@@ -107,18 +126,20 @@ pub fn ppo_update(
     let mut total_pg_loss = 0.0f32;
     let mut total_vf_loss = 0.0f32;
     let mut total_ent = 0.0f32;
+    let mut total_kl = 0.0f32;
     let mut total_samples = 0usize;
 
-    for _ in 0..cfg.epochs {
+    'outer: for _ in 0..cfg.epochs {
         indices.shuffle(rng);
 
         for chunk in indices.chunks(cfg.minibatch_size) {
             let batch_scale = 1.0 / chunk.len() as f32;
+            let mut batch_kl = 0.0f32;
 
             for &idx in chunk {
                 let tr = &transitions[idx];
-                let adv = advantages[idx];
-                let ret = returns[idx];
+                let adv = tr.advantage;
+                let ret = tr.ret_target;
 
                 let cache = net.forward(&tr.obs);
                 let chosen = [
@@ -150,6 +171,9 @@ pub fn ppo_update(
 
                 let log_ratio = (new_log_prob - tr.old_log_prob).clamp(-10.0, 10.0);
                 let ratio = log_ratio.exp();
+                let approx_kl = (ratio - 1.0) - log_ratio;
+                batch_kl += approx_kl;
+
                 let surr1 = ratio * adv;
                 let surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv;
                 let pg_loss = -surr1.min(surr2);
@@ -178,26 +202,42 @@ pub fn ppo_update(
                         let one_hot = if j == a { 1.0 } else { 0.0 };
                         let d_pg_dz = d_loss_d_logp * (one_hot - p_slice[j]);
                         let log_pj = p_slice[j].max(1e-8).ln();
-                        let d_ent_dz = cfg.ent_coef * p_slice[j] * (log_pj + h_ent);
+                        let d_ent_dz = ent_coef * p_slice[j] * (log_pj + h_ent);
 
                         d_logits[offset + j] = (d_pg_dz + d_ent_dz) * batch_scale;
                     }
                     offset += size;
                 }
 
+                // Clipped value loss (matches GPU WGSL shader!)
                 let v_err = cache.value - ret;
-                let vf_loss = 0.5 * v_err * v_err;
-                let d_value = cfg.vf_coef * v_err * batch_scale;
+                let v_clip = tr.value + (cache.value - tr.value).clamp(-cfg.clip_eps * 2.0, cfg.clip_eps * 2.0);
+                let v_err_clip = v_clip - ret;
+                let vf_unclipped = 0.5 * v_err * v_err;
+                let vf_clipped = 0.5 * v_err_clip * v_err_clip;
+                let vf_loss = vf_unclipped.max(vf_clipped);
+
+                let d_value = if vf_unclipped >= vf_clipped || (cache.value - tr.value).abs() <= cfg.clip_eps * 2.0 {
+                    cfg.vf_coef * v_err * batch_scale
+                } else {
+                    0.0
+                };
 
                 net.backward(&tr.obs, &cache, &d_logits, d_value, &mut grads);
 
                 total_pg_loss += pg_loss;
                 total_vf_loss += vf_loss;
                 total_ent += entropy;
+                total_kl += approx_kl;
                 total_samples += 1;
             }
 
-            net.adam_step(&mut grads, adam, cfg.lr, cfg.max_grad_norm);
+            net.adam_step(&mut grads, adam, lr, cfg.max_grad_norm);
+
+            // KL early stopping prevents destructive policy collapse
+            if cfg.target_kl > 0.0 && (batch_kl * batch_scale) > cfg.target_kl * 1.5 {
+                break 'outer;
+            }
         }
     }
 
@@ -207,17 +247,21 @@ pub fn ppo_update(
         value_loss: total_vf_loss / denom,
         entropy: total_ent / denom,
         mean_reward,
+        approx_kl: total_kl / denom,
     }
 }
 
 /// GPU-accelerated PPO update via `wgpu` WGSL compute shaders!
 #[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
 pub fn ppo_update_gpu(
     gpu: &GpuPpoEngine,
     net: &mut ActorCriticNet,
     adam: &mut AdamState,
-    transitions: &[Transition],
+    transitions: &mut [Transition],
     cfg: &PpoConfig,
+    lr: f32,
+    ent_coef: f32,
     rng: &mut impl Rng,
 ) -> UpdateMetrics {
     let n = transitions.len();
@@ -225,8 +269,7 @@ pub fn ppo_update_gpu(
         return UpdateMetrics::default();
     }
 
-    let (mut advantages, returns) = compute_gae(transitions, cfg.gamma, cfg.gae_lambda);
-    normalize_advantages(&mut advantages);
+    normalize_advantages_in_place(transitions);
 
     let mean_reward = transitions.iter().map(|t| t.reward).sum::<f32>() / n as f32;
     let mut indices: Vec<usize> = (0..n).collect();
@@ -235,28 +278,33 @@ pub fn ppo_update_gpu(
     let mut total_pg_loss = 0.0f32;
     let mut total_vf_loss = 0.0f32;
     let mut total_ent = 0.0f32;
+    let mut total_kl = 0.0f32;
     let mut total_samples = 0usize;
 
     let mb_size = cfg.minibatch_size.min(gpu.max_batch());
 
-    for _ in 0..cfg.epochs {
+    'outer: for _ in 0..cfg.epochs {
         indices.shuffle(rng);
 
         for chunk in indices.chunks(mb_size) {
-            let (pg, vf, ent) = gpu.compute_minibatch_grads(
+            let (pg, vf, ent, kl) = gpu.compute_minibatch_grads(
                 net,
                 transitions,
                 chunk,
-                &advantages,
-                &returns,
                 cfg,
+                ent_coef,
                 &mut grads,
             );
-            net.adam_step(&mut grads, adam, cfg.lr, cfg.max_grad_norm);
+            net.adam_step(&mut grads, adam, lr, cfg.max_grad_norm);
             total_pg_loss += pg;
             total_vf_loss += vf;
             total_ent += ent;
+            total_kl += kl;
             total_samples += chunk.len();
+
+            if cfg.target_kl > 0.0 && (kl / chunk.len().max(1) as f32) > cfg.target_kl * 1.5 {
+                break 'outer;
+            }
         }
     }
 
@@ -266,5 +314,6 @@ pub fn ppo_update_gpu(
         value_loss: total_vf_loss / denom,
         entropy: total_ent / denom,
         mean_reward,
+        approx_kl: total_kl / denom,
     }
 }

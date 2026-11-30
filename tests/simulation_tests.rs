@@ -1,5 +1,5 @@
 use elementa_rl::rl::BrainPool;
-use elementa_rl::sim::{Action, Arena, Element, ParticleKind, Vec2};
+use elementa_rl::sim::{Action, Arena, ElemParticle, Element, ParticleKind, Vec2};
 use elementa_rl::tournament::run_video_tournament;
 
 #[test]
@@ -10,9 +10,9 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
     let carve_medium = Action {
         move_dir: 1,
         jump: 0,
-        cursor_angle: 0, // East
-        cursor_range: 0, // Near
-        bend_mode: 1,    // Medium block from terrain
+        cursor_angle: 0,
+        cursor_range: 0,
+        bend_mode: 1,
     };
     arena.step([carve_medium, Action::default()]);
 
@@ -24,56 +24,125 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
 }
 
 #[test]
+fn water_sph_fluid_spreads_and_freezes_to_ice() {
+    let mut arena = Arena::new(Element::Water, Element::Fire, false);
+    let center = Vec2::new(500.0, 480.0);
+    // Spawn dense overlapping water cluster -> SPH pressure should push particles apart!
+    for i in 0..8 {
+        arena.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Water,
+            center + Vec2::new((i as f32) * 1.5, 0.0),
+            Vec2::ZERO,
+            7.5,
+            5.0,
+        ));
+    }
+    let init_span = arena.particles.iter().map(|p| p.pos.x).fold(f32::NEG_INFINITY, f32::max)
+        - arena.particles.iter().map(|p| p.pos.x).fold(f32::INFINITY, f32::min);
+
+    for _ in 0..12 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    let after_span = arena.particles.iter().map(|p| p.pos.x).fold(f32::NEG_INFINITY, f32::max)
+        - arena.particles.iter().map(|p| p.pos.x).fold(f32::INFINITY, f32::min);
+    assert!(
+        after_span > init_span + 6.0,
+        "SPH hydrostatic pressure should spread water fluid outward (init={:.1}, after={:.1})",
+        init_span,
+        after_span
+    );
+
+    // Move Winter near water and cast mode 3 (Freeze) -> water crystallizes to Ice!
+    arena.benders[0].pos = center - Vec2::new(64.0, 0.0);
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 3 },
+        Action::default(),
+    ]);
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::Ice),
+        "Winter's Freeze mode should turn fluid water into solid Ice"
+    );
+}
+
+#[test]
+fn air_bending_injects_physical_gas_wind_field() {
+    let mut arena = Arena::new(Element::Air, Element::Fire, false);
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, bend_mode: 3 },
+        Action::default(),
+    ]);
+    let wind_ahead = arena.wind.sample(arena.benders[0].pos + Vec2::new(90.0, 0.0));
+    assert!(
+        wind_ahead.x > 100.0,
+        "Air Gust should inject real gas velocity into the 2D WindField (got {:?})",
+        wind_ahead
+    );
+}
+
+#[test]
+fn canonical_mirroring_is_exact_involution() {
+    for move_dir in 0..3 {
+        for angle in 0..12 {
+            let a = Action {
+                move_dir,
+                jump: 1,
+                cursor_angle: angle,
+                cursor_range: 1,
+                bend_mode: 3,
+            };
+            assert_eq!(a.mirrored().mirrored(), a);
+        }
+    }
+    assert_eq!(Action { cursor_angle: 0, ..Default::default() }.mirrored().cursor_angle, 6);
+    assert_eq!(Action { cursor_angle: 3, ..Default::default() }.mirrored().cursor_angle, 3);
+    assert_eq!(Action { cursor_angle: 9, ..Default::default() }.mirrored().cursor_angle, 9);
+}
+
+#[test]
 fn elemental_interactions_steam_melt_and_water_lightning() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
 
-    // Spawn Water and Fire right next to each other -> should react into Steam!
     arena.step([
         Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 1 },
         Action::default(),
     ]);
-    // Move Fire particle onto Water particle
     let water_pos = arena.particles[0].pos;
-    arena.particles.push(elementa_rl::sim::ElemParticle {
-        owner: 1,
-        kind: ParticleKind::Fire,
-        pos: water_pos + Vec2::new(4.0, 0.0),
-        vel: Vec2::ZERO,
-        radius: 8.0,
-        ttl: 2.0,
-        electrified: 0.0,
-    });
+    arena.particles.push(ElemParticle::new(
+        1,
+        ParticleKind::Fire,
+        water_pos + Vec2::new(4.0, 0.0),
+        Vec2::ZERO,
+        8.0,
+        2.0,
+    ));
     arena.step([Action::default(), Action::default()]);
     assert!(
         arena.particles.iter().any(|p| p.kind == ParticleKind::Steam),
         "Fire + Water contact should produce Steam"
     );
 
-    // Test Lightning conducting through Water puddle
     let mut arena2 = Arena::new(Element::Fire, Element::Water, false);
     let w_pos = arena2.benders[1].pos;
-    // Place a water puddle touching Fenix's lightning path AND Winter's feet
-    arena2.particles.push(elementa_rl::sim::ElemParticle {
-        owner: 1,
-        kind: ParticleKind::Water,
-        pos: arena2.benders[0].pos + Vec2::new(80.0, 0.0),
-        vel: Vec2::ZERO,
-        radius: 8.0,
-        ttl: 4.0,
-        electrified: 0.0,
-    });
-    arena2.particles.push(elementa_rl::sim::ElemParticle {
-        owner: 1,
-        kind: ParticleKind::Water,
-        pos: w_pos + Vec2::new(0.0, 10.0),
-        vel: Vec2::ZERO,
-        radius: 8.0,
-        ttl: 4.0,
-        electrified: 0.0,
-    });
+    arena2.particles.push(ElemParticle::new(
+        1,
+        ParticleKind::Water,
+        arena2.benders[0].pos + Vec2::new(80.0, 0.0),
+        Vec2::ZERO,
+        8.0,
+        4.0,
+    ));
+    arena2.particles.push(ElemParticle::new(
+        1,
+        ParticleKind::Water,
+        w_pos + Vec2::new(0.0, 10.0),
+        Vec2::ZERO,
+        8.0,
+        4.0,
+    ));
     let hp_before = arena2.benders[1].hp;
     arena2.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, bend_mode: 4 }, // Lightning
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, bend_mode: 4 },
         Action::default(),
     ]);
     assert!(
@@ -111,10 +180,11 @@ fn ppo_updates_and_video_tournament_run_cleanly() {
     let mut pool = BrainPool::new();
     let before = pool.nets[Element::Avatar.index()].fc1.w[0];
 
-    let metrics = pool.train_iteration(5, 128);
+    let metrics = pool.train_iteration(5, 256);
     assert!(metrics.policy_loss.is_finite());
     assert!(metrics.value_loss.is_finite());
     assert!(metrics.entropy.is_finite());
+    assert!(metrics.approx_kl.is_finite());
     assert_ne!(before, pool.nets[Element::Avatar.index()].fc1.w[0]);
 
     let summary = run_video_tournament(&pool);

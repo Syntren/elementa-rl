@@ -10,8 +10,15 @@ pub const FLOOR_Y: f32 = 560.0;
 pub const TERRAIN_COLS: usize = 25;
 pub const TERRAIN_COL_W: f32 = (STAGE_RIGHT - STAGE_LEFT) / TERRAIN_COLS as f32; // 40.0
 
+/// 2D Eulerian gas/wind velocity field covering the arena (32x18 cells of 40x40 px).
+pub const WIND_COLS: usize = 32;
+pub const WIND_ROWS: usize = 18;
+pub const WIND_CELL: f32 = 40.0;
+
 pub const GRAVITY: f32 = 980.0;
 pub const DT: f32 = 1.0 / 60.0;
+/// Number of 60 FPS physics sub-steps per RL decision (15 Hz decisions -> 4x faster & smoother RL!).
+pub const ACTION_REPEAT: usize = 4;
 pub const MAX_EPISODE_STEPS: u32 = 1800; // 30 seconds at 60 FPS
 
 /// Tall rectangular pixel-art bender dimensions (matching the video's proportions).
@@ -100,6 +107,12 @@ pub fn angle_index_to_dir(idx: usize) -> Vec2 {
     let rad = (idx % 12) as f32 * (std::f32::consts::TAU / 12.0);
     // y grows downward, so negate sin so idx=3 is straight Up and idx=9 is straight Down
     Vec2::new(rad.cos(), -rad.sin())
+}
+
+/// Horizontal mirror of 12-way angle index across the vertical axis (0=E <-> 6=W, 3=Up stays 3, 9=Down stays 9).
+#[inline]
+pub fn mirror_angle_index(idx: usize) -> usize {
+    (18 - (idx % 12)) % 12
 }
 
 /// Cursor distance from bender center for near (0 = riding/shield) vs far (1 = throwing/sniping).

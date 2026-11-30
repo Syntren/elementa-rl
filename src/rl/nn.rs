@@ -2,8 +2,8 @@ use crate::sim::{Action, OBS_DIM};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-pub const HIDDEN_1: usize = 128;
-pub const HIDDEN_2: usize = 128;
+pub const HIDDEN_1: usize = 192;
+pub const HIDDEN_2: usize = 192;
 /// move(3), jump(2), cursor_angle(12), cursor_range(2), bend_mode(6)
 pub const ACTION_HEADS: [usize; 5] = [3, 2, 12, 2, 6];
 pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 2 + 6; // 25
@@ -131,9 +131,20 @@ impl ActorCriticNet {
         Self {
             fc1: LinearLayer::new_xavier(OBS_DIM, HIDDEN_1, 1.414, rng),
             fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, rng),
-            actor: LinearLayer::new_xavier(HIDDEN_2, TOTAL_LOGITS, 0.1, rng),
+            actor: LinearLayer::new_xavier(HIDDEN_2, TOTAL_LOGITS, 0.05, rng),
             critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, rng),
         }
+    }
+
+    pub fn matches_current_arch(&self) -> bool {
+        self.fc1.in_dim == OBS_DIM
+            && self.fc1.out_dim == HIDDEN_1
+            && self.fc2.in_dim == HIDDEN_1
+            && self.fc2.out_dim == HIDDEN_2
+            && self.actor.in_dim == HIDDEN_2
+            && self.actor.out_dim == TOTAL_LOGITS
+            && self.critic.in_dim == HIDDEN_2
+            && self.critic.out_dim == 1
     }
 
     pub fn new_grads(&self) -> NetGrads {
@@ -201,6 +212,18 @@ impl ActorCriticNet {
             lp0 + lp1 + lp2 + lp3 + lp4,
             cache.value,
         )
+    }
+
+    /// Low-temperature / greedy action selection for crisp tournament play.
+    pub fn greedy_action(&self, obs: &[f32; OBS_DIM]) -> Action {
+        let cache = self.forward(obs);
+        Action {
+            move_dir: argmax(&cache.logits[0..3]),
+            jump: argmax(&cache.logits[3..5]),
+            cursor_angle: argmax(&cache.logits[5..17]),
+            cursor_range: argmax(&cache.logits[17..19]),
+            bend_mode: argmax(&cache.logits[19..25]),
+        }
     }
 
     pub fn action_probs(&self, obs: &[f32; OBS_DIM]) -> PolicyProbs {
@@ -299,7 +322,7 @@ impl ActorCriticNet {
         let t = adam.step as f32;
         let beta1 = 0.9f32;
         let beta2 = 0.999f32;
-        let eps = 1e-8f32;
+        let eps = 1e-5f32;
         let bc1 = 1.0 - beta1.powf(t);
         let bc2 = 1.0 - beta2.powf(t);
 
@@ -358,6 +381,18 @@ pub fn softmax_into(logits: &[f32], out: &mut [f32]) {
     for v in out.iter_mut() {
         *v *= inv;
     }
+}
+
+fn argmax(logits: &[f32]) -> usize {
+    let mut best_i = 0;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i
 }
 
 fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {

@@ -29,7 +29,7 @@ impl From<DeviceArg> for ComputeDevice {
 #[command(
     name = "elementa-rl",
     version,
-    about = "1-to-1 Physics-Based Elemental Bending Deep RL Simulation in Pure Rust (CPU + wgpu GPU)"
+    about = "Physics-Based Elemental Bending Deep RL Simulation in Pure Rust (SPH Water + 2D Gas Wind + League PPO + wgpu GPU)"
 )]
 struct Cli {
     /// Directory containing saved element checkpoints (*.json) to load on startup
@@ -49,9 +49,9 @@ enum Commands {
     /// Launch the interactive GUI arena & live training dashboard
     Gui,
 
-    /// Run headless GPU/CPU PPO training at maximum speed (auto-resumes existing checkpoints!)
+    /// Run headless GPU/CPU League PPO training at maximum speed (auto-resumes existing checkpoints!)
     Train {
-        /// Additional environment steps to train in THIS run (added on top of loaded steps)
+        /// Additional environment physics steps to train in THIS run (added on top of loaded steps)
         #[arg(long, default_value_t = 500_000)]
         steps: u64,
 
@@ -59,8 +59,8 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         envs: usize,
 
-        /// Steps collected per arena before each PPO update
-        #[arg(long, default_value_t = 512)]
+        /// Physics steps collected per arena before each PPO update (divided by 4x Action Repeat)
+        #[arg(long, default_value_t = 1024)]
         horizon: usize,
 
         /// PPO minibatch size (larger values like 512-1024 saturate GPUs like Tesla T4!)
@@ -125,20 +125,20 @@ fn main() {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
                 match pool.load_dir(&load_src) {
                     Ok(n) if n > 0 => println!(
-                        "Auto-resumed {} existing brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        "Auto-resumed {} existing v0.9 brains from {} (starting at {} total steps / {:.2}h eq.)",
                         n,
                         load_src.display(),
                         pool.total_env_steps,
                         pool.simulated_hours()
                     ),
                     Ok(_) => println!(
-                        "No existing checkpoints in {} — starting fresh neural networks.",
+                        "No existing checkpoints in {} — starting fresh v0.9 neural networks (56->192->192).",
                         load_src.display()
                     ),
-                    Err(e) => eprintln!("Warning loading checkpoints from {}: {} (starting fresh)", load_src.display(), e),
+                    Err(e) => eprintln!("Note loading checkpoints from {}: {}", load_src.display(), e),
                 }
             } else {
-                println!("--fresh flag set: starting from newly initialized neural networks.");
+                println!("--fresh flag set: starting from newly initialized v0.9 neural networks (56->192->192).");
             }
 
             let start_steps = pool.total_env_steps;
@@ -150,7 +150,7 @@ fn main() {
             };
 
             println!(
-                "Starting PPO training: +{} steps (target={} total) | envs={} | horizon={} | minibatch={} | save={}",
+                "Starting League PPO training: +{} steps (target={} total) | envs={} | horizon={} | minibatch={} | save={}",
                 steps,
                 target_steps,
                 envs,
@@ -170,7 +170,7 @@ fn main() {
                     let secs = start.elapsed().as_secs_f32().max(0.001);
                     let sps = run_steps as f32 / secs;
                     println!(
-                        "[Iter {:4}] Run: +{:>8}/{} | Total: {:>9} ({:.0} steps/s | {:.2}h eq.) | Ep: {:>5} | Loss(P/V): {:.4}/{:.4} | Ent: {:.3}",
+                        "[Iter {:4}] Run: +{:>8}/{} | Total: {:>9} ({:.0} steps/s | {:.2}h eq.) | Ep: {:>5} | Loss(P/V): {:.4}/{:.4} | Ent: {:.3} | KL: {:.4}",
                         iter,
                         run_steps,
                         steps,
@@ -180,7 +180,8 @@ fn main() {
                         pool.total_episodes,
                         metrics.policy_loss,
                         metrics.value_loss,
-                        metrics.entropy
+                        metrics.entropy,
+                        metrics.approx_kl
                     );
                 }
 
@@ -202,8 +203,9 @@ fn main() {
             for e in Element::ALL {
                 let st = &pool.stats[e.index()];
                 println!(
-                    "  {:<16} {:5.1}% ({}W / {}L / {}D)",
+                    "  {:<16} Elo {:4.0} | {:5.1}% ({}W / {}L / {}D)",
                     e.display_title(),
+                    st.elo,
                     st.win_rate() * 100.0,
                     st.wins,
                     st.losses,
@@ -216,7 +218,7 @@ fn main() {
             let dir = cli.load.unwrap_or_else(|| PathBuf::from("models"));
             match pool.load_dir(&dir) {
                 Ok(n) => println!("Loaded {} brains from {}", n, dir.display()),
-                Err(e) => eprintln!("Warning: {} (using fresh brains)", e),
+                Err(e) => eprintln!("Note: {} (using fresh brains)", e),
             }
 
             println!("Running ElementaRL Championship (4-Element Bo3 -> Bo5 Grand Final -> Bo7 vs Aaizen)...");

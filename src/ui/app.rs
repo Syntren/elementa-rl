@@ -1,5 +1,5 @@
 use crate::rl::{BrainPool, ComputeDevice, PolicyProbs};
-use crate::sim::{Action, Arena, Element};
+use crate::sim::{Action, Arena, Element, ACTION_REPEAT};
 use crate::tournament::{run_video_tournament, VideoTournamentSummary};
 use crate::ui::renderer::draw_arena;
 use eframe::egui;
@@ -65,6 +65,8 @@ pub struct ElementaApp {
     half_accum: f32,
     active_tab: ActiveTab,
     last_probs: [PolicyProbs; 2],
+    held_actions: [Action; 2],
+    hold_ticks_left: usize,
     tournament: Option<VideoTournamentSummary>,
     status_msg: String,
     model_dir: PathBuf,
@@ -75,26 +77,27 @@ pub struct ElementaApp {
 
 impl ElementaApp {
     pub fn new(load_dir: Option<PathBuf>, device: ComputeDevice) -> Self {
-        let mut pool = BrainPool::new_with_device(device, 512).unwrap_or_else(|_| BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init"));
+        let mut pool = BrainPool::new_with_device(device, 512)
+            .unwrap_or_else(|_| BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init"));
         let model_dir = load_dir.clone().unwrap_or_else(|| PathBuf::from("models"));
         let mut status_msg = format!("Backend: {} — press TURBO TRAIN to accelerate PPO!", pool.device_label);
 
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.9 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No checkpoints in {}; starting fresh brains.", dir.display());
+                    status_msg = format!("No checkpoints in {}; starting fresh v0.9 brains.", dir.display());
                 }
                 Err(e) => {
-                    status_msg = format!("Load warning: {}", e);
+                    status_msg = format!("Load note: {}", e);
                 }
             }
         }
 
-        let p1_elem = Element::Water; // Winter
-        let p2_elem = Element::Fire;  // Fenix
+        let p1_elem = Element::Water;
+        let p2_elem = Element::Fire;
         let arena = Arena::new(p1_elem, p2_elem, true);
 
         Self {
@@ -113,6 +116,8 @@ impl ElementaApp {
             half_accum: 0.0,
             active_tab: ActiveTab::Arena,
             last_probs: [PolicyProbs::default(), PolicyProbs::default()],
+            held_actions: [Action::default(), Action::default()],
+            hold_ticks_left: 0,
             tournament: None,
             status_msg,
             model_dir,
@@ -132,12 +137,12 @@ impl ElementaApp {
             let flag = Arc::clone(&self.turbo_flag);
             let pool = Arc::clone(&self.pool);
             let envs = self.turbo_envs;
-            self.status_msg = format!("TURBO PPO Training active ({} parallel arenas)!", envs);
+            self.status_msg = format!("TURBO League PPO active ({} parallel arenas, 4x Action Repeat)!", envs);
 
             thread::spawn(move || {
                 while flag.load(Ordering::Relaxed) {
                     if let Ok(mut guard) = pool.lock() {
-                        guard.train_iteration(envs, 384);
+                        guard.train_iteration(envs, 1024);
                     }
                     thread::sleep(Duration::from_millis(4));
                 }
@@ -166,10 +171,9 @@ impl ElementaApp {
                 act.jump = 1;
             }
 
-            // Hold S to aim directly underfoot (Water/Earth riding!), Shift for Near cursor
             if i.key_down(egui::Key::S) {
-                act.cursor_angle = 9; // Straight down
-                act.cursor_range = 0; // Near underfoot
+                act.cursor_angle = 9;
+                act.cursor_range = 0;
             } else {
                 let d = self.arena.benders[1].pos - self.arena.benders[0].pos;
                 let deg = (-d.y.atan2(d.x).to_degrees()).rem_euclid(360.0);
@@ -209,6 +213,7 @@ impl ElementaApp {
                     self.score_p2 = 0;
                 }
                 self.arena.reset(self.p1_elem, self.p2_elem);
+                self.hold_ticks_left = 0;
             }
             return;
         }
@@ -242,29 +247,39 @@ impl ElementaApp {
         };
 
         for _ in 0..actual_steps {
-            let obs0 = self.arena.observe(0);
-            let obs1 = self.arena.observe(1);
+            if self.hold_ticks_left == 0 {
+                let obs0 = self.arena.observe(0);
+                let obs1 = self.arena.observe(1);
 
-            let act0 = if self.human_p1 {
-                self.read_human_action(ctx)
-            } else {
-                let (a, _, _) = net0.sample_action(&obs0, &mut rng);
-                a
-            };
-            let (act1, _, _) = net1.sample_action(&obs1, &mut rng);
+                let act0 = if self.human_p1 {
+                    self.read_human_action(ctx)
+                } else {
+                    let (ca, _, _) = net0.sample_action(&obs0, &mut rng);
+                    self.arena.unmirror_action(0, ca)
+                };
+                let (ca1, _, _) = net1.sample_action(&obs1, &mut rng);
+                let act1 = self.arena.unmirror_action(1, ca1);
 
-            self.last_probs[0] = net0.action_probs(&obs0);
-            self.last_probs[1] = net1.action_probs(&obs1);
+                self.last_probs[0] = net0.action_probs(&obs0);
+                self.last_probs[1] = net1.action_probs(&obs1);
+                self.held_actions = [act0, act1];
+                self.hold_ticks_left = ACTION_REPEAT;
+            }
 
-            let out = self.arena.step([act0, act1]);
+            if self.human_p1 {
+                self.held_actions[0] = self.read_human_action(ctx);
+            }
+
+            self.hold_ticks_left = self.hold_ticks_left.saturating_sub(1);
+            let out = self.arena.step(self.held_actions);
             if out.done {
                 match out.winner {
                     Some(0) => self.score_p1 += 1,
                     Some(1) => self.score_p2 += 1,
                     _ => {}
                 }
-                // Brief pause on normal speed so user sees the greyscale KO tumble!
                 self.ko_pause_timer = if self.speed == SimSpeed::Fast20x { 0.05 } else { 0.65 };
+                self.hold_ticks_left = 0;
                 break;
             }
         }
@@ -297,11 +312,10 @@ impl eframe::App for ElementaApp {
             }
         }
 
-        // TOP CONTROL BAR
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(
-                    egui::RichText::new("ElementaRL v0.3")
+                    egui::RichText::new("ElementaRL v0.9")
                         .color(egui::Color32::from_rgb(72, 188, 255))
                         .strong(),
                 );
@@ -319,7 +333,7 @@ impl eframe::App for ElementaApp {
                 let turbo_btn = egui::Button::new(if turbo_on {
                     "STOP TURBO TRAIN"
                 } else {
-                    "TURBO TRAIN (Multi-Core)"
+                    "TURBO TRAIN (League)"
                 })
                 .fill(if turbo_on {
                     egui::Color32::from_rgb(198, 40, 40)
@@ -358,14 +372,13 @@ impl eframe::App for ElementaApp {
                     if let Ok(mut guard) = self.pool.lock() {
                         match guard.load_dir(&self.model_dir) {
                             Ok(n) => self.status_msg = format!("Loaded {} brains from {}/", n, self.model_dir.display()),
-                            Err(e) => self.status_msg = format!("Load error: {}", e),
+                            Err(e) => self.status_msg = format!("Load note: {}", e),
                         }
                     }
                 }
             });
         });
 
-        // BOTTOM STATUS BAR
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status_msg);
@@ -378,10 +391,9 @@ impl eframe::App for ElementaApp {
             });
         });
 
-        // RIGHT TELEMETRY & LIVE NEURAL INSPECTOR
         egui::SidePanel::right("telemetry_panel")
-            .min_width(320.0)
-            .max_width(360.0)
+            .min_width(330.0)
+            .max_width(370.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Benders Matchup");
@@ -395,6 +407,7 @@ impl eframe::App for ElementaApp {
                                         self.score_p1 = 0;
                                         self.score_p2 = 0;
                                         self.arena.reset(self.p1_elem, self.p2_elem);
+                                        self.hold_ticks_left = 0;
                                     }
                                 }
                             });
@@ -409,6 +422,7 @@ impl eframe::App for ElementaApp {
                                         self.score_p1 = 0;
                                         self.score_p2 = 0;
                                         self.arena.reset(self.p1_elem, self.p2_elem);
+                                        self.hold_ticks_left = 0;
                                     }
                                 }
                             });
@@ -417,6 +431,7 @@ impl eframe::App for ElementaApp {
                     ui.horizontal(|ui| {
                         if ui.button("Reset Stage").clicked() {
                             self.arena.reset(self.p1_elem, self.p2_elem);
+                            self.hold_ticks_left = 0;
                         }
                         ui.checkbox(&mut self.human_p1, "Play as Left");
                         ui.checkbox(&mut self.auto_rotate, "Auto-Rotate");
@@ -459,15 +474,16 @@ impl eframe::App for ElementaApp {
                     }
 
                     ui.separator();
-                    ui.heading("PPO Training Progress");
+                    ui.heading("League PPO & Elo Ratings");
                     if let Ok(guard) = self.pool.try_lock() {
                         ui.label(format!("Total Steps: {} ({:.2}h eq.)", guard.total_env_steps, guard.simulated_hours()));
                         ui.label(format!("Episodes: {}", guard.total_episodes));
                         ui.label(format!(
-                            "Loss (P/V): {:.4} / {:.4} | Ent: {:.2}",
+                            "Loss (P/V): {:.4}/{:.4} | Ent: {:.2} | KL: {:.4}",
                             guard.last_metrics.policy_loss,
                             guard.last_metrics.value_loss,
-                            guard.last_metrics.entropy
+                            guard.last_metrics.entropy,
+                            guard.last_metrics.approx_kl
                         ));
 
                         ui.add_space(4.0);
@@ -480,7 +496,8 @@ impl eframe::App for ElementaApp {
                                     format!("{:<8}", e.bender_name()),
                                 );
                                 ui.label(format!(
-                                    "WR {:5.1}% ({}W/{}L)",
+                                    "Elo {:4.0} | WR {:4.1}% ({}W/{}L)",
+                                    st.elo,
                                     st.win_rate() * 100.0,
                                     st.wins,
                                     st.losses
@@ -488,7 +505,6 @@ impl eframe::App for ElementaApp {
                             });
                         }
 
-                        // Reward sparkline
                         ui.add_space(6.0);
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 88.0),
@@ -515,7 +531,7 @@ impl eframe::App for ElementaApp {
                                 .map(|(i, &val)| {
                                     let x = rect.left()
                                         + (i as f32 / (hist.len() - 1) as f32) * rect.width();
-                                    let norm = ((val + 0.05) / 0.12).clamp(0.0, 1.0);
+                                    let norm = ((val + 0.15) / 0.35).clamp(0.0, 1.0);
                                     let y = rect.bottom() - norm * rect.height();
                                     egui::pos2(x, y)
                                 })
@@ -526,7 +542,6 @@ impl eframe::App for ElementaApp {
                 });
             });
 
-        // CENTER VIEWPORT
         egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
             ActiveTab::Arena => {
                 let avail = ui.available_size();
@@ -614,7 +629,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.3 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
+            .with_title("ElementaRL v0.9 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
             .with_inner_size([1380.0, 780.0]),
         ..Default::default()
     };

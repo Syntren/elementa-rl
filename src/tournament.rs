@@ -49,9 +49,11 @@ fn play_series(pool: &BrainPool, ea: Element, eb: Element, first_to: u32) -> Ser
         loop {
             let obs0 = arena.observe(0);
             let obs1 = arena.observe(1);
-            let (act0, _, _) = pool.net(e0).sample_action(&obs0, &mut rng);
-            let (act1, _, _) = pool.net(e1).sample_action(&obs1, &mut rng);
-            let out = arena.step([act0, act1]);
+            let (ca0, _, _) = pool.net(e0).sample_action(&obs0, &mut rng);
+            let (ca1, _, _) = pool.net(e1).sample_action(&obs1, &mut rng);
+            let act0 = arena.unmirror_action(0, ca0);
+            let act1 = arena.unmirror_action(1, ca1);
+            let out = arena.step_repeated([act0, act1]);
             if out.done {
                 match out.winner {
                     Some(0) => {
@@ -93,7 +95,7 @@ pub fn run_video_tournament(pool: &BrainPool) -> VideoTournamentSummary {
 
     let group_matches: Vec<SeriesResult> = pairs
         .par_iter()
-        .map(|&(ea, eb)| play_series(pool, ea, eb, 2)) // Best of 3 -> first to 2
+        .map(|&(ea, eb)| play_series(pool, ea, eb, 2))
         .collect();
 
     let mut sw = [0u32; 4];
@@ -118,11 +120,11 @@ pub fn run_video_tournament(pool: &BrainPool) -> VideoTournamentSummary {
 
     let finalist_1 = group_standings[0].0;
     let finalist_2 = group_standings[1].0;
-    let grand_final = play_series(pool, finalist_1, finalist_2, 3); // Best of 5 -> first to 3
+    let grand_final = play_series(pool, finalist_1, finalist_2, 3);
     let elem_champ = grand_final.winner().unwrap_or(finalist_1);
     let elem_runner_up = if elem_champ == finalist_1 { finalist_2 } else { finalist_1 };
 
-    let grand_grand_final = play_series(pool, elem_champ, Element::Avatar, 4); // Best of 7 -> first to 4
+    let grand_grand_final = play_series(pool, elem_champ, Element::Avatar, 4);
     let overall_champ = grand_grand_final.winner().unwrap_or(Element::Avatar);
     let overall_second = if overall_champ == Element::Avatar {
         elem_champ
