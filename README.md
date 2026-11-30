@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.9.0</h1>
+<h1 align="center">ElementaRL v0.4.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -11,7 +11,7 @@
 
 ---
 
-## What's New in v0.9.0
+## What's New in v0.4.0
 
 ### 1. Real Physical Elements (Fluid, Gas, Thermal & Rigid-Body)
 - **SPH-Lite Fluid Water**: Water particles simulate hydrostatic pressure, surface-tension cohesion, XSPH viscosity, floor splashing, pooling inside carved earth pits, fluid-solid splashing against earth blocks, and real temperature-driven phase changes (**Water ↔ Ice ↔ Steam**).
@@ -68,13 +68,13 @@ cargo build --release
 
 ```bash
 cargo run --release
-# Or load trained v0.9 checkpoints:
+# Or load trained v0.4 checkpoints:
 cargo run --release -- --load models/
 ```
 
 ### Accelerated Headless League Training (GPU / CPU — Auto-Resumes!)
 
-> **Note:** v0.9.0 upgrades the network architecture from `44 -> 128 -> 128` to `56 -> 192 -> 192`. Legacy v0.3.0 checkpoints are automatically detected and skipped so fresh v0.9.0 brains initialize cleanly (pass `--fresh` to overwrite old files).
+> **Note:** v0.4.0 upgrades the network architecture from `44 -> 128 -> 128` to `56 -> 192 -> 192`. Legacy v0.3.0 checkpoints are automatically detected and skipped so fresh v0.4.0 brains initialize cleanly (pass `--fresh` to overwrite old files).
 
 ```bash
 # Auto-detect GPU (Vulkan/Metal/DX12) with fallback to CPU:

@@ -85,10 +85,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.9 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.4 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No checkpoints in {}; starting fresh v0.9 brains.", dir.display());
+                    status_msg = format!("No checkpoints in {}; starting fresh v0.4 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Load note: {}", e);
@@ -315,7 +315,7 @@ impl eframe::App for ElementaApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(
-                    egui::RichText::new("ElementaRL v0.9")
+                    egui::RichText::new("ElementaRL v0.4")
                         .color(egui::Color32::from_rgb(72, 188, 255))
                         .strong(),
                 );
@@ -629,7 +629,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.9 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
+            .with_title("ElementaRL v0.4 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
             .with_inner_size([1380.0, 780.0]),
         ..Default::default()
     };

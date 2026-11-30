@@ -571,7 +571,7 @@ impl BrainPool {
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.9.0); starting fresh v0.9.0 56->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.4.0); starting fresh v0.4.0 56->192->192 brains.",
                 skipped_legacy
             ));
         }
