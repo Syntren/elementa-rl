@@ -147,6 +147,7 @@ pub fn ppo_update(
                     tr.action.jump,
                     tr.action.cursor_angle,
                     tr.action.cursor_range,
+                    tr.action.cursor_power,
                     tr.action.bend_mode,
                 ];
 

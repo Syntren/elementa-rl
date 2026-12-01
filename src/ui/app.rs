@@ -4,7 +4,7 @@ use crate::sim::{
     VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY,
 };
 use crate::tournament::{run_video_tournament, SeriesResult, VideoTournamentSummary};
-use crate::ui::renderer::{draw_arena, draw_podium_ceremony};
+use crate::ui::renderer::{draw_arena, draw_podium_ceremony, TimeOfDay};
 use eframe::egui;
 use rand::Rng;
 use std::path::PathBuf;
@@ -504,7 +504,7 @@ impl PodiumCeremony {
             self.firework_accum += dt;
             if self.firework_accum >= 0.42 {
                 self.firework_accum = 0.0;
-                let fx_origin = Vec2::new(rng.gen_range(440.0..840.0), rng.gen_range(120.0..280.0));
+                let fx_origin = Vec2::new(rng.gen_range(620.0..1300.0), rng.gen_range(160.0..380.0));
                 let col = self.podium[0].primary_rgb();
                 for _ in 0..16 {
                     let ang = rng.gen_range(0.0..std::f32::consts::TAU);
@@ -550,6 +550,7 @@ pub struct ElementaApp {
     score_p2: u32,
     ko_pause_timer: f32,
     human_p1: bool,
+    human_cursor_range: usize,
     auto_rotate: bool,
     speed: SimSpeed,
     half_accum: f32,
@@ -564,6 +565,7 @@ pub struct ElementaApp {
     status_msg: String,
     model_dir: PathBuf,
     theme_applied: bool,
+    time_of_day: TimeOfDay,
 }
 
 impl ElementaApp {
@@ -576,10 +578,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.7 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.8 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.7 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.8 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -615,6 +617,7 @@ impl ElementaApp {
             score_p2: 0,
             ko_pause_timer: 0.0,
             human_p1: false,
+            human_cursor_range: 2,
             auto_rotate: false,
             speed: SimSpeed::Normal,
             half_accum: 0.0,
@@ -629,6 +632,7 @@ impl ElementaApp {
             status_msg,
             model_dir,
             theme_applied: false,
+            time_of_day: TimeOfDay::Day,
         }
     }
 
@@ -730,12 +734,13 @@ impl ElementaApp {
         }
     }
 
-    fn read_human_action(&self, ctx: &egui::Context) -> Action {
+    fn read_human_action(&mut self, ctx: &egui::Context) -> Action {
         let mut act = Action {
             move_dir: 1,
             jump: 0,
             cursor_angle: 0,
-            cursor_range: 1,
+            cursor_range: self.human_cursor_range,
+            cursor_power: 1,
             bend_mode: 0,
         };
 
@@ -751,14 +756,29 @@ impl ElementaApp {
                 act.jump = 1;
             }
 
+            // Zoom cursor closer/farther with Q / E across 4 ranges (0..4)
+            if i.key_pressed(egui::Key::Q) {
+                self.human_cursor_range = self.human_cursor_range.saturating_sub(1);
+            }
+            if i.key_pressed(egui::Key::E) {
+                self.human_cursor_range = (self.human_cursor_range + 1).min(3);
+            }
+            act.cursor_range = self.human_cursor_range;
+            // Cursor magnetism / push power: Shift = Overdrive (2), Ctrl = Precise (0), Normal (1)
+            act.cursor_power = if i.modifiers.shift {
+                2
+            } else if i.modifiers.ctrl {
+                0
+            } else {
+                1
+            };
+
             if i.key_down(egui::Key::S) {
                 act.cursor_angle = 9;
-                act.cursor_range = if i.modifiers.shift { 1 } else { 0 };
             } else {
                 let d = self.arena.benders[1].pos - self.arena.benders[0].pos;
                 let deg = (-d.y.atan2(d.x).to_degrees()).rem_euclid(360.0);
                 act.cursor_angle = ((deg + 15.0) / 30.0).floor() as usize % 12;
-                act.cursor_range = if i.modifiers.shift { 0 } else { 1 };
             }
 
             if i.key_down(egui::Key::Num1) || i.key_down(egui::Key::J) {
@@ -771,6 +791,8 @@ impl ElementaApp {
                 act.bend_mode = 4;
             } else if i.key_down(egui::Key::Num5) || i.key_down(egui::Key::I) {
                 act.bend_mode = 5;
+            } else if i.key_down(egui::Key::Num6) || i.key_down(egui::Key::O) {
+                act.bend_mode = 6;
             }
         });
         act
@@ -844,6 +866,11 @@ impl ElementaApp {
 
         let mut rng = rand::thread_rng();
         // Zero-lock inference directly from cached_snapshot!
+        let human_act = if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
+            Some(self.read_human_action(ctx))
+        } else {
+            None
+        };
         let net0 = &self.cached_snapshot.nets[self.arena.benders[0].element.index()];
         let net1 = &self.cached_snapshot.nets[self.arena.benders[1].element.index()];
 
@@ -852,8 +879,8 @@ impl ElementaApp {
                 let obs0 = self.arena.observe(0);
                 let obs1 = self.arena.observe(1);
 
-                let act0 = if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
-                    self.read_human_action(ctx)
+                let act0 = if let Some(ha) = human_act {
+                    ha
                 } else {
                     let (ca, _, _) = net0.sample_action(&obs0, &mut rng);
                     self.arena.unmirror_action(0, ca)
@@ -871,8 +898,8 @@ impl ElementaApp {
                 self.hold_ticks_left = ACTION_REPEAT;
             }
 
-            if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
-                self.held_actions[0] = self.read_human_action(ctx);
+            if let Some(ha) = human_act {
+                self.held_actions[0] = ha;
             }
 
             self.hold_ticks_left = self.hold_ticks_left.saturating_sub(1);
@@ -1031,19 +1058,20 @@ impl ElementaApp {
         let h2_stride = crate::rl::nn::HIDDEN_2 / H_VIS; // 8
 
         let mode_names = elem.bend_mode_names();
-        let output_nodes: [(&str, f32, usize); 12] = [
+        let output_nodes: [(&str, f32, usize); 13] = [
             ("Move <-", trace.probs.move_probs[0], 0),
-            ("Move Idle", trace.probs.move_probs[1], 1),
             ("Move ->", trace.probs.move_probs[2], 2),
             ("Jump", trace.probs.jump_probs[1], 4),
-            ("Far Range", trace.probs.range_probs[1], 18),
-            (mode_names[0], trace.probs.mode_probs[0], 19),
-            (mode_names[1], trace.probs.mode_probs[1], 20),
-            (mode_names[2], trace.probs.mode_probs[2], 21),
-            (mode_names[3], trace.probs.mode_probs[3], 22),
-            (mode_names[4], trace.probs.mode_probs[4], 23),
-            (mode_names[5], trace.probs.mode_probs[5], 24),
-            ("Critic V(s)", (trace.probs.value * 0.15).tanh(), 25),
+            ("Far Range", trace.probs.range_probs[2] + trace.probs.range_probs[3], 20),
+            ("Max Power", trace.probs.power_probs[2], 23),
+            (mode_names[0], trace.probs.mode_probs[0], 24),
+            (mode_names[1], trace.probs.mode_probs[1], 25),
+            (mode_names[2], trace.probs.mode_probs[2], 26),
+            (mode_names[3], trace.probs.mode_probs[3], 27),
+            (mode_names[4], trace.probs.mode_probs[4], 28),
+            (mode_names[5], trace.probs.mode_probs[5], 29),
+            (mode_names[6], trace.probs.mode_probs[6], 30),
+            ("Critic V(s)", (trace.probs.value * 0.15).tanh(), 31),
         ];
 
         let pad_top = 34.0;
@@ -1136,7 +1164,7 @@ impl ElementaApp {
             let op = out_pos[oi];
             for (h2i, &p2) in h2_pos.iter().enumerate() {
                 let idx2 = h2i * h2_stride;
-                let w = if logit_idx < 25 {
+                let w = if logit_idx < 31 {
                     net.actor.w[logit_idx * net.actor.in_dim + idx2]
                 } else {
                     net.critic.w[idx2]
@@ -1206,7 +1234,7 @@ impl ElementaApp {
         // Draw Output Nodes + Labels
         for (i, &(label, val, logit_idx)) in output_nodes.iter().enumerate() {
             let p = out_pos[i];
-            let is_critic = logit_idx == 25;
+            let is_critic = logit_idx == 31;
             let r = if is_critic { 7.5 } else { 5.0 + val.clamp(0.0, 1.0) * 3.5 };
             let fill = if is_critic {
                 if trace.probs.value >= 0.0 {
@@ -1318,7 +1346,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.7", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.8", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -1382,6 +1410,28 @@ impl eframe::App for ElementaApp {
                         self.show_arena_sim = !self.show_arena_sim;
                         if self.show_arena_sim && self.active_tab == ActiveTab::NeuralBrain {
                             self.active_tab = ActiveTab::Arena;
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    for tod in [TimeOfDay::Day, TimeOfDay::Evening, TimeOfDay::Night] {
+                        let sel = self.time_of_day == tod;
+                        let tb = egui::Button::new(
+                            egui::RichText::new(tod.label())
+                                .size(11.5)
+                                .color(if sel { egui::Color32::WHITE } else { TEXT_MUTED }),
+                        )
+                        .fill(if sel {
+                            match tod {
+                                TimeOfDay::Day => egui::Color32::from_rgb(36, 114, 168),
+                                TimeOfDay::Evening => egui::Color32::from_rgb(168, 84, 52),
+                                TimeOfDay::Night => egui::Color32::from_rgb(42, 48, 108),
+                            }
+                        } else {
+                            BG_SUBCARD
+                        });
+                        if ui.add(tb).on_hover_text("Visual-only sky & dynamic lighting preset").clicked() {
+                            self.time_of_day = tod;
                         }
                     }
 
@@ -1571,7 +1621,7 @@ impl eframe::App for ElementaApp {
                         });
                         if self.human_p1 {
                             ui.label(
-                                egui::RichText::new("A/D Move • W/Space Jump • S Down • Shift Shield • 1-5 Bend")
+                                egui::RichText::new("A/D Move • W/Space Jump • Q/E Cursor Zoom • Shift Power • 1-6 Bend")
                                     .color(TEXT_MUTED)
                                     .size(10.5),
                             );
@@ -1769,7 +1819,7 @@ impl eframe::App for ElementaApp {
                                     .map(|(i, _)| i)
                                     .unwrap_or(0);
                                 let mode_names = b.element.bend_mode_names();
-                                for s in 0..6 {
+                                for s in 0..7 {
                                     let p = probs.mode_probs[s];
                                     let is_top = s == best_s && p > 0.20;
                                     ui.horizontal(|ui| {
@@ -1824,6 +1874,7 @@ impl eframe::App for ElementaApp {
                             ceremony.podium[0].bender_name(),
                             t_sec,
                             ceremony.timer,
+                            self.time_of_day,
                         );
                     } else {
                         let banner = self.live_tournament.as_ref().map(|lt| lt.banner());
@@ -1836,6 +1887,7 @@ impl eframe::App for ElementaApp {
                             self.score_p1,
                             self.score_p2,
                             banner.as_deref(),
+                            self.time_of_day,
                         );
                     }
                 }
@@ -2055,7 +2107,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.7 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.8 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

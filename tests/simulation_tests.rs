@@ -12,6 +12,7 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
         jump: 0,
         cursor_angle: 0,
         cursor_range: 0,
+        cursor_power: 1,
         bend_mode: 1,
     };
     arena.step([carve_medium, Action::default()]);
@@ -26,7 +27,7 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
 #[test]
 fn water_sph_fluid_spreads_and_freezes_to_ice() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
-    let center = Vec2::new(500.0, 480.0);
+    let center = Vec2::new(760.0, 720.0);
     for i in 0..8 {
         arena.particles.push(ElemParticle::new(
             0,
@@ -54,7 +55,7 @@ fn water_sph_fluid_spreads_and_freezes_to_ice() {
 
     arena.benders[0].pos = center - Vec2::new(64.0, 0.0);
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 },
         Action::default(),
     ]);
     assert!(
@@ -66,14 +67,14 @@ fn water_sph_fluid_spreads_and_freezes_to_ice() {
 #[test]
 fn winter_cannot_jump_off_water_but_can_float_on_it() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
-    arena.benders[0].pos = Vec2::new(500.0, 320.0);
+    arena.benders[0].pos = Vec2::new(760.0, 520.0);
     arena.benders[0].vel = Vec2::ZERO;
     let foot_y = arena.benders[0].foot_y();
     for i in 0..6 {
         arena.particles.push(ElemParticle::new(
             0,
             ParticleKind::Water,
-            Vec2::new(485.0 + (i as f32) * 6.0, foot_y + 6.0),
+            Vec2::new(745.0 + (i as f32) * 6.0, foot_y + 6.0),
             Vec2::ZERO,
             8.0,
             5.0,
@@ -81,7 +82,7 @@ fn winter_cannot_jump_off_water_but_can_float_on_it() {
     }
     // Attempt to jump while floating on water -> should NOT get jump impulse (-510)!
     arena.step([
-        Action { move_dir: 1, jump: 1, cursor_angle: 0, cursor_range: 0, bend_mode: 0 },
+        Action { move_dir: 1, jump: 1, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 0 },
         Action::default(),
     ]);
     assert!(
@@ -104,7 +105,7 @@ fn fenix_blue_fire_jet_propels_upward_for_flight() {
     let mut arena = Arena::new(Element::Fire, Element::Water, false);
     // Aim Blue Fire straight down (angle 9 = Down) -> Newton's 3rd law rocket thrust lifts Fenix!
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 9, cursor_range: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 9, cursor_range: 1, cursor_power: 1, bend_mode: 3 },
         Action::default(),
     ]);
     assert!(
@@ -119,7 +120,7 @@ fn earth_shatter_and_physical_orbit_shield_work() {
     let mut arena = Arena::new(Element::Earth, Element::Fire, false);
     // Mode 3 with range 0 -> spawns physical orbiting EarthShard shield!
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 },
         Action::default(),
     ]);
     let orbit_shards = arena
@@ -137,7 +138,7 @@ fn earth_shatter_and_physical_orbit_shield_work() {
 fn air_bending_injects_physical_gas_wind_field() {
     let mut arena = Arena::new(Element::Air, Element::Fire, false);
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 3 },
         Action::default(),
     ]);
     let wind_ahead = arena.wind.sample(arena.benders[0].pos + Vec2::new(90.0, 0.0));
@@ -157,6 +158,7 @@ fn canonical_mirroring_is_exact_involution() {
                 jump: 1,
                 cursor_angle: angle,
                 cursor_range: 1,
+                cursor_power: 1,
                 bend_mode: 3,
             };
             assert_eq!(a.mirrored().mirrored(), a);
@@ -172,7 +174,7 @@ fn elemental_interactions_steam_melt_and_water_lightning() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
 
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 1 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 },
         Action::default(),
     ]);
     let water_pos = arena.particles[0].pos;
@@ -210,7 +212,7 @@ fn elemental_interactions_steam_melt_and_water_lightning() {
     ));
     let hp_before = arena2.benders[1].hp;
     arena2.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 },
         Action::default(),
     ]);
     assert!(
@@ -222,24 +224,23 @@ fn elemental_interactions_steam_melt_and_water_lightning() {
 #[test]
 fn aaizen_avatar_wields_all_four_elements() {
     let mut arena = Arena::new(Element::Avatar, Element::Fire, false);
-    for mode in 1..=5 {
+    for mode in 1..=6 {
         arena.benders[0].chi = 100.0;
         arena.step([
             Action {
                 move_dir: 1,
                 jump: 0,
                 cursor_angle: 0,
-                cursor_range: 1,
+                cursor_range: 2,
+                cursor_power: 1,
                 bend_mode: mode,
             },
             Action::default(),
         ]);
     }
-    assert!(arena.benders[0].mode_uses[1] >= 1);
-    assert!(arena.benders[0].mode_uses[2] >= 1);
-    assert!(arena.benders[0].mode_uses[3] >= 1);
-    assert!(arena.benders[0].mode_uses[4] >= 1);
-    assert!(arena.benders[0].mode_uses[5] >= 1);
+    for m in 1..=6 {
+        assert!(arena.benders[0].mode_uses[m] >= 1);
+    }
     assert!(!arena.blocks.is_empty(), "Aaizen should be able to earthbend blocks");
 }
 
@@ -264,13 +265,13 @@ fn ppo_updates_and_video_tournament_run_cleanly() {
 fn bender_never_falls_through_solid_ground_at_high_speed() {
     let mut arena = Arena::new(Element::Fire, Element::Water, false);
     // Drop Fenix from right above the stage at max terminal velocity (850 px/s)
-    arena.benders[0].pos = Vec2::new(640.0, 520.0);
+    arena.benders[0].pos = Vec2::new(960.0, elementa_rl::sim::FLOOR_Y - 40.0);
     arena.benders[0].vel = Vec2::new(0.0, 850.0);
     for _ in 0..15 {
         arena.step([Action::default(), Action::default()]);
     }
     assert!(
-        arena.benders[0].is_alive() && arena.benders[0].pos.y <= 560.0,
+        arena.benders[0].is_alive() && arena.benders[0].pos.y <= elementa_rl::sim::FLOOR_Y,
         "Bender must never tunnel through solid terrain (y={})",
         arena.benders[0].pos.y
     );
@@ -283,8 +284,8 @@ fn sighted_84_dim_observation_detects_opponent_shield_cursor_and_own_matter() {
 
     let mut arena = Arena::new(Element::Water, Element::Earth, false);
     // Water spawns a wave in front of itself; Earth activates orbiting EarthShard shield & aims Push cursor.
-    let water_wave = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 1 };
-    let earth_shield = Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, bend_mode: 3 };
+    let water_wave = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 };
+    let earth_shield = Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 1, bend_mode: 3 };
     arena.step([water_wave, earth_shield]);
 
     let obs = arena.observe(0);
@@ -313,5 +314,103 @@ fn sighted_84_dim_observation_detects_opponent_shield_cursor_and_own_matter() {
     assert!(
         obs[67] > 0.5 || obs[73] > 0.5 || obs[79] > 0.5,
         "Water should detect that hostile particles are orbiting shield shards"
+    );
+}
+
+#[test]
+fn avatar_state_heals_half_hp_and_grants_infinite_chi_only() {
+    let mut arena = Arena::new(Element::Avatar, Element::Fire, false);
+    let max_hp = arena.benders[0].max_hp;
+    arena.benders[0].hp = max_hp * 0.30;
+    arena.benders[0].chi = 10.0;
+
+    // Trigger Avatar State & cast expensive Lightning (mode 5, far range 3)
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 3, cursor_power: 1, bend_mode: 5 },
+        Action::default(),
+    ]);
+
+    assert!(arena.benders[0].avatar_state > 0.0, "Avatar State should activate below 35% HP");
+    assert!(
+        (arena.benders[0].hp - max_hp * 0.80).abs() < 1.5,
+        "Avatar State should heal exactly +50% max HP (got {:.1} vs expected {:.1})",
+        arena.benders[0].hp,
+        max_hp * 0.80
+    );
+    assert!(
+        arena.benders[0].chi >= 99.9,
+        "Avatar State should grant infinite Chi (got {:.1})",
+        arena.benders[0].chi
+    );
+}
+
+#[test]
+fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
+    let mut arena = Arena::new(Element::Earth, Element::Water, false);
+    // Mode 6 Rock Stream spawns persistent EarthShards
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 6 },
+        Action::default(),
+    ]);
+    let initial_shards = arena.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
+    assert!(initial_shards >= 2, "Rock Stream should spawn EarthShards");
+
+    // Step 120 frames (2 full seconds) — shards on stage must NOT expire by TTL
+    for _ in 0..120 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    let after_shards = arena.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
+    assert!(after_shards >= 1, "EarthShards should persist without expiring on a timer");
+
+    // Place Everest's OWN EarthBlock directly beside Everest and walk into it -> solid collision blocks him!
+    arena.blocks.push(elementa_rl::sim::EarthBlock {
+        owner: 0,
+        pos: arena.benders[0].pos + Vec2::new(32.0, 0.0),
+        vel: Vec2::ZERO,
+        w: 44.0,
+        h: 54.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 50.0,
+        max_hp: 50.0,
+        heat: 0.0,
+        ttl: 10.0,
+    });
+    let blk_left = arena.blocks.last().unwrap().pos.x - 22.0;
+    for _ in 0..8 {
+        arena.step([
+            Action { move_dir: 2, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 0 },
+            Action::default(),
+        ]);
+    }
+    assert!(
+        arena.benders[0].pos.x <= blk_left + 4.0,
+        "Everest should collide solidly with his own EarthBlock (x={:.1}, blk_left={:.1})",
+        arena.benders[0].pos.x,
+        blk_left
+    );
+}
+
+#[test]
+fn earthbender_cannot_dig_through_indestructible_bedrock_layer() {
+    use elementa_rl::sim::{BEDROCK_Y, MAX_DIG_DEPTH};
+    let mut arena = Arena::new(Element::Earth, Element::Water, false);
+    let dig_x = arena.benders[0].pos.x + 80.0;
+    for _ in 0..10 {
+        arena.benders[0].chi = 100.0;
+        arena.step([
+            Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 },
+            Action::default(),
+        ]);
+    }
+    assert!(
+        arena.terrain_depth.iter().all(|&d| d <= MAX_DIG_DEPTH + 0.01),
+        "Terrain depth must never exceed MAX_DIG_DEPTH (bedrock)"
+    );
+    let surf = arena.terrain_surface_at(dig_x);
+    assert!(
+        surf.is_some() && surf.unwrap() <= BEDROCK_Y + 0.01,
+        "Indestructible bedrock must always remain solid beneath excavated pits (got {:?})",
+        surf
     );
 }

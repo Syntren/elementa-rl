@@ -1,7 +1,7 @@
 //! Pure-Rust GPU Compute Backend using `wgpu` (Vulkan / Metal / DX12).
 //! Executes batched PPO Actor-Critic forward pass, clipped surrogate loss + entropy gradients,
 //! activation backprop, and parallel weight gradient reduction directly on the GPU.
-//! Architecture: 84 -> 192 -> 192 -> 25 + 1 (58,394 parameters).
+//! Architecture: 84 -> 192 -> 192 -> 31 + 1 (59,552 parameters).
 
 use crate::rl::nn::{ActorCriticNet, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
 use crate::rl::ppo::{PpoConfig, Transition};
@@ -34,8 +34,8 @@ struct GpuSampleMeta {
     act_jump: u32,
     act_angle: u32,
     act_range: u32,
+    act_power: u32,
     act_mode: u32,
-    _pad: u32,
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
@@ -54,19 +54,19 @@ const B2_OFFSET: usize = W2_OFFSET + W2_LEN; // 53184
 const B2_LEN: usize = HIDDEN_2; // 192
 
 const WA_OFFSET: usize = B2_OFFSET + B2_LEN; // 53376
-const WA_LEN: usize = TOTAL_LOGITS * HIDDEN_2; // 4800
-const BA_OFFSET: usize = WA_OFFSET + WA_LEN; // 58176
-const BA_LEN: usize = TOTAL_LOGITS; // 25
+const WA_LEN: usize = TOTAL_LOGITS * HIDDEN_2; // 5952
+const BA_OFFSET: usize = WA_OFFSET + WA_LEN; // 59328
+const BA_LEN: usize = TOTAL_LOGITS; // 31
 
-const WC_OFFSET: usize = BA_OFFSET + BA_LEN; // 58201
+const WC_OFFSET: usize = BA_OFFSET + BA_LEN; // 59359
 const WC_LEN: usize = HIDDEN_2; // 192
-const BC_OFFSET: usize = WC_OFFSET + WC_LEN; // 58393
+const BC_OFFSET: usize = WC_OFFSET + WC_LEN; // 59551
 const BC_LEN: usize = 1;
 
-pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 58394 floats (~234 KB)
+pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 59552 floats (~238 KB)
 
 const _: () = assert!(
-    OBS_DIM == 84 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 58394
+    OBS_DIM == 84 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 31 && TOTAL_PARAMS == 59552
 );
 
 const WGSL_SHADER: &str = r#"
@@ -90,8 +90,8 @@ struct SampleMeta {
     act_jump: u32,
     act_angle: u32,
     act_range: u32,
+    act_power: u32,
     act_mode: u32,
-    _pad: u32,
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
@@ -116,9 +116,9 @@ const B1_OFF: u32 = 16128u;
 const W2_OFF: u32 = 16320u;
 const B2_OFF: u32 = 53184u;
 const WA_OFF: u32 = 53376u;
-const BA_OFF: u32 = 58176u;
-const WC_OFF: u32 = 58201u;
-const BC_OFF: u32 = 58393u;
+const BA_OFF: u32 = 59328u;
+const WC_OFF: u32 = 59359u;
+const BC_OFF: u32 = 59551u;
 
 // Pass 1: Forward + PPO Clipped Loss + Value Clipping + Activation Backprop (1 thread per sample)
 @compute @workgroup_size(64)
@@ -131,7 +131,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let obs_base = s * 84u;
     let h1_base = s * 192u;
     let h2_base = s * 192u;
-    let lg_base = s * 25u;
+    let lg_base = s * 31u;
 
     // Layer 1: h1 = tanh(W1 * obs + b1)
     for (var o: u32 = 0u; o < 192u; o = o + 1u) {
@@ -154,8 +154,8 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Actor logits (25) & Critic value (1)
-    var logits: array<f32, 25>;
-    for (var o: u32 = 0u; o < 25u; o = o + 1u) {
+    var logits: array<f32, 31>;
+    for (var o: u32 = 0u; o < 31u; o = o + 1u) {
         var sum = weights[BA_OFF + o];
         let row = WA_OFF + o * 192u;
         for (var i: u32 = 0u; i < 192u; i = i + 1u) {
@@ -169,18 +169,18 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         val = val + weights[WC_OFF + i] * h2_buf[h2_base + i];
     }
 
-    // Factored softmax, log_prob, and entropy across 5 heads: [3, 2, 12, 2, 6]
+    // Factored softmax, log_prob, and entropy across 6 heads: [3, 2, 12, 4, 3, 7]
     let sample_meta = meta_buf[s];
-    var head_offsets = array<u32, 5>(0u, 3u, 5u, 17u, 19u);
-    var head_sizes = array<u32, 5>(3u, 2u, 12u, 2u, 6u);
-    var chosen = array<u32, 5>(sample_meta.act_move, sample_meta.act_jump, sample_meta.act_angle, sample_meta.act_range, sample_meta.act_mode);
+    var head_offsets = array<u32, 6>(0u, 3u, 5u, 17u, 21u, 24u);
+    var head_sizes = array<u32, 6>(3u, 2u, 12u, 4u, 3u, 7u);
+    var chosen = array<u32, 6>(sample_meta.act_move, sample_meta.act_jump, sample_meta.act_angle, sample_meta.act_range, sample_meta.act_power, sample_meta.act_mode);
 
-    var probs: array<f32, 25>;
-    var head_ent: array<f32, 5>;
+    var probs: array<f32, 31>;
+    var head_ent: array<f32, 6>;
     var new_log_prob: f32 = 0.0;
     var total_ent: f32 = 0.0;
 
-    for (var h: u32 = 0u; h < 5u; h = h + 1u) {
+    for (var h: u32 = 0u; h < 6u; h = h + 1u) {
         let off = head_offsets[h];
         let sz = head_sizes[h];
         var max_l: f32 = -1e20;
@@ -223,7 +223,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // d_logits (scaled by 1/batch_size)
-    for (var h: u32 = 0u; h < 5u; h = h + 1u) {
+    for (var h: u32 = 0u; h < 6u; h = h + 1u) {
         let off = head_offsets[h];
         let sz = head_sizes[h];
         let a = min(chosen[h], sz - 1u);
@@ -259,7 +259,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Backprop to h2
     for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         var g = weights[WC_OFF + i] * d_val;
-        for (var o: u32 = 0u; o < 25u; o = o + 1u) {
+        for (var o: u32 = 0u; o < 31u; o = o + 1u) {
             g = g + weights[WA_OFF + o * 192u + i] * dlogits_buf[lg_base + o];
         }
         let h2v = h2_buf[h2_base + i];
@@ -281,7 +281,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= 58394u) {
+    if (p >= 59552u) {
         return;
     }
 
@@ -321,13 +321,13 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
         let o = local_p / 192u;
         let i = local_p % 192u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 25u + o] * h2_buf[s * 192u + i];
+            acc = acc + dlogits_buf[s * 31u + o] * h2_buf[s * 192u + i];
         }
     } else if (p < WC_OFF) {
         // BA [25]
         let o = p - BA_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 25u + o];
+            acc = acc + dlogits_buf[s * 31u + o];
         }
     } else if (p < BC_OFF) {
         // WC [192]
@@ -583,8 +583,8 @@ impl GpuPpoEngine {
                 act_jump: tr.action.jump as u32,
                 act_angle: tr.action.cursor_angle as u32,
                 act_range: tr.action.cursor_range as u32,
+                act_power: tr.action.cursor_power as u32,
                 act_mode: tr.action.bend_mode as u32,
-                _pad: 0,
                 old_log_prob: tr.old_log_prob,
                 advantage: tr.advantage,
                 ret_target: tr.ret_target,

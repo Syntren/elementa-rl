@@ -127,8 +127,8 @@ impl Element {
         }
     }
 
-    /// Names of the 6 bend modes (`0..6`) for telemetry and UI.
-    pub fn bend_mode_names(self) -> [&'static str; 6] {
+    /// Names of the 7 bend modes (`0..7`) for telemetry and UI.
+    pub fn bend_mode_names(self) -> [&'static str; 7] {
         match self {
             Element::Water => [
                 "Rest",
@@ -137,6 +137,7 @@ impl Element {
                 "Freeze Ice",
                 "Water Shield",
                 "Tidal Surge >",
+                "Water Jet >>>",
             ],
             Element::Earth => [
                 "Rest",
@@ -145,14 +146,16 @@ impl Element {
                 "Shatter Shards",
                 "Earth Pillar",
                 "Hurl All >",
+                "Rock Stream >>>",
             ],
             Element::Fire => [
                 "Rest",
-                "Fire Stream >",
-                "Magnet / Ball <",
+                "Flamethrower >>>",
+                "Magnet / Ring <",
                 "Blue Jet (Fly)",
                 "Lightning",
                 "Throw Ball >",
+                "Combustion *",
             ],
             Element::Air => [
                 "Rest",
@@ -161,6 +164,7 @@ impl Element {
                 "Air Gust >",
                 "Air Ring Shield",
                 "Air Vortex",
+                "Air Jet >>>",
             ],
             Element::Avatar => [
                 "Rest",
@@ -169,6 +173,7 @@ impl Element {
                 "Earth / Shards",
                 "Air Blast/Ring",
                 "Ice / Lightning",
+                "Elem Stream >>>",
             ],
         }
     }

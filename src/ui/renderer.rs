@@ -1,5 +1,5 @@
 use crate::sim::{
-    Arena, Bender, CursorDir, Element, ParticleKind, Vec2, BENDER_H, BENDER_W, FLOOR_Y,
+    Arena, Bender, CursorDir, Element, ParticleKind, Vec2, BEDROCK_Y, BENDER_H, BENDER_W, FLOOR_Y, MAX_DIG_DEPTH,
     STAGE_LEFT, TERRAIN_COLS, TERRAIN_COL_W, WIND_CELL, WIND_COLS, WIND_ROWS, WORLD_H, WORLD_W,
 };
 use egui::{Color32, FontId, Painter, Pos2, Rect as EguiRect, Rounding, Shape, Stroke, Vec2 as EguiVec2};
@@ -8,6 +8,221 @@ use egui::{Color32, FontId, Painter, Pos2, Rect as EguiRect, Rounding, Shape, St
 const META_W: usize = 240;
 const META_H: usize = 135;
 const META_CELL: f32 = WORLD_W / META_W as f32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeOfDay {
+    Day,
+    Evening,
+    Night,
+}
+
+impl TimeOfDay {
+    pub fn label(self) -> &'static str {
+        match self {
+            TimeOfDay::Day => "Day",
+            TimeOfDay::Evening => "Evening",
+            TimeOfDay::Night => "Night",
+        }
+    }
+}
+
+fn draw_scenic_background(
+    painter: &Painter,
+    time_of_day: TimeOfDay,
+    time_sec: f64,
+    scale: f32,
+    to_s: &impl Fn(Vec2) -> Pos2,
+    rect_s: &impl Fn(f32, f32, f32, f32) -> EguiRect,
+) {
+    // 1. Multi-band atmospheric sky gradient tailored to Day / Evening / Night
+    let sky_bands: [(f32, f32, Color32); 6] = match time_of_day {
+        TimeOfDay::Day => [
+            (0.0, 180.0, Color32::from_rgb(76, 126, 186)),
+            (180.0, 180.0, Color32::from_rgb(106, 152, 206)),
+            (360.0, 180.0, Color32::from_rgb(138, 178, 222)),
+            (540.0, 180.0, Color32::from_rgb(168, 202, 232)),
+            (720.0, 180.0, Color32::from_rgb(186, 212, 234)),
+            (900.0, 180.0, Color32::from_rgb(132, 162, 192)),
+        ],
+        TimeOfDay::Evening => [
+            (0.0, 180.0, Color32::from_rgb(38, 28, 72)),
+            (180.0, 180.0, Color32::from_rgb(84, 42, 94)),
+            (360.0, 180.0, Color32::from_rgb(154, 66, 88)),
+            (540.0, 180.0, Color32::from_rgb(218, 108, 72)),
+            (720.0, 180.0, Color32::from_rgb(244, 158, 86)),
+            (900.0, 180.0, Color32::from_rgb(122, 74, 84)),
+        ],
+        TimeOfDay::Night => [
+            (0.0, 180.0, Color32::from_rgb(8, 12, 28)),
+            (180.0, 180.0, Color32::from_rgb(12, 18, 42)),
+            (360.0, 180.0, Color32::from_rgb(18, 26, 56)),
+            (540.0, 180.0, Color32::from_rgb(24, 34, 68)),
+            (720.0, 180.0, Color32::from_rgb(28, 40, 76)),
+            (900.0, 180.0, Color32::from_rgb(16, 22, 44)),
+        ],
+    };
+    for (y0, h, col) in sky_bands {
+        painter.rect_filled(rect_s(0.0, y0, WORLD_W, h + 1.5), Rounding::ZERO, col);
+    }
+
+    // 2. Celestial body: Bright Sun (Day), Low Sunset Sun (Evening), or Twinkling Stars + Crescent Moon (Night)
+    match time_of_day {
+        TimeOfDay::Day => {
+            let sun_c = to_s(Vec2::new(1020.0, 185.0));
+            painter.circle_filled(sun_c, 165.0 * scale, Color32::from_rgba_unmultiplied(255, 250, 226, 20));
+            painter.circle_filled(sun_c, 98.0 * scale, Color32::from_rgba_unmultiplied(255, 252, 234, 44));
+            painter.circle_filled(sun_c, 52.0 * scale, Color32::from_rgba_unmultiplied(255, 254, 244, 180));
+        }
+        TimeOfDay::Evening => {
+            let sun_c = to_s(Vec2::new(980.0, 520.0));
+            painter.circle_filled(sun_c, 260.0 * scale, Color32::from_rgba_unmultiplied(255, 138, 62, 28));
+            painter.circle_filled(sun_c, 155.0 * scale, Color32::from_rgba_unmultiplied(255, 178, 84, 52));
+            painter.circle_filled(sun_c, 86.0 * scale, Color32::from_rgba_unmultiplied(255, 220, 128, 195));
+        }
+        TimeOfDay::Night => {
+            // 54 deterministic twinkling pixel stars
+            for i in 0..54usize {
+                let sx = ((i * 197 + 73) % 1880) as f32 + 20.0;
+                let sy = ((i * 113 + 31) % 440) as f32 + 18.0;
+                let tw = (time_sec as f32 * (1.8 + (i % 5) as f32 * 0.5) + i as f32).sin() * 0.5 + 0.5;
+                let alpha = (90.0 + tw * 160.0) as u8;
+                let sz = if i % 6 == 0 { 3.5 } else { 2.2 };
+                painter.rect_filled(
+                    rect_s(sx, sy, sz, sz),
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(226, 238, 255, alpha),
+                );
+            }
+            let moon_c = to_s(Vec2::new(1420.0, 180.0));
+            painter.circle_filled(moon_c, 128.0 * scale, Color32::from_rgba_unmultiplied(164, 196, 255, 20));
+            painter.circle_filled(moon_c, 74.0 * scale, Color32::from_rgba_unmultiplied(206, 226, 255, 38));
+            painter.circle_filled(moon_c, 40.0 * scale, Color32::from_rgb(236, 244, 255));
+            // Crescent cutout
+            painter.circle_filled(
+                to_s(Vec2::new(1438.0, 168.0)),
+                34.0 * scale,
+                Color32::from_rgb(12, 18, 42),
+            );
+        }
+    }
+
+    // 3. Multi-layer drifting pixel clouds
+    let (cloud_col, cloud_shadow) = match time_of_day {
+        TimeOfDay::Day => (Color32::from_rgb(238, 244, 252), Color32::from_rgb(190, 208, 228)),
+        TimeOfDay::Evening => (Color32::from_rgb(252, 184, 134), Color32::from_rgb(154, 84, 108)),
+        TimeOfDay::Night => (Color32::from_rgba_unmultiplied(64, 82, 122, 130), Color32::from_rgba_unmultiplied(30, 42, 72, 140)),
+    };
+    for (cx, cy, cw, spd) in [
+        (140.0, 110.0, 210.0, 5.2),
+        (580.0, 175.0, 165.0, 3.4),
+        (1060.0, 95.0, 235.0, 6.0),
+        (1480.0, 215.0, 175.0, 4.1),
+        (1780.0, 130.0, 150.0, 3.0),
+    ] {
+        let drift = ((time_sec as f32 * spd) % (WORLD_W + 320.0)) - 160.0;
+        let x = (cx + drift * 0.25).rem_euclid(WORLD_W - 100.0);
+        painter.rect_filled(rect_s(x, cy, cw, 22.0), Rounding::ZERO, cloud_col);
+        painter.rect_filled(rect_s(x + 32.0, cy - 16.0, cw * 0.54, 16.0), Rounding::ZERO, cloud_col);
+        painter.rect_filled(rect_s(x, cy + 22.0, cw, 7.0), Rounding::ZERO, cloud_shadow);
+    }
+
+    // 4. Three Layered Alpine Mountain Ranges + Snowy Peaks + Distant Temple Pagoda Silhouette
+    let (far_col, snow_col, mid_col, near_col) = match time_of_day {
+        TimeOfDay::Day => (
+            Color32::from_rgb(118, 142, 172),
+            Color32::from_rgb(242, 248, 255),
+            Color32::from_rgb(88, 110, 138),
+            Color32::from_rgb(64, 84, 108),
+        ),
+        TimeOfDay::Evening => (
+            Color32::from_rgb(108, 62, 96),
+            Color32::from_rgb(252, 206, 172),
+            Color32::from_rgb(76, 44, 76),
+            Color32::from_rgb(48, 30, 56),
+        ),
+        TimeOfDay::Night => (
+            Color32::from_rgb(24, 34, 62),
+            Color32::from_rgb(138, 162, 198),
+            Color32::from_rgb(18, 26, 48),
+            Color32::from_rgb(13, 19, 36),
+        ),
+    };
+
+    let far_mtn = vec![
+        to_s(Vec2::new(0.0, WORLD_H)),
+        to_s(Vec2::new(0.0, 520.0)),
+        to_s(Vec2::new(260.0, 350.0)),
+        to_s(Vec2::new(540.0, 480.0)),
+        to_s(Vec2::new(960.0, 220.0)),
+        to_s(Vec2::new(1340.0, 465.0)),
+        to_s(Vec2::new(1640.0, 330.0)),
+        to_s(Vec2::new(WORLD_W, 470.0)),
+        to_s(Vec2::new(WORLD_W, WORLD_H)),
+    ];
+    painter.add(Shape::convex_polygon(far_mtn, far_col, Stroke::NONE));
+
+    // Snow caps on the 3 highest distant peaks
+    for (px, py) in [(960.0f32, 220.0f32), (260.0, 350.0), (1640.0, 330.0)] {
+        let cap = vec![
+            to_s(Vec2::new(px, py)),
+            to_s(Vec2::new(px - 46.0, py + 62.0)),
+            to_s(Vec2::new(px - 16.0, py + 52.0)),
+            to_s(Vec2::new(px + 8.0, py + 68.0)),
+            to_s(Vec2::new(px + 48.0, py + 58.0)),
+        ];
+        painter.add(Shape::convex_polygon(cap, snow_col, Stroke::NONE));
+    }
+
+    let mid_mtn = vec![
+        to_s(Vec2::new(0.0, WORLD_H)),
+        to_s(Vec2::new(0.0, 650.0)),
+        to_s(Vec2::new(380.0, 505.0)),
+        to_s(Vec2::new(720.0, 665.0)),
+        to_s(Vec2::new(1180.0, 520.0)),
+        to_s(Vec2::new(1520.0, 625.0)),
+        to_s(Vec2::new(WORLD_W, 560.0)),
+        to_s(Vec2::new(WORLD_W, WORLD_H)),
+    ];
+    painter.add(Shape::convex_polygon(mid_mtn, mid_col, Stroke::NONE));
+
+    // Distant Air-Temple Pagoda silhouette perched on the left ridge (x=380, y=505)
+    let tx = 362.0;
+    let ty = 468.0;
+    painter.rect_filled(rect_s(tx + 8.0, ty + 14.0, 20.0, 26.0), Rounding::ZERO, near_col);
+    painter.rect_filled(rect_s(tx, ty + 10.0, 36.0, 6.0), Rounding::ZERO, near_col);
+    painter.rect_filled(rect_s(tx + 5.0, ty + 2.0, 26.0, 5.0), Rounding::ZERO, near_col);
+    painter.rect_filled(rect_s(tx + 15.0, ty - 7.0, 6.0, 10.0), Rounding::ZERO, near_col);
+    if time_of_day != TimeOfDay::Day {
+        // Warm glowing temple lantern at Evening / Night!
+        let lc = to_s(Vec2::new(tx + 18.0, ty + 24.0));
+        painter.circle_filled(lc, 16.0 * scale, Color32::from_rgba_unmultiplied(255, 196, 86, 48));
+        painter.rect_filled(rect_s(tx + 16.0, ty + 22.0, 4.0, 5.0), Rounding::ZERO, Color32::from_rgb(255, 224, 128));
+    }
+
+    let near_mtn = vec![
+        to_s(Vec2::new(0.0, WORLD_H)),
+        to_s(Vec2::new(0.0, 745.0)),
+        to_s(Vec2::new(310.0, 650.0)),
+        to_s(Vec2::new(660.0, 770.0)),
+        to_s(Vec2::new(1040.0, 680.0)),
+        to_s(Vec2::new(1460.0, 745.0)),
+        to_s(Vec2::new(WORLD_W, 690.0)),
+        to_s(Vec2::new(WORLD_W, WORLD_H)),
+    ];
+    painter.add(Shape::convex_polygon(near_mtn, near_col, Stroke::NONE));
+
+    // Pine tree silhouettes along the lower ridges
+    for px in [110.0, 155.0, 240.0, 285.0, 1680.0, 1745.0, 1815.0] {
+        let base_y = 740.0;
+        let tree = vec![
+            to_s(Vec2::new(px, base_y - 46.0)),
+            to_s(Vec2::new(px - 15.0, base_y)),
+            to_s(Vec2::new(px + 15.0, base_y)),
+        ];
+        painter.add(Shape::convex_polygon(tree, near_col, Stroke::NONE));
+    }
+}
+
 
 fn rgb(c: [u8; 3], a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
@@ -136,6 +351,7 @@ pub fn draw_arena(
     score_p1: u32,
     score_p2: u32,
     live_banner: Option<&str>,
+    time_of_day: TimeOfDay,
 ) {
     let scale = (viewport.width() / WORLD_W).min(viewport.height() / WORLD_H);
     let draw_w = WORLD_W * scale;
@@ -159,73 +375,8 @@ pub fn draw_arena(
     };
     let arena_rect = rect_s(0.0, 0.0, WORLD_W, WORLD_H);
 
-    // 1. Atmospheric 5-band misty alpine sky gradient + subtle sun glow
-    let sky_bands = [
-        (0.0, 150.0, Color32::from_rgb(128, 154, 186)),
-        (150.0, 150.0, Color32::from_rgb(144, 168, 196)),
-        (300.0, 140.0, Color32::from_rgb(158, 180, 206)),
-        (440.0, 140.0, Color32::from_rgb(170, 190, 212)),
-        (580.0, 140.0, Color32::from_rgb(138, 158, 184)),
-    ];
-    for (y0, h, col) in sky_bands {
-        painter.rect_filled(rect_s(0.0, y0, WORLD_W, h + 1.0), Rounding::ZERO, col);
-    }
-
-    // Soft alpine sun behind the central peak
-    let sun_c = to_s(Vec2::new(660.0, 130.0));
-    painter.circle_filled(sun_c, 92.0 * scale, Color32::from_rgba_unmultiplied(242, 246, 255, 22));
-    painter.circle_filled(sun_c, 52.0 * scale, Color32::from_rgba_unmultiplied(250, 252, 255, 42));
-
-    // Pixel-art drifting clouds
-    let cloud_col = Color32::from_rgb(226, 236, 248);
-    let cloud_shadow = Color32::from_rgb(188, 204, 224);
-    for (cx, cy, cw, spd) in [
-        (150.0, 78.0, 136.0, 3.5),
-        (520.0, 124.0, 108.0, 2.2),
-        (940.0, 70.0, 152.0, 4.1),
-        (1140.0, 150.0, 96.0, 2.8),
-    ] {
-        let drift = ((time_sec as f32 * spd) % (WORLD_W + 220.0)) - 110.0;
-        let x = (cx + drift * 0.25).rem_euclid(WORLD_W - 80.0);
-        painter.rect_filled(rect_s(x, cy, cw, 16.0), Rounding::ZERO, cloud_col);
-        painter.rect_filled(rect_s(x + 22.0, cy - 12.0, cw * 0.56, 12.0), Rounding::ZERO, cloud_col);
-        painter.rect_filled(rect_s(x, cy + 16.0, cw, 5.0), Rounding::ZERO, cloud_shadow);
-    }
-
-    // 2. Layered misty mountain silhouettes + central snowy peak
-    let far_mtn = vec![
-        to_s(Vec2::new(0.0, WORLD_H)),
-        to_s(Vec2::new(0.0, 340.0)),
-        to_s(Vec2::new(190.0, 240.0)),
-        to_s(Vec2::new(390.0, 330.0)),
-        to_s(Vec2::new(660.0, 145.0)),
-        to_s(Vec2::new(920.0, 315.0)),
-        to_s(Vec2::new(1110.0, 235.0)),
-        to_s(Vec2::new(WORLD_W, 310.0)),
-        to_s(Vec2::new(WORLD_W, WORLD_H)),
-    ];
-    painter.add(Shape::convex_polygon(far_mtn, Color32::from_rgb(118, 136, 160), Stroke::NONE));
-
-    let snow_cap = vec![
-        to_s(Vec2::new(660.0, 145.0)),
-        to_s(Vec2::new(626.0, 190.0)),
-        to_s(Vec2::new(648.0, 184.0)),
-        to_s(Vec2::new(665.0, 196.0)),
-        to_s(Vec2::new(694.0, 188.0)),
-    ];
-    painter.add(Shape::convex_polygon(snow_cap, Color32::from_rgb(236, 244, 252), Stroke::NONE));
-
-    let near_mtn = vec![
-        to_s(Vec2::new(0.0, WORLD_H)),
-        to_s(Vec2::new(0.0, 445.0)),
-        to_s(Vec2::new(260.0, 355.0)),
-        to_s(Vec2::new(520.0, 460.0)),
-        to_s(Vec2::new(830.0, 365.0)),
-        to_s(Vec2::new(1080.0, 430.0)),
-        to_s(Vec2::new(WORLD_W, 395.0)),
-        to_s(Vec2::new(WORLD_W, WORLD_H)),
-    ];
-    painter.add(Shape::convex_polygon(near_mtn, Color32::from_rgb(94, 110, 134), Stroke::NONE));
+    // 1. Rich Multi-Layer Scenic Alpine Background (Day / Evening / Night)
+    draw_scenic_background(painter, time_of_day, time_sec, scale, &to_s, &rect_s);
 
     // Subtle wind streamlines wherever gas velocity is active
     for cy in 0..WIND_ROWS {
@@ -248,48 +399,103 @@ pub fn draw_arena(
         }
     }
 
-    // 3. Excavatable Grass-Topped Dirt Island Stage with grass tufts
+    // 3. Excavatable Grass-Topped Dirt Island Stage + INDESTRUCTIBLE BASALT BEDROCK LAYER!
+    let (dirt_top_col, dirt_deep_col, brick_line_col, grass_hi, grass_lo, bedrock_col, bedrock_dark) = match time_of_day {
+        TimeOfDay::Day => (
+            Color32::from_rgb(118, 86, 58),
+            Color32::from_rgb(92, 66, 46),
+            Color32::from_rgb(68, 48, 32),
+            Color32::from_rgb(94, 178, 62),
+            Color32::from_rgb(62, 126, 42),
+            Color32::from_rgb(44, 50, 62),
+            Color32::from_rgb(28, 32, 42),
+        ),
+        TimeOfDay::Evening => (
+            Color32::from_rgb(104, 68, 52),
+            Color32::from_rgb(78, 52, 42),
+            Color32::from_rgb(54, 34, 28),
+            Color32::from_rgb(112, 134, 52),
+            Color32::from_rgb(72, 92, 38),
+            Color32::from_rgb(40, 38, 52),
+            Color32::from_rgb(24, 24, 36),
+        ),
+        TimeOfDay::Night => (
+            Color32::from_rgb(52, 44, 48),
+            Color32::from_rgb(38, 34, 42),
+            Color32::from_rgb(24, 22, 30),
+            Color32::from_rgb(42, 86, 54),
+            Color32::from_rgb(28, 58, 38),
+            Color32::from_rgb(22, 26, 38),
+            Color32::from_rgb(14, 17, 26),
+        ),
+    };
+
     for col in 0..TERRAIN_COLS {
-        let depth = arena.terrain_depth[col];
-        if depth >= 145.0 {
-            continue;
-        }
+        let depth = arena.terrain_depth[col].min(MAX_DIG_DEPTH);
         let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
         let top_y = FLOOR_Y + depth;
-        let h = (WORLD_H - top_y).max(0.0);
-        if h <= 1.0 {
-            continue;
+
+        // Excavatable soil down to BEDROCK_Y
+        let soil_h = (BEDROCK_Y - top_y).max(0.0);
+        if soil_h > 0.5 {
+            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, soil_h), Rounding::ZERO, dirt_top_col);
+            if soil_h > 64.0 {
+                painter.rect_filled(
+                    rect_s(x, top_y + 64.0, TERRAIN_COL_W + 0.6, soil_h - 64.0),
+                    Rounding::ZERO,
+                    dirt_deep_col,
+                );
+            }
+            let tile_h = 28.0;
+            let mut ty = top_y + 14.0;
+            let mut row_i = 0;
+            while ty < BEDROCK_Y {
+                painter.line_segment(
+                    [to_s(Vec2::new(x, ty)), to_s(Vec2::new(x + TERRAIN_COL_W, ty))],
+                    Stroke::new(1.2_f32, brick_line_col),
+                );
+                let vx = x + if (col + row_i) % 2 == 0 { TERRAIN_COL_W * 0.5 } else { TERRAIN_COL_W * 0.25 };
+                painter.line_segment(
+                    [to_s(Vec2::new(vx, ty)), to_s(Vec2::new(vx, (ty + tile_h).min(BEDROCK_Y)))],
+                    Stroke::new(1.2_f32, brick_line_col),
+                );
+                ty += tile_h;
+                row_i += 1;
+            }
         }
 
-        painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.5, h), Rounding::ZERO, Color32::from_rgb(110, 80, 56));
-        // Deeper darker bedrock band near bottom
-        if WORLD_H - top_y > 80.0 {
-            painter.rect_filled(rect_s(x, top_y + 76.0, TERRAIN_COL_W + 0.5, WORLD_H - (top_y + 76.0)), Rounding::ZERO, Color32::from_rgb(92, 66, 46));
-        }
-
-        let tile_h = 26.0;
-        let mut ty = top_y + 12.0;
-        let mut row_i = 0;
-        while ty < WORLD_H {
+        // Indestructible Basalt Bedrock Layer (BEDROCK_Y .. WORLD_H) — Earthbender CANNOT dig through this!
+        let bed_h = WORLD_H - BEDROCK_Y;
+        painter.rect_filled(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, bed_h), Rounding::ZERO, bedrock_col);
+        painter.rect_filled(rect_s(x, BEDROCK_Y + 42.0, TERRAIN_COL_W + 0.6, (bed_h - 42.0).max(0.0)), Rounding::ZERO, bedrock_dark);
+        // Metallic slate cap line showing bedrock boundary
+        painter.rect_filled(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, 5.0), Rounding::ZERO, Color32::from_rgb(84, 96, 118));
+        // Heavy basalt blocks + subtle mineral flecks
+        for r_i in 0..4usize {
+            let by = BEDROCK_Y + 5.0 + r_i as f32 * 30.0;
             painter.line_segment(
-                [to_s(Vec2::new(x, ty)), to_s(Vec2::new(x + TERRAIN_COL_W, ty))],
-                Stroke::new(1.2_f32, Color32::from_rgb(72, 50, 34)),
+                [to_s(Vec2::new(x, by)), to_s(Vec2::new(x + TERRAIN_COL_W, by))],
+                Stroke::new(1.4_f32, Color32::from_rgb(18, 20, 28)),
             );
-            let vx = x + if (col + row_i) % 2 == 0 { TERRAIN_COL_W * 0.5 } else { TERRAIN_COL_W * 0.25 };
+            let bvx = x + if (col + r_i) % 2 == 0 { TERRAIN_COL_W * 0.6 } else { TERRAIN_COL_W * 0.3 };
             painter.line_segment(
-                [to_s(Vec2::new(vx, ty)), to_s(Vec2::new(vx, (ty + tile_h).min(WORLD_H)))],
-                Stroke::new(1.2_f32, Color32::from_rgb(72, 50, 34)),
+                [to_s(Vec2::new(bvx, by)), to_s(Vec2::new(bvx, (by + 30.0).min(WORLD_H)))],
+                Stroke::new(1.4_f32, Color32::from_rgb(18, 20, 28)),
             );
-            ty += tile_h;
-            row_i += 1;
+        }
+        if col % 3 == 0 {
+            painter.rect_filled(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.0, 4.0), Rounding::ZERO, Color32::from_rgb(76, 118, 146));
         }
 
+        // Lush grass + tufts on undisturbed surface
         if depth < 5.0 {
-            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.5, 9.0), Rounding::ZERO, Color32::from_rgb(94, 174, 62));
-            painter.rect_filled(rect_s(x, top_y + 9.0, TERRAIN_COL_W + 0.5, 4.0), Rounding::ZERO, Color32::from_rgb(64, 126, 44));
-            // Crisp pixel grass tufts
-            painter.rect_filled(rect_s(x + 8.0, top_y - 3.0, 4.0, 3.0), Rounding::ZERO, Color32::from_rgb(114, 194, 78));
-            painter.rect_filled(rect_s(x + 26.0, top_y - 2.0, 4.0, 2.0), Rounding::ZERO, Color32::from_rgb(94, 174, 62));
+            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), Rounding::ZERO, grass_hi);
+            painter.rect_filled(rect_s(x, top_y + 10.0, TERRAIN_COL_W + 0.6, 4.5), Rounding::ZERO, grass_lo);
+            painter.rect_filled(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), Rounding::ZERO, grass_hi);
+            painter.rect_filled(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), Rounding::ZERO, grass_hi);
+            if col % 5 == 2 && time_of_day != TimeOfDay::Night {
+                painter.rect_filled(rect_s(x + 17.0, top_y - 5.0, 3.5, 3.5), Rounding::ZERO, Color32::from_rgb(248, 220, 96));
+            }
         }
 
         let left_open = col == 0 || arena.terrain_depth[col - 1] > depth + 10.0;
@@ -297,13 +503,13 @@ pub fn draw_arena(
         if left_open {
             painter.line_segment(
                 [to_s(Vec2::new(x, top_y)), to_s(Vec2::new(x, WORLD_H))],
-                Stroke::new(2.0_f32, Color32::from_rgb(52, 36, 24)),
+                Stroke::new(2.0_f32, Color32::from_rgb(30, 24, 22)),
             );
         }
         if right_open {
             painter.line_segment(
                 [to_s(Vec2::new(x + TERRAIN_COL_W, top_y)), to_s(Vec2::new(x + TERRAIN_COL_W, WORLD_H))],
-                Stroke::new(2.0_f32, Color32::from_rgb(52, 36, 24)),
+                Stroke::new(2.0_f32, Color32::from_rgb(30, 24, 22)),
             );
         }
     }
@@ -344,8 +550,26 @@ pub fn draw_arena(
             }
             ParticleKind::AirWave => {
                 has_air = true;
-                let r = if p.shield_orbit > 0.0 { 16.0 } else { p.radius * 1.75 };
-                splat_field(&mut f_air, p.pos, r, 0.88);
+                if p.shield_orbit > 0.0 {
+                    // Continuous swirling wind ring: splat main node + tangent arc segments so ring NEVER breaks into dots!
+                    let center = arena.benders[p.owner].pos;
+                    let orbit_r = 45.0;
+                    for d_ang in [-0.26f32, -0.13, 0.0, 0.13, 0.26] {
+                        let a = p.orbit_angle + d_ang;
+                        let pt = center + Vec2::new(a.cos() * orbit_r, a.sin() * orbit_r);
+                        splat_field(&mut f_air, pt, 24.0, 0.62);
+                    }
+                } else {
+                    // Cohesive gas cloud + velocity-stretched wind ribbon trail!
+                    let r = (p.radius * 2.55).clamp(24.0, 38.0);
+                    splat_field(&mut f_air, p.pos, r, 0.92);
+                    let spd = p.vel.len();
+                    if spd > 120.0 {
+                        let back = p.vel * (-1.0 / spd);
+                        splat_field(&mut f_air, p.pos + back * 14.0, r * 0.82, 0.65);
+                        splat_field(&mut f_air, p.pos + back * 28.0, r * 0.65, 0.42);
+                    }
+                }
             }
             ParticleKind::Steam => {
                 has_steam = true;
@@ -425,6 +649,51 @@ pub fn draw_arena(
         );
     }
 
+    // 4.2 DYNAMIC LIGHTING PASS (Fire, BlueFire, Molten Lava, Lightning & Avatar glow — dramatic at Evening/Night!)
+    let light_boost = match time_of_day {
+        TimeOfDay::Day => 0.35f32,
+        TimeOfDay::Evening => 0.72f32,
+        TimeOfDay::Night => 1.15f32,
+    };
+    for (idx, p) in arena.particles.iter().enumerate() {
+        if idx % 2 != 0 && arena.particles.len() > 80 {
+            continue;
+        }
+        match p.kind {
+            ParticleKind::Fire => {
+                let c = to_s(p.pos);
+                painter.circle_filled(c, 58.0 * scale, Color32::from_rgba_unmultiplied(255, 118, 28, (30.0 * light_boost) as u8));
+                painter.circle_filled(c, 28.0 * scale, Color32::from_rgba_unmultiplied(255, 186, 62, (42.0 * light_boost) as u8));
+            }
+            ParticleKind::BlueFire => {
+                let c = to_s(p.pos);
+                painter.circle_filled(c, 64.0 * scale, Color32::from_rgba_unmultiplied(44, 178, 255, (34.0 * light_boost) as u8));
+                painter.circle_filled(c, 30.0 * scale, Color32::from_rgba_unmultiplied(142, 232, 255, (48.0 * light_boost) as u8));
+            }
+            ParticleKind::EarthShard if p.temp > 220.0 => {
+                let c = to_s(p.pos);
+                painter.circle_filled(c, 42.0 * scale, Color32::from_rgba_unmultiplied(255, 96, 24, (36.0 * light_boost) as u8));
+            }
+            _ => {}
+        }
+    }
+    for blk in &arena.blocks {
+        if blk.heat > 0.35 {
+            let c = to_s(blk.pos);
+            let a = (blk.heat.clamp(0.0, 1.0) * 48.0 * light_boost) as u8;
+            painter.circle_filled(c, (blk.w.max(blk.h) * 1.4) * scale, Color32::from_rgba_unmultiplied(255, 112, 24, a));
+        }
+    }
+    for bolt in &arena.bolts {
+        for pt in bolt.points.iter().step_by(2) {
+            painter.circle_filled(
+                to_s(*pt),
+                82.0 * scale,
+                Color32::from_rgba_unmultiplied(255, 238, 120, (46.0 * light_boost) as u8),
+            );
+        }
+    }
+
     if has_fire {
         draw_metaball_layer_4(
             painter, &f_fire, ox, oy, scale,
@@ -453,13 +722,17 @@ pub fn draw_arena(
             let r = p.radius * scale;
             let c = to_s(p.pos);
             let rect = EguiRect::from_center_size(c, EguiVec2::new(r * 1.9, r * 1.65));
-            painter.rect_filled(rect, Rounding::same(1.5), Color32::from_rgb(138, 100, 68));
-            painter.rect_stroke(rect, Rounding::same(1.5), Stroke::new(1.6_f32, Color32::from_rgb(56, 38, 26)));
-            // Highlight pixel
+            let (s_fill, s_stroke, s_hi) = if p.temp > 220.0 {
+                (Color32::from_rgb(245, 96, 24), Color32::from_rgb(120, 26, 14), Color32::from_rgb(255, 214, 72))
+            } else {
+                (Color32::from_rgb(138, 100, 68), Color32::from_rgb(56, 38, 26), Color32::from_rgb(174, 134, 96))
+            };
+            painter.rect_filled(rect, Rounding::same(1.5), s_fill);
+            painter.rect_stroke(rect, Rounding::same(1.5), Stroke::new(1.6_f32, s_stroke));
             painter.rect_filled(
                 EguiRect::from_min_size(rect.min + EguiVec2::splat(1.5), EguiVec2::splat((r * 0.65).max(2.0))),
                 Rounding::ZERO,
-                Color32::from_rgb(174, 134, 96),
+                s_hi,
             );
         }
     }
@@ -621,6 +894,7 @@ pub fn draw_podium_ceremony(
     champion_name: &str,
     time_sec: f64,
     ceremony_t: f32,
+    time_of_day: TimeOfDay,
 ) {
     let scale = (viewport.width() / WORLD_W).min(viewport.height() / WORLD_H);
     let draw_w = WORLD_W * scale;
@@ -634,52 +908,7 @@ pub fn draw_podium_ceremony(
     };
     let arena_rect = rect_s(0.0, 0.0, WORLD_W, WORLD_H);
 
-    // 1. Sky + Sun + Clouds + Mountains
-    let sky_bands = [
-        (0.0, 150.0, Color32::from_rgb(122, 148, 182)),
-        (150.0, 150.0, Color32::from_rgb(140, 164, 194)),
-        (300.0, 140.0, Color32::from_rgb(156, 178, 204)),
-        (440.0, 140.0, Color32::from_rgb(168, 188, 212)),
-        (580.0, 140.0, Color32::from_rgb(138, 158, 184)),
-    ];
-    for (y0, h, col) in sky_bands {
-        painter.rect_filled(rect_s(0.0, y0, WORLD_W, h + 1.0), Rounding::ZERO, col);
-    }
-    let sun_c = to_s(Vec2::new(640.0, 130.0));
-    painter.circle_filled(sun_c, 108.0 * scale, Color32::from_rgba_unmultiplied(255, 244, 196, 30));
-    painter.circle_filled(sun_c, 58.0 * scale, Color32::from_rgba_unmultiplied(255, 250, 224, 52));
-
-    let far_mtn = vec![
-        to_s(Vec2::new(0.0, WORLD_H)),
-        to_s(Vec2::new(0.0, 340.0)),
-        to_s(Vec2::new(190.0, 240.0)),
-        to_s(Vec2::new(390.0, 330.0)),
-        to_s(Vec2::new(660.0, 145.0)),
-        to_s(Vec2::new(920.0, 315.0)),
-        to_s(Vec2::new(1110.0, 235.0)),
-        to_s(Vec2::new(WORLD_W, 310.0)),
-        to_s(Vec2::new(WORLD_W, WORLD_H)),
-    ];
-    painter.add(Shape::convex_polygon(far_mtn, Color32::from_rgb(118, 136, 160), Stroke::NONE));
-    let snow_cap = vec![
-        to_s(Vec2::new(660.0, 145.0)),
-        to_s(Vec2::new(626.0, 190.0)),
-        to_s(Vec2::new(648.0, 184.0)),
-        to_s(Vec2::new(665.0, 196.0)),
-        to_s(Vec2::new(694.0, 188.0)),
-    ];
-    painter.add(Shape::convex_polygon(snow_cap, Color32::from_rgb(236, 244, 252), Stroke::NONE));
-    let near_mtn = vec![
-        to_s(Vec2::new(0.0, WORLD_H)),
-        to_s(Vec2::new(0.0, 445.0)),
-        to_s(Vec2::new(260.0, 355.0)),
-        to_s(Vec2::new(520.0, 460.0)),
-        to_s(Vec2::new(830.0, 365.0)),
-        to_s(Vec2::new(1080.0, 430.0)),
-        to_s(Vec2::new(WORLD_W, 395.0)),
-        to_s(Vec2::new(WORLD_W, WORLD_H)),
-    ];
-    painter.add(Shape::convex_polygon(near_mtn, Color32::from_rgb(94, 110, 134), Stroke::NONE));
+    draw_scenic_background(painter, time_of_day, time_sec, scale, &to_s, &rect_s);
 
     // 2. Grass Island Stage
     for col in 0..TERRAIN_COLS {
@@ -693,9 +922,9 @@ pub fn draw_podium_ceremony(
 
     // 3. The 3 Stepped Championship Pedestals (#2 Silver, #1 Gold, #3 Bronze)
     let pedestals = [
-        (420.0f32, 110.0f32, 140.0f32, "2", Color32::from_rgb(168, 178, 194), Color32::from_rgb(220, 228, 240)),
-        (570.0f32, 165.0f32, 140.0f32, "1", Color32::from_rgb(214, 164, 42), Color32::from_rgb(255, 220, 96)),
-        (720.0f32, 78.0f32, 140.0f32, "3", Color32::from_rgb(174, 108, 60), Color32::from_rgb(218, 152, 98)),
+        (680.0f32, 140.0f32, 170.0f32, "2", Color32::from_rgb(168, 178, 194), Color32::from_rgb(220, 228, 240)),
+        (875.0f32, 210.0f32, 170.0f32, "1", Color32::from_rgb(214, 164, 42), Color32::from_rgb(255, 220, 96)),
+        (1070.0f32, 100.0f32, 170.0f32, "3", Color32::from_rgb(174, 108, 60), Color32::from_rgb(218, 152, 98)),
     ];
     for (px, ph, pw, label, fill, rim) in pedestals {
         let top_y = FLOOR_Y - ph;
@@ -926,21 +1155,33 @@ fn draw_bender(
         painter.rect_filled(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), ice_col);
         painter.rect_stroke(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), Stroke::new(1.2_f32, Color32::from_rgb(225, 248, 255)));
     }
+    if b.burn_timer > 0.05 {
+        let flicker = (time_sec as f32 * 16.0).sin() * 0.5 + 0.5;
+        let c = to_s(b.pos);
+        painter.circle_filled(c, (34.0 + flicker * 8.0) * scale, Color32::from_rgba_unmultiplied(255, 118, 24, 52));
+        for k in 0..3 {
+            let ex = x + 4.0 + k as f32 * 10.0;
+            let ey = y + 4.0 - ((time_sec as f32 * 22.0 + k as f32 * 2.1).sin().abs() * 12.0);
+            painter.rect_filled(rect_s(ex, ey, 4.5, 4.5), Rounding::ZERO, Color32::from_rgb(255, 192, 48));
+        }
+    }
 
     if b.cursor_dir != CursorDir::None {
         let cur_s = to_s(b.cursor_pos);
         let col = rgb(b.element.primary_rgb(), 235);
-        // Magnetic attraction pulse ring when pulling/magnetizing element around cursor `O`!
-        if b.cursor_dir == CursorDir::Pull {
+        let pwr = b.cursor_power.clamp(0.6, 1.8);
+        let is_overdrive = pwr > 1.3;
+        if b.cursor_dir == CursorDir::Pull || is_overdrive {
             let pulse = 1.0 + (time_sec as f32 * 9.0).sin() * 0.16;
-            painter.circle_stroke(
-                cur_s,
-                14.5 * scale * pulse,
-                Stroke::new(1.6_f32, rgb(b.element.primary_rgb(), 125)),
-            );
+            let ring_col = if is_overdrive {
+                Color32::from_rgba_unmultiplied(255, 220, 86, 170)
+            } else {
+                rgb(b.element.primary_rgb(), 130)
+            };
+            painter.circle_stroke(cur_s, (13.0 * pwr) * scale * pulse, Stroke::new(1.8_f32, ring_col));
         }
-        painter.circle_stroke(cur_s, 7.0 * scale, Stroke::new(2.2_f32, Color32::from_rgb(22, 26, 34)));
-        painter.circle_stroke(cur_s, 5.8 * scale, Stroke::new(1.8_f32, col));
+        painter.circle_stroke(cur_s, (6.5 * pwr.sqrt()) * scale, Stroke::new(2.2_f32, Color32::from_rgb(22, 26, 34)));
+        painter.circle_stroke(cur_s, (5.4 * pwr.sqrt()) * scale, Stroke::new(1.8_f32, col));
 
         let delta = b.cursor_pos - hand_tip;
         let dist = delta.len();

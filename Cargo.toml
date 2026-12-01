@@ -1,6 +1,6 @@
 [package]
 name = "elementa-rl"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 authors = ["Syntren"]
 description = "Physical elemental bending Deep RL (PPO) simulation in pure Rust with cursor-magnetized matter, physical elemental shields, SPH fluid water, fire-jet flight, 240x135 metaball VFX, League PPO, and wgpu GPU compute shaders."

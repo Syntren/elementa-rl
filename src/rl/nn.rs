@@ -4,17 +4,18 @@ use serde::{Deserialize, Serialize};
 
 pub const HIDDEN_1: usize = 192;
 pub const HIDDEN_2: usize = 192;
-/// move(3), jump(2), cursor_angle(12), cursor_range(2), bend_mode(6)
-pub const ACTION_HEADS: [usize; 5] = [3, 2, 12, 2, 6];
-pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 2 + 6; // 25
+/// move(3), jump(2), cursor_angle(12), cursor_range(4), cursor_power(3), bend_mode(7)
+pub const ACTION_HEADS: [usize; 6] = [3, 2, 12, 4, 3, 7];
+pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 4 + 3 + 7; // 31
 
 #[derive(Debug, Clone, Default)]
 pub struct PolicyProbs {
     pub move_probs: [f32; 3],
     pub jump_probs: [f32; 2],
     pub angle_probs: [f32; 12],
-    pub range_probs: [f32; 2],
-    pub mode_probs: [f32; 6],
+    pub range_probs: [f32; 4],
+    pub power_probs: [f32; 3],
+    pub mode_probs: [f32; 7],
     pub value: f32,
 }
 
@@ -166,6 +167,78 @@ impl ActorCriticNet {
             && self.critic.out_dim == 1
     }
 
+
+    /// Losslessly migrates a trained v0.7.0 brain (`84 -> 192 -> 192 -> 25 + 1`) into
+    /// v0.8.0 (`84 -> 192 -> 192 -> 31 + 1`), preserving fc1, fc2, critic, and all existing
+    /// action heads while initializing the new cursor_power & mode-6 outputs neutrally!
+    pub fn try_migrate_from_v07(&self) -> Option<Self> {
+        if self.fc1.in_dim != OBS_DIM
+            || self.fc1.out_dim != HIDDEN_1
+            || self.fc2.in_dim != HIDDEN_1
+            || self.fc2.out_dim != HIDDEN_2
+            || self.actor.in_dim != HIDDEN_2
+            || self.actor.out_dim != 25
+            || self.critic.in_dim != HIDDEN_2
+            || self.critic.out_dim != 1
+        {
+            return None;
+        }
+        let mut rng = rand::thread_rng();
+        let mut new_w = vec![0.0f32; TOTAL_LOGITS * HIDDEN_2];
+        let mut new_b = vec![0.0f32; TOTAL_LOGITS];
+
+        let copy_row = |old_row: usize, new_row: usize, dst_w: &mut [f32], dst_b: &mut [f32]| {
+            let src_off = old_row * HIDDEN_2;
+            let dst_off = new_row * HIDDEN_2;
+            dst_w[dst_off..dst_off + HIDDEN_2].copy_from_slice(&self.actor.w[src_off..src_off + HIDDEN_2]);
+            dst_b[new_row] = self.actor.b[old_row];
+        };
+
+        // Move(0..3), Jump(3..5), CursorAngle(5..17) -> identical
+        for r in 0..17 {
+            copy_row(r, r, &mut new_w, &mut new_b);
+        }
+        // CursorRange: old Near(17) -> VeryNear(17) & Close(18); old Far(18) -> Mid(19) & Far(20)
+        copy_row(17, 17, &mut new_w, &mut new_b);
+        copy_row(17, 18, &mut new_w, &mut new_b);
+        copy_row(18, 19, &mut new_w, &mut new_b);
+        copy_row(18, 20, &mut new_w, &mut new_b);
+
+        // New CursorPower(21..24): small neutral init so PPO explores smoothly
+        for r in 21..24 {
+            let off = r * HIDDEN_2;
+            for i in 0..HIDDEN_2 {
+                new_w[off + i] = rng.gen_range(-0.015..0.015);
+            }
+            new_b[r] = 0.0;
+        }
+
+        // BendMode(0..6): old 19..25 -> new 24..30
+        for m in 0..6 {
+            copy_row(19 + m, 24 + m, &mut new_w, &mut new_b);
+        }
+        // New BendMode 6 (30: Continuous Jet / Combustion): small neutral init
+        {
+            let off = 30 * HIDDEN_2;
+            for i in 0..HIDDEN_2 {
+                new_w[off + i] = rng.gen_range(-0.015..0.015);
+            }
+            new_b[30] = 0.0;
+        }
+
+        Some(Self {
+            fc1: self.fc1.clone(),
+            fc2: self.fc2.clone(),
+            actor: LinearLayer {
+                in_dim: HIDDEN_2,
+                out_dim: TOTAL_LOGITS,
+                w: new_w,
+                b: new_b,
+            },
+            critic: self.critic.clone(),
+        })
+    }
+
     pub fn new_grads(&self) -> NetGrads {
         NetGrads {
             fc1: LayerGrads::zeros(&self.fc1),
@@ -217,8 +290,9 @@ impl ActorCriticNet {
         let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
         let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
         let (ang, lp2) = sample_categorical(&cache.logits[5..17], rng);
-        let (rng_i, lp3) = sample_categorical(&cache.logits[17..19], rng);
-        let (mode, lp4) = sample_categorical(&cache.logits[19..25], rng);
+        let (rng_i, lp3) = sample_categorical(&cache.logits[17..21], rng);
+        let (pwr_i, lp4) = sample_categorical(&cache.logits[21..24], rng);
+        let (mode, lp5) = sample_categorical(&cache.logits[24..31], rng);
 
         (
             Action {
@@ -226,9 +300,10 @@ impl ActorCriticNet {
                 jump: j,
                 cursor_angle: ang,
                 cursor_range: rng_i,
+                cursor_power: pwr_i,
                 bend_mode: mode,
             },
-            lp0 + lp1 + lp2 + lp3 + lp4,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5,
             cache.value,
         )
     }
@@ -240,8 +315,9 @@ impl ActorCriticNet {
             move_dir: argmax(&cache.logits[0..3]),
             jump: argmax(&cache.logits[3..5]),
             cursor_angle: argmax(&cache.logits[5..17]),
-            cursor_range: argmax(&cache.logits[17..19]),
-            bend_mode: argmax(&cache.logits[19..25]),
+            cursor_range: argmax(&cache.logits[17..21]),
+            cursor_power: argmax(&cache.logits[21..24]),
+            bend_mode: argmax(&cache.logits[24..31]),
         }
     }
 
@@ -254,8 +330,9 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[0..3], &mut probs.move_probs);
         softmax_into(&cache.logits[3..5], &mut probs.jump_probs);
         softmax_into(&cache.logits[5..17], &mut probs.angle_probs);
-        softmax_into(&cache.logits[17..19], &mut probs.range_probs);
-        softmax_into(&cache.logits[19..25], &mut probs.mode_probs);
+        softmax_into(&cache.logits[17..21], &mut probs.range_probs);
+        softmax_into(&cache.logits[21..24], &mut probs.power_probs);
+        softmax_into(&cache.logits[24..31], &mut probs.mode_probs);
         ForwardTrace {
             obs: *obs,
             h1: cache.h1,
@@ -273,8 +350,9 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[0..3], &mut p.move_probs);
         softmax_into(&cache.logits[3..5], &mut p.jump_probs);
         softmax_into(&cache.logits[5..17], &mut p.angle_probs);
-        softmax_into(&cache.logits[17..19], &mut p.range_probs);
-        softmax_into(&cache.logits[19..25], &mut p.mode_probs);
+        softmax_into(&cache.logits[17..21], &mut p.range_probs);
+        softmax_into(&cache.logits[21..24], &mut p.power_probs);
+        softmax_into(&cache.logits[24..31], &mut p.mode_probs);
         p
     }
 

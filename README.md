@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.7.0</h1>
+<h1 align="center">ElementaRL v0.8.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,22 @@
 </p>
 
 ---
+
+## What's New in v0.8.0
+
+- **Continuous High-Pressure Streams / Jets (`Mode 6`) + Buffed Fenix (Fire)**:
+  - Every bender now has **7 bend modes** (`Rest` + 6 active techniques): **Water Jet `>>>`**, **Rock Stream `>>>`**, **Air Jet `>>>`**, **Elemental Stream `>>>`** (Avatar), plus Fenix's buffed **Flamethrower `>>>`** (`Mode 1`), **Blue Jet Flight** (`Mode 3`), and **Combustion Blast `*`** (`Mode 6`: AoE thermal shockwave that shatters earth blocks and boils water into steam!).
+- **Full Cursor Manipulation (`4` Ranges × `3` Magnetism Power Levels)**:
+  - Upgraded factored action space to **6 heads / `31` logits** (`84 -> 192 -> 192 -> 31 + 1`, `59,552` params on CPU + GPU WGSL): agents can dynamically zoom their cursor across 4 distances (`48 / 96 / 155 / 225 px`) and dial magnetism/push power (`0.65× / 1.0× / 1.65×`).
+  - Dramatically reduced Chi costs for element manipulation (`Mode 2` Magnet/Lift now costs only `1.0–1.2` Chi).
+- **Cohesive Gas / Air Physics**:
+  - Added SPH-lite gas cohesion & velocity blending for `AirWave` particles so Air gathers into dense swirling clouds and streams just like Water instead of scattering into isolated dots.
+- **Persistent Solid `EarthShard`s & Full Earth Self-Collision**:
+  - `EarthShard` particles no longer despawn on a timer, collide solidly with each other, bounce off `EarthBlock`s, displace water, block hostile projectiles, and have full physical collision with **both** benders (including Everest's own earth blocks & shards so he can build walls, stairs, and platforms!).
+- **Pure Avatar State Rework**:
+  - Entering Avatar State now grants **only +50% max HP heal** and **infinite Chi** for its duration — no hidden speed, jump, or damage multipliers.
+- **Native SIMD Builds (`.cargo/config.toml`) & Full Colab `v5e-1 TPU` Support**:
+  - `.cargo/config.toml` enables `-C target-cpu=native` (AVX2/FMA/AVX-512) automatically on every build, and `notebooks/ElementaRL_Colab_Trainer.ipynb` auto-detects `v5e-1 TPU` multi-core runtimes (`PARALLEL_ENVS = 64`).
 
 ## What's New in v0.7.0
 

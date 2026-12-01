@@ -15,6 +15,18 @@ fn default_elo() -> f32 {
     1000.0
 }
 
+fn deserialize_mode_uses<'de, D>(deserializer: D) -> Result<[u64; 7], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Vec<u64> = Vec::deserialize(deserializer)?;
+    let mut arr = [0u64; 7];
+    for (i, &val) in v.iter().take(7).enumerate() {
+        arr[i] = val;
+    }
+    Ok(arr)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeDevice {
     Auto,
@@ -30,7 +42,8 @@ pub struct ElementStats {
     pub total_steps: u64,
     #[serde(default = "default_elo")]
     pub elo: f32,
-    pub mode_uses: [u64; 6],
+    #[serde(deserialize_with = "deserialize_mode_uses")]
+    pub mode_uses: [u64; 7],
     pub reward_history: Vec<f32>,
     pub winrate_history: Vec<f32>,
 }
@@ -43,7 +56,7 @@ impl Default for ElementStats {
             draws: 0,
             total_steps: 0,
             elo: 1000.0,
-            mode_uses: [0; 6],
+            mode_uses: [0; 7],
             reward_history: Vec::with_capacity(256),
             winrate_history: Vec::with_capacity(256),
         }
@@ -275,7 +288,7 @@ impl BrainPool {
                 let mut wins = [0u64; Element::COUNT];
                 let mut losses = [0u64; Element::COUNT];
                 let mut draws = [0u64; Element::COUNT];
-                let mut mode_uses = [[0u64; 6]; Element::COUNT];
+                let mut mode_uses = [[0u64; 7]; Element::COUNT];
                 let mut elo_results: Vec<(usize, usize, f32)> = Vec::new();
                 let mut episodes = 0u64;
                 let mut physics_steps = 0u64;
@@ -350,7 +363,7 @@ impl BrainPool {
                             per_elem[e1.index()].append(&mut traj1);
                         }
 
-                        for s in 0..6 {
+                        for s in 0..7 {
                             mode_uses[e0.index()][s] += arena.benders[0].mode_uses[s];
                             if matches!(opp_kind, OpponentKind::Live(_)) {
                                 mode_uses[e1.index()][s] += arena.benders[1].mode_uses[s];
@@ -432,7 +445,7 @@ impl BrainPool {
                 self.stats[e].wins += wb.wins[e];
                 self.stats[e].losses += wb.losses[e];
                 self.stats[e].draws += wb.draws[e];
-                for s in 0..6 {
+                for s in 0..7 {
                     self.stats[e].mode_uses[s] += wb.mode_uses[e][s];
                 }
                 merged[e].extend(batch);
@@ -588,19 +601,24 @@ impl BrainPool {
                 .map_err(|e| format!("Read error {:?}: {}", path, e))?;
             let saved: SavedBrain = serde_json::from_str(&text)
                 .map_err(|e| format!("Parse error {:?}: {}", path, e))?;
-            if !saved.net.matches_current_arch() {
+            let net = if saved.net.matches_current_arch() {
+                saved.net
+            } else if let Some(migrated) = saved.net.try_migrate_from_v07() {
+                eprintln!("[Auto-migrated {} from v0.7 (25 logits) -> v0.8 (31 logits)]", elem.display_title());
+                migrated
+            } else {
                 skipped_legacy += 1;
                 continue;
-            }
+            };
             let idx = elem.index();
-            self.adams[idx] = saved.net.new_adam();
-            self.nets[idx] = saved.net;
+            self.adams[idx] = net.new_adam();
+            self.nets[idx] = net;
             self.stats[idx] = saved.stats;
             loaded += 1;
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.7.0); starting fresh v0.7.0 84->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.8.0); starting fresh v0.8.0 84->192->192 brains.",
                 skipped_legacy
             ));
         }
@@ -616,6 +634,8 @@ impl BrainPool {
                         if let Ok(net) = serde_json::from_str::<ActorCriticNet>(&text) {
                             if net.matches_current_arch() {
                                 self.history_pool[idx].push(net);
+                            } else if let Some(migrated) = net.try_migrate_from_v07() {
+                                self.history_pool[idx].push(migrated);
                             }
                         }
                     }
@@ -641,7 +661,7 @@ struct WorkerBatch {
     wins: [u64; Element::COUNT],
     losses: [u64; Element::COUNT],
     draws: [u64; Element::COUNT],
-    mode_uses: [[u64; 6]; Element::COUNT],
+    mode_uses: [[u64; 7]; Element::COUNT],
     elo_results: Vec<(usize, usize, f32)>,
     episodes: u64,
     physics_steps: u64,

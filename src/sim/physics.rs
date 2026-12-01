@@ -1,18 +1,21 @@
 use serde::{Deserialize, Serialize};
 
-pub const WORLD_W: f32 = 1280.0;
-pub const WORLD_H: f32 = 720.0;
+pub const WORLD_W: f32 = 1920.0;
+pub const WORLD_H: f32 = 1080.0;
 
-/// Elevated flat island stage with open ring-out ledges on both left and right.
-pub const STAGE_LEFT: f32 = 140.0;
-pub const STAGE_RIGHT: f32 = 1140.0;
-pub const FLOOR_Y: f32 = 560.0;
-pub const TERRAIN_COLS: usize = 25;
+/// Much larger elevated island stage (1560px wide!) with open ring-out ledges on left & right.
+pub const STAGE_LEFT: f32 = 180.0;
+pub const STAGE_RIGHT: f32 = 1740.0;
+pub const FLOOR_Y: f32 = 820.0;
+/// Maximum depth Earthbenders can excavate before hitting the indestructible basalt bedrock layer!
+pub const MAX_DIG_DEPTH: f32 = 135.0;
+pub const BEDROCK_Y: f32 = FLOOR_Y + MAX_DIG_DEPTH; // 955.0
+pub const TERRAIN_COLS: usize = 39;
 pub const TERRAIN_COL_W: f32 = (STAGE_RIGHT - STAGE_LEFT) / TERRAIN_COLS as f32; // 40.0
 
-/// 2D Eulerian gas/wind velocity field covering the arena (32x18 cells of 40x40 px).
-pub const WIND_COLS: usize = 32;
-pub const WIND_ROWS: usize = 18;
+/// 2D Eulerian gas/wind velocity field covering the large arena (48x27 cells of 40x40 px).
+pub const WIND_COLS: usize = 48;
+pub const WIND_ROWS: usize = 27;
 pub const WIND_CELL: f32 = 40.0;
 
 pub const GRAVITY: f32 = 980.0;
@@ -115,10 +118,21 @@ pub fn mirror_angle_index(idx: usize) -> usize {
     (18 - (idx % 12)) % 12
 }
 
-/// Cursor distance from bender center for near (0 = riding/shield) vs far (1 = throwing/sniping).
+/// 4-level cursor distance from bender center (0=48px Very Near, 1=96px Close, 2=155px Mid, 3=225px Far).
 pub fn range_index_to_dist(idx: usize) -> f32 {
-    match idx % 2 {
-        0 => 64.0,
-        _ => 170.0,
+    match idx % 4 {
+        0 => 48.0,
+        1 => 96.0,
+        2 => 155.0,
+        _ => 225.0,
+    }
+}
+
+/// 3-level cursor magnetism / manipulation power multiplier (0=0.65x Precise, 1=1.0x Normal, 2=1.65x Overdrive).
+pub fn power_index_to_scale(idx: usize) -> f32 {
+    match idx % 3 {
+        0 => 0.65,
+        1 => 1.00,
+        _ => 1.65,
     }
 }
