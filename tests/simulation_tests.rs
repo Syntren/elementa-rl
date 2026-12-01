@@ -275,3 +275,43 @@ fn bender_never_falls_through_solid_ground_at_high_speed() {
         arena.benders[0].pos.y
     );
 }
+
+#[test]
+fn sighted_84_dim_observation_detects_opponent_shield_cursor_and_own_matter() {
+    use elementa_rl::sim::OBS_DIM;
+    assert_eq!(OBS_DIM, 84);
+
+    let mut arena = Arena::new(Element::Water, Element::Earth, false);
+    // Water spawns a wave in front of itself; Earth activates orbiting EarthShard shield & aims Push cursor.
+    let water_wave = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 1 };
+    let earth_shield = Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, bend_mode: 3 };
+    arena.step([water_wave, earth_shield]);
+
+    let obs = arena.observe(0);
+    assert_eq!(obs.len(), 84);
+    assert!(obs.iter().all(|v| v.is_finite()), "All 84 observation features must be finite");
+
+    // Opponent orbit shield density (index 18 + 11 = 29) should be > 0
+    assert!(
+        obs[29] > 0.0,
+        "Water should see Earth's active physical orbiting shield (obs[29]={})",
+        obs[29]
+    );
+    // Opponent cursor cast direction (index 18 + 15 = 33) should be non-zero
+    assert!(
+        obs[33].abs() > 0.0,
+        "Water should see Earth's active cursor Push/Pull direction (obs[33]={})",
+        obs[33]
+    );
+    // Own elemental matter centroid dx (index 45) should be non-zero because Water spawned droplets
+    assert!(
+        obs[45].abs() > 0.0,
+        "Water should see its own spawned water centroid (obs[45]={})",
+        obs[45]
+    );
+    // Nearest hostile particle slot (index 62..68) should detect Earth's orbiting shard with is_orbit_shield == 1.0
+    assert!(
+        obs[67] > 0.5 || obs[73] > 0.5 || obs[79] > 0.5,
+        "Water should detect that hostile particles are orbiting shield shards"
+    );
+}

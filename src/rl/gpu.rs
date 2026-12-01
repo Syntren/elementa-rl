@@ -1,7 +1,7 @@
 //! Pure-Rust GPU Compute Backend using `wgpu` (Vulkan / Metal / DX12).
 //! Executes batched PPO Actor-Critic forward pass, clipped surrogate loss + entropy gradients,
 //! activation backprop, and parallel weight gradient reduction directly on the GPU.
-//! Architecture: 56 -> 192 -> 192 -> 25 + 1 (53,018 parameters).
+//! Architecture: 84 -> 192 -> 192 -> 25 + 1 (58,394 parameters).
 
 use crate::rl::nn::{ActorCriticNet, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
 use crate::rl::ppo::{PpoConfig, Transition};
@@ -44,29 +44,29 @@ struct GpuSampleMeta {
 
 /// Flattened weight layout matching both CPU `ActorCriticNet` and GPU `weights` buffer.
 const W1_OFFSET: usize = 0;
-const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 10752
-const B1_OFFSET: usize = W1_OFFSET + W1_LEN; // 10752
+const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 16128
+const B1_OFFSET: usize = W1_OFFSET + W1_LEN; // 16128
 const B1_LEN: usize = HIDDEN_1; // 192
 
-const W2_OFFSET: usize = B1_OFFSET + B1_LEN; // 10944
+const W2_OFFSET: usize = B1_OFFSET + B1_LEN; // 16320
 const W2_LEN: usize = HIDDEN_2 * HIDDEN_1; // 36864
-const B2_OFFSET: usize = W2_OFFSET + W2_LEN; // 47808
+const B2_OFFSET: usize = W2_OFFSET + W2_LEN; // 53184
 const B2_LEN: usize = HIDDEN_2; // 192
 
-const WA_OFFSET: usize = B2_OFFSET + B2_LEN; // 48000
+const WA_OFFSET: usize = B2_OFFSET + B2_LEN; // 53376
 const WA_LEN: usize = TOTAL_LOGITS * HIDDEN_2; // 4800
-const BA_OFFSET: usize = WA_OFFSET + WA_LEN; // 52800
+const BA_OFFSET: usize = WA_OFFSET + WA_LEN; // 58176
 const BA_LEN: usize = TOTAL_LOGITS; // 25
 
-const WC_OFFSET: usize = BA_OFFSET + BA_LEN; // 52825
+const WC_OFFSET: usize = BA_OFFSET + BA_LEN; // 58201
 const WC_LEN: usize = HIDDEN_2; // 192
-const BC_OFFSET: usize = WC_OFFSET + WC_LEN; // 53017
+const BC_OFFSET: usize = WC_OFFSET + WC_LEN; // 58393
 const BC_LEN: usize = 1;
 
-pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 53018 floats (~212 KB)
+pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 58394 floats (~234 KB)
 
 const _: () = assert!(
-    OBS_DIM == 56 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 53018
+    OBS_DIM == 84 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 25 && TOTAL_PARAMS == 58394
 );
 
 const WGSL_SHADER: &str = r#"
@@ -112,13 +112,13 @@ struct SampleMeta {
 @group(0) @binding(11) var<storage, read_write> grads_out: array<f32>;
 
 const W1_OFF: u32 = 0u;
-const B1_OFF: u32 = 10752u;
-const W2_OFF: u32 = 10944u;
-const B2_OFF: u32 = 47808u;
-const WA_OFF: u32 = 48000u;
-const BA_OFF: u32 = 52800u;
-const WC_OFF: u32 = 52825u;
-const BC_OFF: u32 = 53017u;
+const B1_OFF: u32 = 16128u;
+const W2_OFF: u32 = 16320u;
+const B2_OFF: u32 = 53184u;
+const WA_OFF: u32 = 53376u;
+const BA_OFF: u32 = 58176u;
+const WC_OFF: u32 = 58201u;
+const BC_OFF: u32 = 58393u;
 
 // Pass 1: Forward + PPO Clipped Loss + Value Clipping + Activation Backprop (1 thread per sample)
 @compute @workgroup_size(64)
@@ -128,7 +128,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let obs_base = s * 56u;
+    let obs_base = s * 84u;
     let h1_base = s * 192u;
     let h2_base = s * 192u;
     let lg_base = s * 25u;
@@ -136,8 +136,8 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Layer 1: h1 = tanh(W1 * obs + b1)
     for (var o: u32 = 0u; o < 192u; o = o + 1u) {
         var sum = weights[B1_OFF + o];
-        let row = W1_OFF + o * 56u;
-        for (var i: u32 = 0u; i < 56u; i = i + 1u) {
+        let row = W1_OFF + o * 84u;
+        for (var i: u32 = 0u; i < 84u; i = i + 1u) {
             sum = sum + weights[row + i] * obs_buf[obs_base + i];
         }
         h1_buf[h1_base + o] = tanh(sum);
@@ -281,7 +281,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= 53018u) {
+    if (p >= 58394u) {
         return;
     }
 
@@ -289,11 +289,11 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let B = params.batch_size;
 
     if (p < B1_OFF) {
-        // W1 [192 x 56]
-        let o = p / 56u;
-        let i = p % 56u;
+        // W1 [192 x 84]
+        let o = p / 84u;
+        let i = p % 84u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 56u + i];
+            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 84u + i];
         }
     } else if (p < W2_OFF) {
         // B1 [192]
@@ -627,7 +627,7 @@ impl GpuPpoEngine {
             cpass.set_pipeline(&self.fwd_pipeline);
             cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
 
-            // Pass 2: Parallel Weight Gradient Reduction across all 53,018 parameters
+            // Pass 2: Parallel Weight Gradient Reduction across all 58,394 parameters
             cpass.set_pipeline(&self.red_pipeline);
             cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
         }

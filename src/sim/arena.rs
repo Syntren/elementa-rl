@@ -8,7 +8,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 /// 56-dim canonical observation vector (always mirrored so opponent is in +X direction!).
-pub const OBS_DIM: usize = 56;
+pub const OBS_DIM: usize = 84;
 
 fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> {
     if x < STAGE_LEFT || x > STAGE_RIGHT {
@@ -440,7 +440,10 @@ impl Arena {
         }
     }
 
-    /// Build 56-dim canonical observation vector for fighter `agent_idx` (0 or 1).
+    /// Build 84-dim full tactical canonical observation vector for fighter `agent_idx` (0 or 1).
+    /// Agents see opponent shield, opponent cursor & Push/Pull cast direction, own elemental matter
+    /// centroid/velocity, 2 EarthBlocks (full 2D vel + ownership), 3 hostile projectiles (with element
+    /// type & orbit-shield flag), nearest AirVortex, and 4 terrain/pit depth probes!
     pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
         let me = &self.benders[agent_idx];
         let opp = &self.benders[1 - agent_idx];
@@ -453,6 +456,43 @@ impl Arena {
         let mut obs = [0.0f32; OBS_DIM];
         let mut k = 0;
 
+        // Pre-scan orbit shield counts and own elemental matter centroid
+        let mut self_orbit = 0.0f32;
+        let mut opp_orbit = 0.0f32;
+        let mut near_water = 0.0f32;
+        let mut near_fire = 0.0f32;
+        let mut near_earth_shards = 0.0f32;
+        let mut own_sum_x = 0.0f32;
+        let mut own_sum_y = 0.0f32;
+        let mut own_sum_vx = 0.0f32;
+        let mut own_sum_vy = 0.0f32;
+        let mut own_cnt = 0.0f32;
+
+        for p in &self.particles {
+            if p.shield_orbit > 0.0 {
+                if p.owner == agent_idx {
+                    self_orbit += 1.0;
+                } else {
+                    opp_orbit += 1.0;
+                }
+            }
+            if (p.pos - me.pos).len_sq() < 260.0 * 260.0 {
+                match p.kind {
+                    ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
+                    ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
+                    ParticleKind::EarthShard => near_earth_shards += 1.0,
+                    _ => {}
+                }
+            }
+            if p.owner == agent_idx && p.kind != ParticleKind::Steam && p.shield_orbit <= 0.0 {
+                own_sum_x += p.pos.x - me.pos.x;
+                own_sum_y += p.pos.y - me.pos.y;
+                own_sum_vx += p.vel.x;
+                own_sum_vy += p.vel.y;
+                own_cnt += 1.0;
+            }
+        }
+
         // 1. Self state (18)
         obs[k] = (mx / WORLD_W) * 2.0 - 1.0; k += 1;
         obs[k] = (me.pos.y / WORLD_H) * 2.0 - 1.0; k += 1;
@@ -460,17 +500,17 @@ impl Arena {
         obs[k] = (me.vel.y / 500.0).clamp(-1.5, 1.5); k += 1;
         obs[k] = me.hp / me.max_hp; k += 1;
         obs[k] = me.chi / 100.0; k += 1;
-        obs[k] = if me.on_ground || me.riding_element { 1.0 } else { -1.0 }; k += 1;
+        obs[k] = if me.on_ground { 1.0 } else { -1.0 }; k += 1;
         obs[k] = if me.riding_element { 1.0 } else { 0.0 }; k += 1;
         obs[k] = (me.stuck_ice / 8.0).clamp(0.0, 1.0); k += 1;
-        obs[k] = if me.shield_timer > 0.0 { 1.0 } else { 0.0 }; k += 1;
+        obs[k] = (self_orbit / 6.0).clamp(0.0, 1.0); k += 1;
         obs[k] = if me.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
         obs[k] = ((mx - STAGE_LEFT) / 500.0).clamp(-0.6, 2.0); k += 1;
         obs[k] = ((STAGE_RIGHT - mx) / 500.0).clamp(-0.6, 2.0); k += 1;
         obs[k + me.element.index()] = 1.0;
         k += Element::COUNT;
 
-        // 2. Opponent relative kinematics & state (16)
+        // 2. Opponent full tactical state (21): kinematics, shield, Avatar State, cursor aim & cast dir!
         let rel_x = ox - mx;
         let rel_y = opp.pos.y - me.pos.y;
         let dist = (rel_x * rel_x + rel_y * rel_y).sqrt().max(1.0);
@@ -485,10 +525,19 @@ impl Arena {
         obs[k] = opp.chi / 100.0; k += 1;
         obs[k] = if opp.on_ground || opp.riding_element { 1.0 } else { -1.0 }; k += 1;
         obs[k] = (opp.stuck_ice / 8.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = (opp_orbit / 6.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = if opp.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
+        obs[k] = (((opp.cursor_pos.x - opp.pos.x) * sx) / 200.0).clamp(-1.5, 1.5); k += 1;
+        obs[k] = ((opp.cursor_pos.y - opp.pos.y) / 200.0).clamp(-1.5, 1.5); k += 1;
+        obs[k] = match opp.cursor_dir {
+            CursorDir::Push => 1.0,
+            CursorDir::Pull => -1.0,
+            CursorDir::None => 0.0,
+        }; k += 1;
         obs[k + opp.element.index()] = 1.0;
         k += Element::COUNT;
 
-        // 3. Local Terrain / Pit Awareness & Wind at self (5)
+        // 3. Terrain / Pit Probes (4) & Local Gas Wind (2) = 6
         let depth_norm = |wx: f32| -> f32 {
             if wx < STAGE_LEFT || wx > STAGE_RIGHT {
                 1.0
@@ -499,31 +548,26 @@ impl Arena {
         };
         obs[k] = depth_norm(me.pos.x); k += 1;
         obs[k] = depth_norm(me.pos.x + 48.0 * sx); k += 1;
+        obs[k] = depth_norm(me.pos.x + 96.0 * sx); k += 1;
         obs[k] = depth_norm(me.pos.x - 48.0 * sx); k += 1;
         let local_wind = self.wind.sample(me.pos);
         obs[k] = (local_wind.x * sx / 400.0).clamp(-1.5, 1.5); k += 1;
         obs[k] = (local_wind.y / 400.0).clamp(-1.5, 1.5); k += 1;
 
-        // 4. Nearby elemental matter awareness (3)
-        let mut near_water = 0.0f32;
-        let mut near_fire = 0.0f32;
-        let mut near_earth_shards = 0.0f32;
-        for p in &self.particles {
-            if (p.pos - me.pos).len_sq() < 220.0 * 220.0 {
-                match p.kind {
-                    ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
-                    ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
-                    ParticleKind::EarthShard => near_earth_shards += 1.0,
-                    _ => {}
-                }
-            }
-        }
+        // 4. Own Elemental Matter Centroid & Nearby Density (7)
         obs[k] = (near_water / 16.0).clamp(0.0, 1.0); k += 1;
         obs[k] = (near_fire / 16.0).clamp(0.0, 1.0); k += 1;
-        let near_blk_cnt = self.blocks.iter().filter(|b| (b.pos - me.pos).len_sq() < 240.0 * 240.0).count();
+        let near_blk_cnt = self.blocks.iter().filter(|b| (b.pos - me.pos).len_sq() < 260.0 * 260.0).count();
         obs[k] = ((near_blk_cnt as f32 + near_earth_shards * 0.25) / 4.0).clamp(0.0, 1.0); k += 1;
+        if own_cnt > 0.5 {
+            obs[k] = ((own_sum_x / own_cnt) * sx / WORLD_W).clamp(-1.5, 1.5);
+            obs[k + 1] = ((own_sum_y / own_cnt) / WORLD_H).clamp(-1.5, 1.5);
+            obs[k + 2] = ((own_sum_vx / own_cnt) * sx / 600.0).clamp(-1.5, 1.5);
+            obs[k + 3] = ((own_sum_vy / own_cnt) / 600.0).clamp(-1.5, 1.5);
+        }
+        k += 4;
 
-        // 5. Nearest 2 EarthBlocks (6)
+        // 5. Nearest 2 EarthBlocks with FULL 2D velocity + ownership (10)
         let mut near_blocks: Vec<(f32, &EarthBlock)> = self
             .blocks
             .iter()
@@ -535,11 +579,13 @@ impl Arena {
                 obs[k] = (((b.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
                 obs[k + 1] = ((b.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
                 obs[k + 2] = (b.vel.x * sx / 600.0).clamp(-1.5, 1.5);
+                obs[k + 3] = (b.vel.y / 600.0).clamp(-1.5, 1.5);
+                obs[k + 4] = if b.owner != agent_idx { 1.0 } else { -1.0 };
             }
-            k += 3;
+            k += 5;
         }
 
-        // 6. Nearest 2 hostile particles (8)
+        // 6. Nearest 3 hostile particles with FULL 2D velocity, element type & orbit-shield flag (18)
         let mut hostile: Vec<(f32, &ElemParticle)> = self
             .particles
             .iter()
@@ -547,15 +593,43 @@ impl Arena {
             .map(|p| ((p.pos - me.pos).len_sq(), p))
             .collect();
         hostile.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for i in 0..2 {
+        for i in 0..3 {
             if let Some((_, p)) = hostile.get(i) {
                 obs[k] = (((p.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
                 obs[k + 1] = ((p.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
                 obs[k + 2] = (p.vel.x * sx / 700.0).clamp(-1.5, 1.5);
                 obs[k + 3] = (p.vel.y / 700.0).clamp(-1.5, 1.5);
+                obs[k + 4] = match p.kind {
+                    ParticleKind::Water => -1.0,
+                    ParticleKind::Ice => -0.6,
+                    ParticleKind::EarthShard => -0.2,
+                    ParticleKind::AirWave => 0.2,
+                    ParticleKind::Fire => 0.6,
+                    ParticleKind::BlueFire => 1.0,
+                    ParticleKind::Steam => 0.0,
+                };
+                obs[k + 5] = if p.shield_orbit > 0.0 { 1.0 } else { 0.0 };
             }
-            k += 4;
+            k += 6;
         }
+
+        // 7. Nearest Active AirVortex (4)
+        if let Some(v) = self
+            .vortices
+            .iter()
+            .min_by(|a, b| {
+                (a.pos - me.pos)
+                    .len_sq()
+                    .partial_cmp(&(b.pos - me.pos).len_sq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            obs[k] = 1.0;
+            obs[k + 1] = (((v.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
+            obs[k + 2] = ((v.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
+            obs[k + 3] = if v.pull { 1.0 } else { -1.0 };
+        }
+        k += 4;
 
         debug_assert_eq!(k, OBS_DIM);
         obs

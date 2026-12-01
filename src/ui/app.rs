@@ -1,4 +1,4 @@
-use crate::rl::{BrainPool, ComputeDevice, PolicyProbs};
+use crate::rl::{ActorCriticNet, BrainPool, ComputeDevice, ElementStats, ForwardTrace, PolicyProbs, UpdateMetrics};
 use crate::sim::{
     Action, Arena, Bender, CursorDir, EarthBlock, ElemParticle, Element, ParticleKind, Vec2,
     VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY,
@@ -13,9 +13,72 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Modern Dark Slate / AI-Research Palette
+const BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(12, 16, 24);
+const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(16, 21, 32);
+const BG_CARD: egui::Color32 = egui::Color32::from_rgb(22, 28, 42);
+const BG_SUBCARD: egui::Color32 = egui::Color32::from_rgb(17, 22, 34);
+const BORDER_CARD: egui::Color32 = egui::Color32::from_rgb(40, 52, 76);
+const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BG_PANEL;
+    visuals.panel_fill = BG_CANVAS;
+    visuals.extreme_bg_color = BG_SUBCARD;
+    visuals.faint_bg_color = BG_CARD;
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_CARD);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 36, 54);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 62, 90));
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 50, 74);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(24, 92, 134);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(20, 108, 152);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.5);
+    ctx.set_style(style);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_CARD))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(8.0))
+}
+
+fn subcard_frame(accent: egui::Color32) -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_SUBCARD)
+        .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.45)))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::same(7.0))
+}
+
+fn pill_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(fg).strong().size(11.0));
+        });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Arena,
+    NeuralBrain,
     Tournament,
 }
 
@@ -53,9 +116,48 @@ impl SimSpeed {
     }
 }
 
+/// Lock-free / sub-millisecond snapshot published by the background TURBO thread
+/// so the UI thread NEVER freezes waiting on `pool.lock()`!
+#[derive(Clone)]
+struct UiBrainSnapshot {
+    nets: [ActorCriticNet; Element::COUNT],
+    stats: [ElementStats; Element::COUNT],
+    hof_total: usize,
+    total_env_steps: u64,
+    total_episodes: u64,
+    train_iters: u64,
+    adaptive_lr: f32,
+    last_metrics: UpdateMetrics,
+    device_label: String,
+    steps_per_sec: f32,
+    version: u64,
+}
+
+impl UiBrainSnapshot {
+    fn from_pool(pool: &BrainPool, steps_per_sec: f32, version: u64) -> Self {
+        Self {
+            nets: pool.nets.clone(),
+            stats: pool.stats.clone(),
+            hof_total: pool.history_pool.iter().map(|v| v.len()).sum(),
+            total_env_steps: pool.total_env_steps,
+            total_episodes: pool.total_episodes,
+            train_iters: pool.train_iters,
+            adaptive_lr: pool.adaptive_lr,
+            last_metrics: pool.last_metrics.clone(),
+            device_label: pool.device_label.clone(),
+            steps_per_sec,
+            version,
+        }
+    }
+
+    fn simulated_hours(&self) -> f32 {
+        self.total_env_steps as f32 / 216_000.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveStage {
-    Group(usize), // 0..6
+    Group(usize),
     GrandFinal,
     GrandGrandFinal,
 }
@@ -96,7 +198,7 @@ impl LiveTournament {
             elem_runner_up: None,
             current_a: pairs[0].0,
             current_b: pairs[0].1,
-            first_to: 2, // Bo3
+            first_to: 2,
             wins_a: 0,
             wins_b: 0,
             game_idx: 0,
@@ -138,8 +240,6 @@ impl LiveTournament {
         }
     }
 
-    /// Record a completed game winner (`Some(0)` = left, `Some(1)` = right).
-    /// Returns `Some(VideoTournamentSummary)` when the entire championship completes!
     fn record_game(&mut self, winner: Option<usize>) -> Option<VideoTournamentSummary> {
         let swapped = self.game_idx % 2 == 1;
         match winner {
@@ -163,7 +263,6 @@ impl LiveTournament {
     }
 
     fn finish_current_series(&mut self) -> Option<VideoTournamentSummary> {
-        // Ensure a winner if skipped mid-series
         if self.wins_a == self.wins_b {
             self.wins_a += 1;
         }
@@ -189,7 +288,6 @@ impl LiveTournament {
                     self.game_idx = 0;
                     None
                 } else {
-                    // Compute top 2 base elements for Grand Final (Bo5)
                     let mut sw = [0u32; 4];
                     let mut sl = [0u32; 4];
                     for m in &self.group_results {
@@ -214,7 +312,7 @@ impl LiveTournament {
                     self.stage = LiveStage::GrandFinal;
                     self.current_a = f1;
                     self.current_b = f2;
-                    self.first_to = 3; // Bo5
+                    self.first_to = 3;
                     self.wins_a = 0;
                     self.wins_b = 0;
                     self.game_idx = 0;
@@ -231,7 +329,7 @@ impl LiveTournament {
                 self.stage = LiveStage::GrandGrandFinal;
                 self.current_a = champ;
                 self.current_b = Element::Avatar;
-                self.first_to = 4; // Bo7
+                self.first_to = 4;
                 self.wins_a = 0;
                 self.wins_b = 0;
                 self.game_idx = 0;
@@ -258,9 +356,8 @@ impl LiveTournament {
     }
 }
 
-/// Animated Podium Ceremony where #3, #2, and #1 each use their signature element to ascend!
 struct PodiumCeremony {
-    podium: [Element; 3], // [1st, 2nd, 3rd]
+    podium: [Element; 3],
     medalists: [Bender; 3],
     fx_arena: Arena,
     timer: f32,
@@ -270,7 +367,6 @@ struct PodiumCeremony {
 impl PodiumCeremony {
     fn new(podium: [Element; 3]) -> Self {
         let ground_y = FLOOR_Y - BENDER_H * 0.5;
-        // Start #1 at far left-center, #2 at left, #3 at right on the grass stage!
         let medalists = [
             Bender::new(podium[0], Vec2::new(260.0, ground_y), 1.0),
             Bender::new(podium[1], Vec2::new(350.0, ground_y), 1.0),
@@ -290,7 +386,6 @@ impl PodiumCeremony {
         let t = self.timer;
         let mut rng = rand::thread_rng();
 
-        // Target top centers: #1 Gold (640, 395), #2 Silver (490, 450), #3 Bronze (790, 482)
         let targets = [
             (2.4f32, 3.8f32, Vec2::new(260.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(640.0, 395.0 - BENDER_H * 0.5)),
             (1.1f32, 2.3f32, Vec2::new(350.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(490.0, 450.0 - BENDER_H * 0.5)),
@@ -308,7 +403,6 @@ impl PodiumCeremony {
             }
             let frac = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
             let smooth = frac * frac * (3.0 - 2.0 * frac);
-            // Parabolic elemental arc upward onto the pedestal
             let arc_lift = (frac * std::f32::consts::PI).sin() * 95.0;
             let cur = Vec2::new(
                 start.x + (end.x - start.x) * smooth,
@@ -318,7 +412,6 @@ impl PodiumCeremony {
             b.facing = if idx == 2 { -1.0 } else { 1.0 };
 
             if frac < 0.98 {
-                // Actively using their signature element to ascend!
                 b.cursor_pos = cur + Vec2::new(0.0, 48.0);
                 b.cursor_dir = if matches!(b.element, Element::Water | Element::Earth) {
                     CursorDir::Pull
@@ -327,7 +420,6 @@ impl PodiumCeremony {
                 };
                 match b.element {
                     Element::Water => {
-                        // Riding a rising SPH water cloud!
                         for _ in 0..2 {
                             self.fx_arena.particles.push(ElemParticle::new(
                                 0,
@@ -340,7 +432,6 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Earth => {
-                        // Rising Earth pillar right underneath feet!
                         let pillar_top = cur.y + BENDER_H * 0.5;
                         let pillar_h = (FLOOR_Y - pillar_top).max(16.0);
                         self.fx_arena.blocks.push(EarthBlock {
@@ -358,7 +449,6 @@ impl PodiumCeremony {
                         });
                     }
                     Element::Fire => {
-                        // Blazing Blue Fire Jet flight exhaust!
                         for _ in 0..2 {
                             self.fx_arena.particles.push(ElemParticle::new(
                                 0,
@@ -371,7 +461,6 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Air => {
-                        // Swirling Air Gust lift!
                         for _ in 0..2 {
                             self.fx_arena.particles.push(ElemParticle::new(
                                 0,
@@ -384,7 +473,6 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Avatar => {
-                        // Avatar State cosmic multi-element ascent!
                         b.avatar_state = 2.0;
                         let kinds = [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave];
                         let k = kinds[(self.timer * 30.0) as usize % kinds.len()];
@@ -403,7 +491,6 @@ impl PodiumCeremony {
             }
         }
 
-        // Update ceremony particles & fireworks
         for p in &mut self.fx_arena.particles {
             p.ttl -= DT;
             p.pos += p.vel * DT;
@@ -448,8 +535,14 @@ impl PodiumCeremony {
 
 pub struct ElementaApp {
     pool: Arc<Mutex<BrainPool>>,
+    shared_snapshot: Arc<Mutex<UiBrainSnapshot>>,
+    cached_snapshot: UiBrainSnapshot,
     turbo_flag: Arc<AtomicBool>,
     turbo_envs: usize,
+    turbo_horizon: usize,
+    show_arena_sim: bool,
+    brain_focus_idx: usize, // 0 = P1, 1 = P2
+    probe_frame_counter: u32,
     arena: Arena,
     p1_elem: Element,
     p2_elem: Element,
@@ -462,6 +555,7 @@ pub struct ElementaApp {
     half_accum: f32,
     active_tab: ActiveTab,
     last_probs: [PolicyProbs; 2],
+    last_traces: [ForwardTrace; 2],
     held_actions: [Action; 2],
     hold_ticks_left: usize,
     tournament: Option<VideoTournamentSummary>,
@@ -469,9 +563,7 @@ pub struct ElementaApp {
     podium_ceremony: Option<PodiumCeremony>,
     status_msg: String,
     model_dir: PathBuf,
-    last_steps_snapshot: u64,
-    last_rate_time: Instant,
-    steps_per_sec: f32,
+    theme_applied: bool,
 }
 
 impl ElementaApp {
@@ -479,30 +571,43 @@ impl ElementaApp {
         let mut pool = BrainPool::new_with_device(device, 512)
             .unwrap_or_else(|_| BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init"));
         let model_dir = load_dir.clone().unwrap_or_else(|| PathBuf::from("models"));
-        let mut status_msg = format!("Backend: {} — press TURBO TRAIN to accelerate PPO!", pool.device_label);
+        let mut status_msg = format!("Backend: {} — 84-dim full tactical vision ready!", pool.device_label);
 
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.7 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No checkpoints in {}; starting fresh v0.6 brains.", dir.display());
+                    status_msg = format!("No v0.7 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
-                    status_msg = format!("Load note: {}", e);
+                    status_msg = format!("Note: {}", e);
                 }
             }
         }
 
+        let initial_snap = UiBrainSnapshot::from_pool(&pool, 0.0, 1);
         let p1_elem = Element::Water;
         let p2_elem = Element::Fire;
         let arena = Arena::new(p1_elem, p2_elem, true);
 
+        let obs0 = arena.observe(0);
+        let obs1 = arena.observe(1);
+        let trace0 = initial_snap.nets[p1_elem.index()].forward_trace(&obs0);
+        let trace1 = initial_snap.nets[p2_elem.index()].forward_trace(&obs1);
+        let last_probs = [trace0.probs.clone(), trace1.probs.clone()];
+
         Self {
             pool: Arc::new(Mutex::new(pool)),
+            shared_snapshot: Arc::new(Mutex::new(initial_snap.clone())),
+            cached_snapshot: initial_snap,
             turbo_flag: Arc::new(AtomicBool::new(false)),
-            turbo_envs: 12,
+            turbo_envs: 8,
+            turbo_horizon: 512,
+            show_arena_sim: true,
+            brain_focus_idx: 0,
+            probe_frame_counter: 0,
             arena,
             p1_elem,
             p2_elem,
@@ -514,7 +619,8 @@ impl ElementaApp {
             speed: SimSpeed::Normal,
             half_accum: 0.0,
             active_tab: ActiveTab::Arena,
-            last_probs: [PolicyProbs::default(), PolicyProbs::default()],
+            last_probs,
+            last_traces: [trace0, trace1],
             held_actions: [Action::default(), Action::default()],
             hold_ticks_left: 0,
             tournament: None,
@@ -522,9 +628,15 @@ impl ElementaApp {
             podium_ceremony: None,
             status_msg,
             model_dir,
-            last_steps_snapshot: 0,
-            last_rate_time: Instant::now(),
-            steps_per_sec: 0.0,
+            theme_applied: false,
+        }
+    }
+
+    fn sync_snapshot_nonblocking(&mut self) {
+        if let Ok(guard) = self.shared_snapshot.try_lock() {
+            if guard.version != self.cached_snapshot.version {
+                self.cached_snapshot = guard.clone();
+            }
         }
     }
 
@@ -540,7 +652,8 @@ impl ElementaApp {
         self.hold_ticks_left = 0;
         self.ko_pause_timer = 0.0;
         self.podium_ceremony = None;
-        self.status_msg = format!("LIVE TOURNAMENT STARTED: {}", lt.banner());
+        self.show_arena_sim = true;
+        self.status_msg = format!("LIVE TOURNAMENT: {}", lt.banner());
         self.live_tournament = Some(lt);
         self.active_tab = ActiveTab::Arena;
     }
@@ -548,6 +661,7 @@ impl ElementaApp {
     fn start_podium_ceremony(&mut self, podium: [Element; 3]) {
         self.live_tournament = None;
         self.podium_ceremony = Some(PodiumCeremony::new(podium));
+        self.show_arena_sim = true;
         self.active_tab = ActiveTab::Arena;
         self.status_msg = format!("Championship Podium Ceremony — #1 {}!", podium[0].display_title());
     }
@@ -561,29 +675,57 @@ impl ElementaApp {
         self.score_p2 = 0;
         self.arena.reset(a, b);
         self.hold_ticks_left = 0;
+        self.show_arena_sim = true;
         self.active_tab = ActiveTab::Arena;
         self.status_msg = format!("Watching {} vs {}", a.display_title(), b.display_title());
     }
 
-    fn toggle_turbo(&mut self) {
+    fn toggle_turbo(&mut self, ctx: &egui::Context) {
         let currently = self.turbo_flag.load(Ordering::Relaxed);
         if currently {
             self.turbo_flag.store(false, Ordering::Relaxed);
-            self.status_msg = "Turbo background training paused.".to_string();
+            self.status_msg = "Turbo background training paused (finishing current batch...).".to_string();
         } else {
             self.turbo_flag.store(true, Ordering::Relaxed);
             let flag = Arc::clone(&self.turbo_flag);
             let pool = Arc::clone(&self.pool);
+            let snap = Arc::clone(&self.shared_snapshot);
             let envs = self.turbo_envs;
-            self.status_msg = format!("TURBO League PPO active ({} parallel arenas, 4x Action Repeat)!", envs);
+            let horizon = self.turbo_horizon;
+            let repaint_ctx = ctx.clone();
+            self.status_msg = format!(
+                "TURBO League PPO active ({} arenas × {} horizon, non-blocking UI)!",
+                envs, horizon
+            );
 
             thread::spawn(move || {
+                let mut version = snap.lock().map(|g| g.version).unwrap_or(1);
                 while flag.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = pool.lock() {
-                        guard.train_iteration(envs, 1024);
+                    let t0 = Instant::now();
+                    let new_snap = if let Ok(mut guard) = pool.lock() {
+                        let steps_before = guard.total_env_steps;
+                        guard.train_iteration(envs, horizon);
+                        let dt = t0.elapsed().as_secs_f32().max(0.001);
+                        let delta = guard.total_env_steps.saturating_sub(steps_before);
+                        version += 1;
+                        Some(UiBrainSnapshot::from_pool(&guard, delta as f32 / dt, version))
+                    } else {
+                        None
+                    };
+                    if let Some(s) = new_snap {
+                        if let Ok(mut sg) = snap.lock() {
+                            *sg = s;
+                        }
+                        repaint_ctx.request_repaint();
                     }
-                    thread::sleep(Duration::from_millis(4));
+                    thread::sleep(Duration::from_millis(2));
                 }
+                // Reset steps_per_sec to 0 when paused
+                if let Ok(mut sg) = snap.lock() {
+                    sg.steps_per_sec = 0.0;
+                    sg.version += 1;
+                }
+                repaint_ctx.request_repaint();
             });
         }
     }
@@ -634,10 +776,12 @@ impl ElementaApp {
         act
     }
 
-    fn step_watched_arena(&mut self, ctx: &egui::Context) {
+    fn step_watched_arena(&mut self, ctx: &egui::Context, lightweight_probe: bool) {
         if let Some(ceremony) = &mut self.podium_ceremony {
-            let dt = ctx.input(|i| i.unstable_dt).min(0.05);
-            ceremony.step(dt);
+            if !lightweight_probe {
+                let dt = ctx.input(|i| i.unstable_dt).min(0.05);
+                ceremony.step(dt);
+            }
             return;
         }
 
@@ -672,40 +816,43 @@ impl ElementaApp {
             return;
         }
 
-        let (steps, frac) = self.speed.steps_per_frame();
-        if steps == 0 {
-            return;
-        }
-        let actual_steps = if frac < 1.0 {
-            self.half_accum += frac;
-            if self.half_accum >= 1.0 {
-                self.half_accum -= 1.0;
-                1
-            } else {
-                0
+        // In lightweight probe mode (Arena Sim OFF during TURBO), only step 1 tick every 6 frames
+        // so the Neural Brain Visualizer stays alive & interactive without stealing CPU from training!
+        let actual_steps = if lightweight_probe {
+            self.probe_frame_counter = self.probe_frame_counter.wrapping_add(1);
+            if self.probe_frame_counter % 6 != 0 {
+                return;
             }
+            1
         } else {
-            steps
+            let (steps, frac) = self.speed.steps_per_frame();
+            if steps == 0 {
+                return;
+            }
+            if frac < 1.0 {
+                self.half_accum += frac;
+                if self.half_accum >= 1.0 {
+                    self.half_accum -= 1.0;
+                    1
+                } else {
+                    0
+                }
+            } else {
+                steps
+            }
         };
 
         let mut rng = rand::thread_rng();
-        let (net0, net1) = {
-            if let Ok(guard) = self.pool.try_lock() {
-                (
-                    guard.net(self.arena.benders[0].element).clone(),
-                    guard.net(self.arena.benders[1].element).clone(),
-                )
-            } else {
-                return;
-            }
-        };
+        // Zero-lock inference directly from cached_snapshot!
+        let net0 = &self.cached_snapshot.nets[self.arena.benders[0].element.index()];
+        let net1 = &self.cached_snapshot.nets[self.arena.benders[1].element.index()];
 
         for _ in 0..actual_steps {
             if self.hold_ticks_left == 0 {
                 let obs0 = self.arena.observe(0);
                 let obs1 = self.arena.observe(1);
 
-                let act0 = if self.human_p1 && self.live_tournament.is_none() {
+                let act0 = if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
                     self.read_human_action(ctx)
                 } else {
                     let (ca, _, _) = net0.sample_action(&obs0, &mut rng);
@@ -714,13 +861,17 @@ impl ElementaApp {
                 let (ca1, _, _) = net1.sample_action(&obs1, &mut rng);
                 let act1 = self.arena.unmirror_action(1, ca1);
 
-                self.last_probs[0] = net0.action_probs(&obs0);
-                self.last_probs[1] = net1.action_probs(&obs1);
+                let trace0 = net0.forward_trace(&obs0);
+                let trace1 = net1.forward_trace(&obs1);
+                self.last_probs[0] = trace0.probs.clone();
+                self.last_probs[1] = trace1.probs.clone();
+                self.last_traces = [trace0, trace1];
+
                 self.held_actions = [act0, act1];
                 self.hold_ticks_left = ACTION_REPEAT;
             }
 
-            if self.human_p1 && self.live_tournament.is_none() {
+            if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
                 self.held_actions[0] = self.read_human_action(ctx);
             }
 
@@ -743,11 +894,384 @@ impl ElementaApp {
                         _ => {}
                     }
                 }
-                self.ko_pause_timer = if self.speed == SimSpeed::Fast20x { 0.08 } else { 0.70 };
+                self.ko_pause_timer = if lightweight_probe || self.speed == SimSpeed::Fast20x {
+                    0.08
+                } else {
+                    0.65
+                };
                 self.hold_ticks_left = 0;
                 break;
             }
         }
+    }
+
+    fn draw_neural_visualizer(&mut self, ui: &mut egui::Ui, turbo_on: bool) {
+        let snap = &self.cached_snapshot;
+        let idx = self.brain_focus_idx.min(1);
+        let bender = &self.arena.benders[idx];
+        let elem = bender.element;
+        let c = elem.primary_rgb();
+        let elem_col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+        let trace = &self.last_traces[idx];
+        let net = &snap.nets[elem.index()];
+
+        // Header status & controls bar
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let pulse = ((ui.input(|i| i.time) * 4.0).sin() * 0.5 + 0.5) as f32;
+                let (dot_col, mode_txt) = if turbo_on {
+                    (
+                        egui::Color32::from_rgb(34, (190.0 + 60.0 * pulse) as u8, 120),
+                        format!(
+                            "● TURBO TRAINING  •  Iter #{}  •  {:.0} steps/s",
+                            snap.train_iters, snap.steps_per_sec
+                        ),
+                    )
+                } else {
+                    (ACCENT_CYAN, "● LIVE NEURAL MONITOR".to_string())
+                };
+                ui.label(egui::RichText::new(mode_txt).color(dot_col).strong().size(13.5));
+                ui.add_space(8.0);
+
+                // Focus toggle P1 / P2
+                for (i, tag) in [(0usize, "P1"), (1usize, "P2")] {
+                    let e = self.arena.benders[i].element;
+                    let ec = e.primary_rgb();
+                    let active = self.brain_focus_idx == i;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("{}: {}", tag, e.bender_name()))
+                            .color(if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(ec[0], ec[1], ec[2]) })
+                            .strong()
+                            .size(12.0),
+                    )
+                    .fill(if active {
+                        egui::Color32::from_rgb(ec[0] / 2, ec[1] / 2, ec[2] / 2)
+                    } else {
+                        BG_SUBCARD
+                    });
+                    if ui.add(btn).clicked() {
+                        self.brain_focus_idx = i;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_badge(
+                        ui,
+                        &format!("KL {:.4}", snap.last_metrics.approx_kl),
+                        BG_SUBCARD,
+                        TEXT_MUTED,
+                    );
+                    pill_badge(
+                        ui,
+                        &format!("Loss {:.3}/{:.2}", snap.last_metrics.policy_loss, snap.last_metrics.value_loss),
+                        BG_SUBCARD,
+                        egui::Color32::from_rgb(250, 204, 21),
+                    );
+                    pill_badge(
+                        ui,
+                        &format!("V {:+.2}", trace.probs.value),
+                        BG_SUBCARD,
+                        if trace.probs.value >= 0.0 {
+                            egui::Color32::from_rgb(74, 222, 128)
+                        } else {
+                            egui::Color32::from_rgb(248, 113, 113)
+                        },
+                    );
+                });
+            });
+            if !self.show_arena_sim {
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("Arena rendering is OFF to maximize TURBO training speed — showing live synaptic activations & 84-dim sensors.")
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Main Interactive 4-Layer Neural Graph Canvas
+        let avail = ui.available_size();
+        let graph_h = (avail.y - 118.0).max(260.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(avail.x, graph_h), egui::Sense::hover());
+        let painter = ui.painter();
+
+        painter.rect_filled(rect, 10.0, BG_SUBCARD);
+        painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, BORDER_CARD));
+
+        // 20 Semantic Sensor Groups from the 84-dim observation vector
+        let obs = &trace.obs;
+        let sensor_nodes: [(&str, f32, usize); 20] = [
+            ("Self Vel", (obs[2].abs() + obs[3].abs()).clamp(0.0, 1.0), 2),
+            ("Self HP", obs[4], 4),
+            ("Self Chi", obs[5], 5),
+            ("Ground/Ride", (obs[6] + obs[7]).clamp(0.0, 1.0), 6),
+            ("Own Shield", obs[9], 9),
+            ("Avatar State", obs[10], 10),
+            ("Cliff Dist", (obs[11] - obs[12]).clamp(-1.0, 1.0), 11),
+            ("Opp Rel X/Y", obs[18].clamp(-1.0, 1.0), 18),
+            ("Opp Dist", obs[22], 22),
+            ("Opp HP/Chi", obs[25], 25),
+            ("Opp Shield", obs[29], 29),
+            ("Opp Cursor", (obs[31].abs() + obs[32].abs()).clamp(0.0, 1.0), 31),
+            ("Opp Push/Pull", obs[33], 33),
+            ("Terrain Pits", (obs[39] + obs[40] + obs[41]).clamp(0.0, 1.0), 40),
+            ("2D Wind", (obs[43].hypot(obs[44])).clamp(0.0, 1.0), 43),
+            ("Own Matter", (obs[45].abs() + obs[46].abs()).clamp(0.0, 1.0), 45),
+            ("Earth Blk 1", (obs[52].abs() + obs[54].abs()).clamp(0.0, 1.0), 52),
+            ("Earth Blk 2", (obs[57].abs() + obs[59].abs()).clamp(0.0, 1.0), 57),
+            ("Hostile Proj", (obs[62].abs() + obs[64].abs() + obs[67]).clamp(0.0, 1.0), 62),
+            ("Air Vortex", obs[80], 80),
+        ];
+
+        const H_VIS: usize = 24;
+        let h1_stride = crate::rl::nn::HIDDEN_1 / H_VIS; // 8
+        let h2_stride = crate::rl::nn::HIDDEN_2 / H_VIS; // 8
+
+        let mode_names = elem.bend_mode_names();
+        let output_nodes: [(&str, f32, usize); 12] = [
+            ("Move <-", trace.probs.move_probs[0], 0),
+            ("Move Idle", trace.probs.move_probs[1], 1),
+            ("Move ->", trace.probs.move_probs[2], 2),
+            ("Jump", trace.probs.jump_probs[1], 4),
+            ("Far Range", trace.probs.range_probs[1], 18),
+            (mode_names[0], trace.probs.mode_probs[0], 19),
+            (mode_names[1], trace.probs.mode_probs[1], 20),
+            (mode_names[2], trace.probs.mode_probs[2], 21),
+            (mode_names[3], trace.probs.mode_probs[3], 22),
+            (mode_names[4], trace.probs.mode_probs[4], 23),
+            (mode_names[5], trace.probs.mode_probs[5], 24),
+            ("Critic V(s)", (trace.probs.value * 0.15).tanh(), 25),
+        ];
+
+        let pad_top = 34.0;
+        let pad_bot = 16.0;
+        let usable_h = (rect.height() - pad_top - pad_bot).max(120.0);
+        let x0 = rect.left() + 122.0;
+        let x3 = rect.right() - 126.0;
+        let x1 = x0 + (x3 - x0) * 0.34;
+        let x2 = x0 + (x3 - x0) * 0.67;
+
+        // Column Titles
+        let titles = [
+            (x0, "84-DIM VISION"),
+            (x1, "HIDDEN 1 (192)"),
+            (x2, "HIDDEN 2 (192)"),
+            (x3, "POLICY & CRITIC"),
+        ];
+        for (tx, label) in titles {
+            painter.text(
+                egui::pos2(tx, rect.top() + 14.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                TEXT_MUTED,
+            );
+        }
+
+        let pos_col = |x: f32, i: usize, n: usize| -> egui::Pos2 {
+            let frac = if n <= 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+            egui::pos2(x, rect.top() + pad_top + frac * usable_h)
+        };
+
+        let in_pos: Vec<egui::Pos2> = (0..sensor_nodes.len())
+            .map(|i| pos_col(x0, i, sensor_nodes.len()))
+            .collect();
+        let h1_pos: Vec<egui::Pos2> = (0..H_VIS).map(|i| pos_col(x1, i, H_VIS)).collect();
+        let h2_pos: Vec<egui::Pos2> = (0..H_VIS).map(|i| pos_col(x2, i, H_VIS)).collect();
+        let out_pos: Vec<egui::Pos2> = (0..output_nodes.len())
+            .map(|i| pos_col(x3, i, output_nodes.len()))
+            .collect();
+
+        // Draw Synaptic Edges: Input -> H1 (strongest active connections)
+        for (hi, &hp) in h1_pos.iter().enumerate() {
+            let h_idx = hi * h1_stride;
+            let row_off = h_idx * net.fc1.in_dim;
+            for (si, &(_, sval, oidx)) in sensor_nodes.iter().enumerate() {
+                let w = net.fc1.w[row_off + oidx];
+                let sig = w * sval;
+                let mag = sig.abs();
+                if mag > 0.14 {
+                    let alpha = ((mag * 170.0).min(175.0)) as u8;
+                    let col = if sig >= 0.0 {
+                        egui::Color32::from_rgba_unmultiplied(56, 189, 248, alpha)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(248, 113, 113, alpha)
+                    };
+                    painter.line_segment(
+                        [in_pos[si], hp],
+                        egui::Stroke::new((0.7 + mag * 1.4).min(2.4), col),
+                    );
+                }
+            }
+        }
+
+        // Draw Synaptic Edges: H1 -> H2
+        for (h2i, &p2) in h2_pos.iter().enumerate() {
+            let idx2 = h2i * h2_stride;
+            let row_off = idx2 * net.fc2.in_dim;
+            for (h1i, &p1) in h1_pos.iter().enumerate() {
+                let idx1 = h1i * h1_stride;
+                let sig = net.fc2.w[row_off + idx1] * trace.h1[idx1];
+                let mag = sig.abs();
+                if mag > 0.13 {
+                    let alpha = ((mag * 165.0).min(170.0)) as u8;
+                    let col = if sig >= 0.0 {
+                        egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(239, 68, 68, alpha)
+                    };
+                    painter.line_segment(
+                        [p1, p2],
+                        egui::Stroke::new((0.65 + mag * 1.4).min(2.3), col),
+                    );
+                }
+            }
+        }
+
+        // Draw Synaptic Edges: H2 -> Policy & Critic
+        for (oi, &(_, _, logit_idx)) in output_nodes.iter().enumerate() {
+            let op = out_pos[oi];
+            for (h2i, &p2) in h2_pos.iter().enumerate() {
+                let idx2 = h2i * h2_stride;
+                let w = if logit_idx < 25 {
+                    net.actor.w[logit_idx * net.actor.in_dim + idx2]
+                } else {
+                    net.critic.w[idx2]
+                };
+                let sig = w * trace.h2[idx2];
+                let mag = sig.abs();
+                if mag > 0.10 {
+                    let alpha = ((mag * 195.0).min(195.0)) as u8;
+                    let col = if sig >= 0.0 {
+                        egui::Color32::from_rgba_unmultiplied(74, 222, 128, alpha)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(251, 146, 60, alpha)
+                    };
+                    painter.line_segment(
+                        [p2, op],
+                        egui::Stroke::new((0.75 + mag * 1.8).min(2.6), col),
+                    );
+                }
+            }
+        }
+
+        let act_color = |v: f32| -> egui::Color32 {
+            let m = v.abs().clamp(0.0, 1.0);
+            if v >= 0.0 {
+                egui::Color32::from_rgb(
+                    (24.0 + 36.0 * m) as u8,
+                    (36.0 + 170.0 * m) as u8,
+                    (58.0 + 190.0 * m) as u8,
+                )
+            } else {
+                egui::Color32::from_rgb(
+                    (36.0 + 205.0 * m) as u8,
+                    (28.0 + 62.0 * m) as u8,
+                    (42.0 + 50.0 * m) as u8,
+                )
+            }
+        };
+
+        // Draw Input Sensor Nodes + Labels
+        for (i, &(label, val, _)) in sensor_nodes.iter().enumerate() {
+            let p = in_pos[i];
+            let r = 4.5 + val.abs().min(1.0) * 2.5;
+            painter.circle_filled(p, r, act_color(val));
+            painter.circle_stroke(p, r, egui::Stroke::new(1.0_f32, BORDER_CARD));
+            painter.text(
+                egui::pos2(p.x - 10.0, p.y),
+                egui::Align2::RIGHT_CENTER,
+                label,
+                egui::FontId::proportional(10.5),
+                if val.abs() > 0.25 { egui::Color32::WHITE } else { TEXT_MUTED },
+            );
+        }
+
+        // Draw Hidden 1 & Hidden 2 Nodes
+        for i in 0..H_VIS {
+            let v1 = trace.h1[i * h1_stride];
+            let r1 = 4.2 + v1.abs() * 2.8;
+            painter.circle_filled(h1_pos[i], r1, act_color(v1));
+            painter.circle_stroke(h1_pos[i], r1, egui::Stroke::new(1.0_f32, elem_col.gamma_multiply(0.5)));
+
+            let v2 = trace.h2[i * h2_stride];
+            let r2 = 4.2 + v2.abs() * 2.8;
+            painter.circle_filled(h2_pos[i], r2, act_color(v2));
+            painter.circle_stroke(h2_pos[i], r2, egui::Stroke::new(1.0_f32, elem_col.gamma_multiply(0.65)));
+        }
+
+        // Draw Output Nodes + Labels
+        for (i, &(label, val, logit_idx)) in output_nodes.iter().enumerate() {
+            let p = out_pos[i];
+            let is_critic = logit_idx == 25;
+            let r = if is_critic { 7.5 } else { 5.0 + val.clamp(0.0, 1.0) * 3.5 };
+            let fill = if is_critic {
+                if trace.probs.value >= 0.0 {
+                    egui::Color32::from_rgb(52, 211, 153)
+                } else {
+                    egui::Color32::from_rgb(248, 113, 113)
+                }
+            } else if val > 0.28 {
+                elem_col
+            } else {
+                act_color(val)
+            };
+            painter.circle_filled(p, r, fill);
+            painter.circle_stroke(p, r, egui::Stroke::new(1.2_f32, egui::Color32::WHITE.gamma_multiply(0.5)));
+            let txt = if is_critic {
+                format!("V {:+.2}", trace.probs.value)
+            } else {
+                format!("{} {:2.0}%", label, val * 100.0)
+            };
+            painter.text(
+                egui::pos2(p.x + 11.0, p.y),
+                egui::Align2::LEFT_CENTER,
+                txt,
+                egui::FontId::proportional(11.0),
+                if val > 0.28 || is_critic { egui::Color32::WHITE } else { TEXT_MUTED },
+            );
+        }
+
+        ui.add_space(6.0);
+
+        // Full 384-Neuron Activity Heatmaps (All 192 H1 + All 192 H2 neurons!)
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.columns(2, |cols| {
+                for (ci, (title, acts)) in [
+                    ("ALL 192 HIDDEN-1 NEURONS (tanh)", &trace.h1[..]),
+                    ("ALL 192 HIDDEN-2 NEURONS (tanh)", &trace.h2[..]),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    cols[ci].label(egui::RichText::new(*title).color(TEXT_MUTED).strong().size(10.0));
+                    let (hrect, _) = cols[ci].allocate_exact_size(
+                        egui::vec2(cols[ci].available_width(), 54.0),
+                        egui::Sense::hover(),
+                    );
+                    let hp = cols[ci].painter();
+                    hp.rect_filled(hrect, 4.0, BG_SUBCARD);
+                    let cols_n = 32usize;
+                    let rows_n = 6usize;
+                    let cw = hrect.width() / cols_n as f32;
+                    let ch = hrect.height() / rows_n as f32;
+                    for r in 0..rows_n {
+                        for col_i in 0..cols_n {
+                            let v = acts[r * cols_n + col_i];
+                            let cell = egui::Rect::from_min_size(
+                                egui::pos2(hrect.left() + col_i as f32 * cw + 1.0, hrect.top() + r as f32 * ch + 1.0),
+                                egui::vec2((cw - 2.0).max(1.0), (ch - 2.0).max(1.0)),
+                            );
+                            hp.rect_filled(cell, 1.5, act_color(v));
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -759,269 +1283,391 @@ impl Drop for ElementaApp {
 
 impl eframe::App for ElementaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.set_visuals(egui::Visuals::dark());
-
-        if self.active_tab == ActiveTab::Arena {
-            self.step_watched_arena(ctx);
+        if !self.theme_applied {
+            apply_modern_theme(ctx);
+            self.theme_applied = true;
         }
 
-        let elapsed = self.last_rate_time.elapsed().as_secs_f32();
-        let mut sim_hours = 0.0f32;
-        if let Ok(guard) = self.pool.try_lock() {
-            sim_hours = guard.simulated_hours();
-            if elapsed >= 0.5 {
-                let delta = guard.total_env_steps.saturating_sub(self.last_steps_snapshot);
-                self.steps_per_sec = delta as f32 / elapsed;
-                self.last_steps_snapshot = guard.total_env_steps;
-                self.last_rate_time = Instant::now();
-            }
+        // Always pull latest weights & metrics from background TURBO thread in <0.1ms (NEVER blocks!)
+        self.sync_snapshot_nonblocking();
+
+        let turbo_on = self.turbo_flag.load(Ordering::Relaxed);
+        let sim_hours = self.cached_snapshot.simulated_hours();
+        let steps_per_sec = self.cached_snapshot.steps_per_sec;
+
+        if self.active_tab == ActiveTab::Arena && self.show_arena_sim {
+            self.step_watched_arena(ctx, false);
+        } else if self.active_tab == ActiveTab::NeuralBrain || !self.show_arena_sim {
+            // Keep neural activations pulsing with minimal CPU overhead when Arena rendering is hidden
+            self.step_watched_arena(ctx, turbo_on && !self.show_arena_sim);
         }
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(
-                    egui::RichText::new("ElementaRL v0.6")
-                        .color(egui::Color32::from_rgb(72, 204, 255))
-                        .strong(),
-                );
-                ui.separator();
+        // === TOP NAVIGATION BAR ===
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_CARD))
+                    .inner_margin(egui::Margin::symmetric(12.0, 7.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("ElementaRL")
+                            .color(egui::Color32::WHITE)
+                            .strong()
+                            .size(17.5),
+                    );
+                    pill_badge(ui, "v0.7", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    ui.add_space(4.0);
 
-                if ui.selectable_label(self.active_tab == ActiveTab::Arena, "Arena & Training").clicked() {
-                    self.active_tab = ActiveTab::Arena;
-                }
-                if ui.selectable_label(self.active_tab == ActiveTab::Tournament, "Tournament & Podium").clicked() {
-                    self.active_tab = ActiveTab::Tournament;
-                }
-
-                ui.separator();
-                let turbo_on = self.turbo_flag.load(Ordering::Relaxed);
-                let turbo_btn = egui::Button::new(if turbo_on {
-                    "STOP TURBO TRAIN"
-                } else {
-                    "TURBO TRAIN (League)"
-                })
-                .fill(if turbo_on {
-                    egui::Color32::from_rgb(198, 40, 40)
-                } else {
-                    egui::Color32::from_rgb(0, 131, 143)
-                });
-                if ui.add(turbo_btn).clicked() {
-                    self.toggle_turbo();
-                }
-
-                ui.separator();
-                ui.label("Watch:");
-                for s in [
-                    SimSpeed::Paused,
-                    SimSpeed::Half,
-                    SimSpeed::Normal,
-                    SimSpeed::Fast2x,
-                    SimSpeed::Fast5x,
-                    SimSpeed::Fast20x,
-                ] {
-                    if ui.selectable_label(self.speed == s, s.label()).clicked() {
-                        self.speed = s;
+                    // Segmented Tabs: Arena | Neural Brain | Tournament
+                    for (tab, label) in [
+                        (ActiveTab::Arena, "Arena"),
+                        (ActiveTab::NeuralBrain, "Neural Brain"),
+                        (ActiveTab::Tournament, "Tournament"),
+                    ] {
+                        let active = self.active_tab == tab;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .color(if active { egui::Color32::WHITE } else { TEXT_MUTED })
+                                .strong(),
+                        )
+                        .fill(if active {
+                            egui::Color32::from_rgb(24, 96, 138)
+                        } else {
+                            BG_CARD
+                        });
+                        if ui.add(btn).clicked() {
+                            self.active_tab = tab;
+                        }
                     }
-                }
 
-                if self.live_tournament.is_some() {
-                    ui.separator();
-                    if ui.button("Skip Match >>").clicked() {
-                        if let Some(lt) = &mut self.live_tournament {
-                            if let Some(summary) = lt.finish_current_series() {
-                                let podium = summary.podium;
-                                self.tournament = Some(summary);
-                                self.start_podium_ceremony(podium);
-                            } else {
-                                let (e0, e1) = lt.current_sides();
-                                self.p1_elem = e0;
-                                self.p2_elem = e1;
-                                self.score_p1 = 0;
-                                self.score_p2 = 0;
-                                self.arena.reset(e0, e1);
-                                self.hold_ticks_left = 0;
-                                self.status_msg = format!("LIVE: {}", lt.banner());
+                    ui.add_space(5.0);
+                    let turbo_btn = egui::Button::new(
+                        egui::RichText::new(if turbo_on {
+                            "■ STOP TURBO"
+                        } else {
+                            "▶ TURBO TRAIN"
+                        })
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                    )
+                    .fill(if turbo_on {
+                        egui::Color32::from_rgb(185, 38, 48)
+                    } else {
+                        egui::Color32::from_rgb(16, 132, 92)
+                    });
+                    if ui.add(turbo_btn).clicked() {
+                        self.toggle_turbo(ctx);
+                    }
+
+                    // Toggle Arena Simulation Rendering ON / OFF
+                    let sim_toggle = egui::Button::new(
+                        egui::RichText::new(if self.show_arena_sim {
+                            "Arena Sim: ON"
+                        } else {
+                            "Arena Sim: OFF"
+                        })
+                        .color(if self.show_arena_sim { ACCENT_CYAN } else { egui::Color32::from_rgb(250, 204, 21) })
+                        .strong()
+                        .size(12.0),
+                    )
+                    .fill(if self.show_arena_sim {
+                        egui::Color32::from_rgb(20, 44, 68)
+                    } else {
+                        egui::Color32::from_rgb(56, 44, 18)
+                    });
+                    if ui.add(sim_toggle).on_hover_text("Turn OFF arena rendering during TURBO training for maximum speed & live Neural Brain view").clicked() {
+                        self.show_arena_sim = !self.show_arena_sim;
+                        if self.show_arena_sim && self.active_tab == ActiveTab::NeuralBrain {
+                            self.active_tab = ActiveTab::Arena;
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    for s in [
+                        SimSpeed::Paused,
+                        SimSpeed::Half,
+                        SimSpeed::Normal,
+                        SimSpeed::Fast2x,
+                        SimSpeed::Fast5x,
+                        SimSpeed::Fast20x,
+                    ] {
+                        let sel = self.speed == s;
+                        let b = egui::Button::new(
+                            egui::RichText::new(s.label())
+                                .size(11.5)
+                                .color(if sel { egui::Color32::WHITE } else { TEXT_MUTED }),
+                        )
+                        .fill(if sel {
+                            egui::Color32::from_rgb(38, 86, 134)
+                        } else {
+                            BG_SUBCARD
+                        });
+                        if ui.add(b).clicked() {
+                            self.speed = s;
+                        }
+                    }
+
+                    if self.live_tournament.is_some() {
+                        ui.add_space(4.0);
+                        if ui.button("Skip >>").clicked() {
+                            if let Some(lt) = &mut self.live_tournament {
+                                if let Some(summary) = lt.finish_current_series() {
+                                    let podium = summary.podium;
+                                    self.tournament = Some(summary);
+                                    self.start_podium_ceremony(podium);
+                                } else {
+                                    let (e0, e1) = lt.current_sides();
+                                    self.p1_elem = e0;
+                                    self.p2_elem = e1;
+                                    self.score_p1 = 0;
+                                    self.score_p2 = 0;
+                                    self.arena.reset(e0, e1);
+                                    self.hold_ticks_left = 0;
+                                    self.status_msg = format!("LIVE: {}", lt.banner());
+                                }
                             }
                         }
-                    }
-                    if ui.button("Exit Tournament").clicked() {
-                        self.live_tournament = None;
-                        self.status_msg = "Exited live tournament.".to_string();
-                    }
-                } else if self.podium_ceremony.is_some() {
-                    ui.separator();
-                    if ui.button("Back to Arena").clicked() {
-                        self.podium_ceremony = None;
-                        self.arena.reset(self.p1_elem, self.p2_elem);
-                    }
-                }
-
-                ui.separator();
-                if ui.button("Save Brains").clicked() {
-                    if let Ok(guard) = self.pool.lock() {
-                        match guard.save_dir(&self.model_dir) {
-                            Ok(()) => self.status_msg = format!("Saved all 5 brains to {}/", self.model_dir.display()),
-                            Err(e) => self.status_msg = format!("Save error: {}", e),
+                        if ui.button("Exit").clicked() {
+                            self.live_tournament = None;
+                            self.status_msg = "Exited live tournament.".to_string();
                         }
-                    }
-                }
-                if ui.button("Load Brains").clicked() {
-                    if let Ok(mut guard) = self.pool.lock() {
-                        match guard.load_dir(&self.model_dir) {
-                            Ok(n) => self.status_msg = format!("Loaded {} brains from {}/", n, self.model_dir.display()),
-                            Err(e) => self.status_msg = format!("Load note: {}", e),
-                        }
-                    }
-                }
-            });
-        });
-
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status_msg);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!(
-                        "Speed: {:.0} steps/s | Equivalent: {:.2}h",
-                        self.steps_per_sec, sim_hours
-                    ));
-                });
-            });
-        });
-
-        egui::SidePanel::right("telemetry_panel")
-            .min_width(330.0)
-            .max_width(370.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Benders Matchup");
-                    ui.horizontal(|ui| {
-                        ui.label("Left:");
-                        egui::ComboBox::from_id_salt("p1_combo")
-                            .selected_text(self.p1_elem.display_title())
-                            .show_ui(ui, |ui| {
-                                for e in Element::ALL {
-                                    if ui.selectable_value(&mut self.p1_elem, e, e.display_title()).clicked() {
-                                        self.live_tournament = None;
-                                        self.podium_ceremony = None;
-                                        self.score_p1 = 0;
-                                        self.score_p2 = 0;
-                                        self.arena.reset(self.p1_elem, self.p2_elem);
-                                        self.hold_ticks_left = 0;
-                                    }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Right:");
-                        egui::ComboBox::from_id_salt("p2_combo")
-                            .selected_text(self.p2_elem.display_title())
-                            .show_ui(ui, |ui| {
-                                for e in Element::ALL {
-                                    if ui.selectable_value(&mut self.p2_elem, e, e.display_title()).clicked() {
-                                        self.live_tournament = None;
-                                        self.podium_ceremony = None;
-                                        self.score_p1 = 0;
-                                        self.score_p2 = 0;
-                                        self.arena.reset(self.p1_elem, self.p2_elem);
-                                        self.hold_ticks_left = 0;
-                                    }
-                                }
-                            });
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Reset Stage").clicked() {
+                    } else if self.podium_ceremony.is_some() {
+                        ui.add_space(4.0);
+                        if ui.button("Back to Arena").clicked() {
                             self.podium_ceremony = None;
                             self.arena.reset(self.p1_elem, self.p2_elem);
-                            self.hold_ticks_left = 0;
                         }
-                        ui.checkbox(&mut self.human_p1, "Play as Left");
-                        ui.checkbox(&mut self.auto_rotate, "Auto-Rotate");
-                    });
-                    if self.human_p1 {
-                        ui.small("A/D Move | W/Space Jump | S Aim Down (Fire Jet / Water Lift) | Shift Near/Shield | 1-5 Bend");
                     }
 
-                    ui.separator();
-                    ui.heading("Live Neural Policy");
-                    for idx in 0..2 {
-                        let b = &self.arena.benders[idx];
-                        let probs = &self.last_probs[idx];
-                        let col = b.element.primary_rgb();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Load").clicked() {
+                            if turbo_on {
+                                self.status_msg = "Stop TURBO before loading checkpoints.".to_string();
+                            } else if let Ok(mut guard) = self.pool.try_lock() {
+                                match guard.load_dir(&self.model_dir) {
+                                    Ok(n) => {
+                                        let ver = self.cached_snapshot.version + 1;
+                                        let ns = UiBrainSnapshot::from_pool(&guard, 0.0, ver);
+                                        if let Ok(mut sg) = self.shared_snapshot.lock() {
+                                            *sg = ns.clone();
+                                        }
+                                        self.cached_snapshot = ns;
+                                        self.status_msg = format!("Loaded {} brains from {}/", n, self.model_dir.display());
+                                    }
+                                    Err(e) => self.status_msg = format!("Load note: {}", e),
+                                }
+                            } else {
+                                self.status_msg = "Background batch still finishing — try Load in a moment.".to_string();
+                            }
+                        }
+                        if ui.button("Save").clicked() {
+                            if turbo_on {
+                                self.status_msg = "Stop TURBO first to save cleanly without blocking.".to_string();
+                            } else if let Ok(guard) = self.pool.try_lock() {
+                                match guard.save_dir(&self.model_dir) {
+                                    Ok(()) => self.status_msg = format!("Saved all 5 brains + HoF to {}/", self.model_dir.display()),
+                                    Err(e) => self.status_msg = format!("Save error: {}", e),
+                                }
+                            } else {
+                                self.status_msg = "Background batch still finishing — try Save in a moment.".to_string();
+                            }
+                        }
+                    });
+                });
+            });
+
+        // === BOTTOM STATUS BAR ===
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_CARD))
+                    .inner_margin(egui::Margin::symmetric(12.0, 5.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&self.status_msg).color(TEXT_MUTED).size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status_col = if turbo_on {
+                            egui::Color32::from_rgb(74, 222, 128)
+                        } else {
+                            ACCENT_CYAN
+                        };
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} (HP {:.0} | Chi {:.0} | V={:+.2})",
-                                b.element.display_title(),
-                                b.hp,
-                                b.chi,
-                                probs.value
+                                "{:.0} steps/s  •  Iter #{}  •  {:.2}h eq.  •  {}",
+                                steps_per_sec, self.cached_snapshot.train_iters, sim_hours, self.cached_snapshot.device_label
                             ))
-                            .color(egui::Color32::from_rgb(col[0], col[1], col[2]))
-                            .strong(),
+                            .color(status_col)
+                            .size(12.0),
                         );
+                    });
+                });
+            });
 
-                        let mode_names = b.element.bend_mode_names();
-                        for s in 0..6 {
-                            let p = probs.mode_probs[s];
-                            ui.horizontal(|ui| {
-                                ui.add_sized([112.0, 14.0], egui::Label::new(mode_names[s]));
-                                ui.add(
-                                    egui::ProgressBar::new(p)
-                                        .desired_height(11.0)
-                                        .text(format!("{:.0}%", p * 100.0)),
-                                );
-                            });
+        // === MODERN CARD-BASED RIGHT TELEMETRY SIDEBAR (100% NON-BLOCKING!) ===
+        egui::SidePanel::right("telemetry_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_CARD))
+                    .inner_margin(egui::Margin::same(8.0)),
+            )
+            .min_width(340.0)
+            .max_width(380.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // CARD 1: Matchup & Controls
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new("MATCHUP & CONTROLS").color(TEXT_MUTED).strong().size(10.5));
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("P1").color(ACCENT_CYAN).strong());
+                            egui::ComboBox::from_id_salt("p1_combo")
+                                .width(122.0)
+                                .selected_text(self.p1_elem.display_title())
+                                .show_ui(ui, |ui| {
+                                    for e in Element::ALL {
+                                        if ui.selectable_value(&mut self.p1_elem, e, e.display_title()).clicked() {
+                                            self.live_tournament = None;
+                                            self.podium_ceremony = None;
+                                            self.score_p1 = 0;
+                                            self.score_p2 = 0;
+                                            self.arena.reset(self.p1_elem, self.p2_elem);
+                                            self.hold_ticks_left = 0;
+                                        }
+                                    }
+                                });
+                            ui.label(egui::RichText::new("vs").color(TEXT_MUTED));
+                            egui::ComboBox::from_id_salt("p2_combo")
+                                .width(122.0)
+                                .selected_text(self.p2_elem.display_title())
+                                .show_ui(ui, |ui| {
+                                    for e in Element::ALL {
+                                        if ui.selectable_value(&mut self.p2_elem, e, e.display_title()).clicked() {
+                                            self.live_tournament = None;
+                                            self.podium_ceremony = None;
+                                            self.score_p1 = 0;
+                                            self.score_p2 = 0;
+                                            self.arena.reset(self.p1_elem, self.p2_elem);
+                                            self.hold_ticks_left = 0;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Reset").clicked() {
+                                self.podium_ceremony = None;
+                                self.arena.reset(self.p1_elem, self.p2_elem);
+                                self.hold_ticks_left = 0;
+                            }
+                            ui.checkbox(&mut self.human_p1, "Play P1");
+                            ui.checkbox(&mut self.auto_rotate, "Auto-Rotate");
+                        });
+                        if self.human_p1 {
+                            ui.label(
+                                egui::RichText::new("A/D Move • W/Space Jump • S Down • Shift Shield • 1-5 Bend")
+                                    .color(TEXT_MUTED)
+                                    .size(10.5),
+                            );
                         }
-                        ui.add_space(4.0);
-                    }
+                    });
 
-                    ui.separator();
-                    ui.heading("League PPO & Elo Ratings");
-                    if let Ok(guard) = self.pool.try_lock() {
-                        ui.label(format!("Total Steps: {} ({:.2}h eq.)", guard.total_env_steps, guard.simulated_hours()));
-                        ui.label(format!("Episodes: {}", guard.total_episodes));
-                        ui.label(format!(
-                            "Loss (P/V): {:.4}/{:.4} | Ent: {:.2} | KL: {:.4}",
-                            guard.last_metrics.policy_loss,
-                            guard.last_metrics.value_loss,
-                            guard.last_metrics.entropy,
-                            guard.last_metrics.approx_kl
-                        ));
+                    ui.add_space(6.0);
 
+                    // CARD 2: League Elo Leaderboard & Training Telemetry (ALWAYS VISIBLE, NEVER FREEZES!)
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let snap = &self.cached_snapshot;
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("LEAGUE ELO & TRAINING").color(TEXT_MUTED).strong().size(10.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if turbo_on {
+                                    pill_badge(
+                                        ui,
+                                        &format!("LIVE {:.0}/s", snap.steps_per_sec),
+                                        egui::Color32::from_rgb(18, 72, 48),
+                                        egui::Color32::from_rgb(74, 222, 128),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            pill_badge(ui, &format!("{:.1}h", snap.simulated_hours()), BG_SUBCARD, ACCENT_CYAN);
+                            pill_badge(ui, &format!("Ep {}", snap.total_episodes), BG_SUBCARD, TEXT_MUTED);
+                            pill_badge(ui, &format!("HoF {}", snap.hof_total), BG_SUBCARD, egui::Color32::from_rgb(250, 204, 21));
+                            pill_badge(ui, &format!("LR {:.0e}", snap.adaptive_lr), BG_SUBCARD, egui::Color32::from_rgb(167, 139, 250));
+                            pill_badge(ui, &format!("KL {:.4}", snap.last_metrics.approx_kl), BG_SUBCARD, TEXT_MUTED);
+                        });
                         ui.add_space(4.0);
-                        for e in Element::ALL {
-                            let st = &guard.stats[e.index()];
+
+                        let mut ranked: Vec<Element> = Element::ALL.to_vec();
+                        ranked.sort_by(|a, b| {
+                            snap.stats[b.index()]
+                                .elo
+                                .partial_cmp(&snap.stats[a.index()].elo)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+
+                        for (rank, e) in ranked.iter().enumerate() {
+                            let st = &snap.stats[e.index()];
                             let c = e.primary_rgb();
+                            let col = egui::Color32::from_rgb(c[0], c[1], c[2]);
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(c[0], c[1], c[2]),
-                                    format!("{:<8}", e.bender_name()),
+                                ui.add_sized(
+                                    [20.0, 14.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("#{}", rank + 1))
+                                            .color(if rank == 0 { egui::Color32::from_rgb(250, 204, 21) } else { TEXT_MUTED })
+                                            .strong()
+                                            .size(11.0),
+                                    ),
                                 );
-                                ui.label(format!(
-                                    "Elo {:4.0} | WR {:4.1}% ({}W/{}L)",
-                                    st.elo,
-                                    st.win_rate() * 100.0,
-                                    st.wins,
-                                    st.losses
-                                ));
+                                ui.add_sized(
+                                    [60.0, 14.0],
+                                    egui::Label::new(egui::RichText::new(e.bender_name()).color(col).strong().size(11.5)),
+                                );
+                                let elo_norm = ((st.elo - 600.0) / 900.0).clamp(0.05, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(elo_norm)
+                                        .desired_width(92.0)
+                                        .desired_height(10.0)
+                                        .fill(col.gamma_multiply(0.75))
+                                        .text(format!("{:.0}", st.elo)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{:4.1}%", st.win_rate() * 100.0))
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
+                                );
                             });
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                         let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 88.0),
+                            egui::vec2(ui.available_width(), 64.0),
                             egui::Sense::hover(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(16, 20, 32));
-                        painter.rect_stroke(
-                            rect,
-                            4.0,
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 60, 88)),
-                        );
+                        painter.rect_filled(rect, 5.0, BG_SUBCARD);
+                        for g in 1..4 {
+                            let gy = rect.top() + rect.height() * (g as f32 / 4.0);
+                            painter.line_segment(
+                                [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                                egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(28, 36, 54)),
+                            );
+                        }
+                        painter.rect_stroke(rect, 5.0, egui::Stroke::new(1.0_f32, BORDER_CARD));
 
                         for e in Element::ALL {
-                            let hist = &guard.stats[e.index()].reward_history;
+                            let hist = &snap.stats[e.index()].reward_history;
                             if hist.len() < 2 {
                                 continue;
                             }
@@ -1040,7 +1686,120 @@ impl eframe::App for ElementaApp {
                                 .collect();
                             painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, color)));
                         }
-                    }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // CARD 3: Live Neural Brain Inspector
+                    card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("LIVE NEURAL POLICY").color(TEXT_MUTED).strong().size(10.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Open Neurons").clicked() {
+                                    self.active_tab = ActiveTab::NeuralBrain;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+
+                        for idx in 0..2 {
+                            let b = &self.arena.benders[idx];
+                            let probs = &self.last_probs[idx];
+                            let c = b.element.primary_rgb();
+                            let elem_col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+
+                            subcard_frame(elem_col).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(b.element.display_title())
+                                            .color(elem_col)
+                                            .strong()
+                                            .size(12.5),
+                                    );
+                                    if b.shield_timer > 0.0 {
+                                        pill_badge(ui, "SHIELD", egui::Color32::from_rgb(30, 74, 110), egui::Color32::from_rgb(160, 230, 255));
+                                    }
+                                    if b.avatar_state > 0.0 {
+                                        pill_badge(ui, "AVATAR", egui::Color32::from_rgb(20, 100, 130), egui::Color32::WHITE);
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let v_col = if probs.value >= 0.0 {
+                                            egui::Color32::from_rgb(74, 222, 128)
+                                        } else {
+                                            egui::Color32::from_rgb(248, 113, 113)
+                                        };
+                                        pill_badge(
+                                            ui,
+                                            &format!("V {:+.2}", probs.value),
+                                            egui::Color32::from_rgb(26, 34, 52),
+                                            v_col,
+                                        );
+                                    });
+                                });
+
+                                let hp_frac = (b.hp / b.max_hp).clamp(0.0, 1.0);
+                                let chi_frac = (b.chi / 100.0).clamp(0.0, 1.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([24.0, 10.0], egui::Label::new(egui::RichText::new("HP").color(TEXT_MUTED).size(10.0)));
+                                    ui.add(
+                                        egui::ProgressBar::new(hp_frac)
+                                            .desired_height(8.5)
+                                            .fill(egui::Color32::from_rgb(52, 199, 102))
+                                            .text(format!("{:.0}", b.hp)),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([24.0, 10.0], egui::Label::new(egui::RichText::new("Chi").color(TEXT_MUTED).size(10.0)));
+                                    ui.add(
+                                        egui::ProgressBar::new(chi_frac)
+                                            .desired_height(7.5)
+                                            .fill(egui::Color32::from_rgb(56, 172, 245))
+                                            .text(format!("{:.0}", b.chi)),
+                                    );
+                                });
+                                ui.add_space(2.0);
+
+                                let best_s = probs
+                                    .mode_probs
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                let mode_names = b.element.bend_mode_names();
+                                for s in 0..6 {
+                                    let p = probs.mode_probs[s];
+                                    let is_top = s == best_s && p > 0.20;
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [102.0, 12.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(mode_names[s])
+                                                    .size(10.5)
+                                                    .color(if is_top { egui::Color32::WHITE } else { TEXT_MUTED }),
+                                            ),
+                                        );
+                                        let bar_fill = if is_top {
+                                            elem_col
+                                        } else {
+                                            egui::Color32::from_rgb(44, 62, 92)
+                                        };
+                                        ui.add(
+                                            egui::ProgressBar::new(p)
+                                                .desired_height(9.0)
+                                                .fill(bar_fill)
+                                                .text(format!("{:.0}%", p * 100.0)),
+                                        );
+                                    });
+                                }
+                            });
+                            if idx == 0 {
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
                 });
             });
 
@@ -1048,184 +1807,238 @@ impl eframe::App for ElementaApp {
         let mut start_live = false;
         let mut watch_podium: Option<[Element; 3]> = None;
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
-            ActiveTab::Arena => {
-                let avail = ui.available_size();
-                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
-                let t_sec = ui.input(|i| i.time);
-                if let Some(ceremony) = &self.podium_ceremony {
-                    draw_podium_ceremony(
-                        ui.painter(),
-                        rect,
-                        &ceremony.fx_arena,
-                        &ceremony.medalists,
-                        ceremony.podium[0].bender_name(),
-                        t_sec,
-                        ceremony.timer,
-                    );
-                } else {
-                    let banner = self.live_tournament.as_ref().map(|lt| lt.banner());
-                    draw_arena(
-                        ui.painter(),
-                        rect,
-                        &self.arena,
-                        t_sec,
-                        sim_hours,
-                        self.score_p1,
-                        self.score_p2,
-                        banner.as_deref(),
-                    );
+        // === MAIN CENTER PANEL ===
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(egui::Margin::same(10.0)))
+            .show(ctx, |ui| match self.active_tab {
+                ActiveTab::Arena if self.show_arena_sim => {
+                    let avail = ui.available_size();
+                    let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                    let t_sec = ui.input(|i| i.time);
+                    if let Some(ceremony) = &self.podium_ceremony {
+                        draw_podium_ceremony(
+                            ui.painter(),
+                            rect,
+                            &ceremony.fx_arena,
+                            &ceremony.medalists,
+                            ceremony.podium[0].bender_name(),
+                            t_sec,
+                            ceremony.timer,
+                        );
+                    } else {
+                        let banner = self.live_tournament.as_ref().map(|lt| lt.banner());
+                        draw_arena(
+                            ui.painter(),
+                            rect,
+                            &self.arena,
+                            t_sec,
+                            sim_hours,
+                            self.score_p1,
+                            self.score_p2,
+                            banner.as_deref(),
+                        );
+                    }
                 }
-            }
-            ActiveTab::Tournament => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("ElementaRL Championship (Exact Video Format)");
-                    ui.label("Stage 1: 4-Element Round-Robin (Best of 3)  ->  Stage 2: Grand Final (Best of 5)  ->  Stage 3: Grand Grand Final vs Aaizen the Avatar (Best of 7)  ->  Elemental Podium Ceremony");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let live_btn = egui::Button::new(
-                            egui::RichText::new("▶ Watch Full Tournament Live").strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(38, 138, 72));
-                        if ui.add(live_btn).clicked() {
-                            start_live = true;
-                        }
+                ActiveTab::Arena | ActiveTab::NeuralBrain => {
+                    // When Arena Sim is OFF or user selected the Neural Brain tab, render the live Neural Network Visualizer!
+                    self.draw_neural_visualizer(ui, turbo_on);
+                }
+                ActiveTab::Tournament => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("ElementaRL Championship")
+                                    .color(egui::Color32::WHITE)
+                                    .strong()
+                                    .size(22.0),
+                            );
+                            ui.label(
+                                egui::RichText::new("4-Element Round-Robin (Bo3)  →  Grand Final (Bo5)  →  Grand Grand Final vs Aaizen (Bo7)  →  Elemental Podium Ceremony")
+                                    .color(TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let live_btn = egui::Button::new(
+                                    egui::RichText::new("▶  Watch Full Tournament Live")
+                                        .color(egui::Color32::WHITE)
+                                        .strong()
+                                        .size(14.0),
+                                )
+                                .fill(egui::Color32::from_rgb(16, 132, 92));
+                                if ui.add(live_btn).clicked() {
+                                    start_live = true;
+                                }
 
-                        let sim_btn = egui::Button::new(
-                            egui::RichText::new("Instant Simulate Tournament").strong(),
-                        )
-                        .fill(egui::Color32::from_rgb(0, 122, 160));
-                        if ui.add(sim_btn).clicked() {
-                            if let Ok(guard) = self.pool.lock() {
-                                self.tournament = Some(run_video_tournament(&guard));
-                                self.status_msg = "Tournament simulated! Click 'Watch Podium Ceremony' or 'Watch Full Tournament Live'!".to_string();
-                            }
-                        }
+                                let sim_btn = egui::Button::new(
+                                    egui::RichText::new("⚡ Instant Simulate")
+                                        .color(egui::Color32::WHITE)
+                                        .strong()
+                                        .size(14.0),
+                                )
+                                .fill(egui::Color32::from_rgb(24, 96, 148));
+                                if ui.add(sim_btn).clicked() {
+                                    if turbo_on {
+                                        self.status_msg = "Stop TURBO first before running Instant Simulate.".to_string();
+                                    } else if let Ok(guard) = self.pool.try_lock() {
+                                        self.tournament = Some(run_video_tournament(&guard));
+                                        self.status_msg = "Tournament simulated! Watch the Elemental Podium Ceremony or any matchup!".to_string();
+                                    }
+                                }
 
-                        if let Some(t) = &self.tournament {
-                            let pod_btn = egui::Button::new(
-                                egui::RichText::new("Watch Elemental Podium Ceremony").strong(),
-                            )
-                            .fill(egui::Color32::from_rgb(176, 124, 24));
-                            if ui.add(pod_btn).clicked() {
-                                watch_podium = Some(t.podium);
-                            }
-                        }
-                    });
-                    ui.separator();
-
-                    if let Some(t) = &self.tournament {
-                        ui.heading("Final Podium");
-                        ui.add_space(6.0);
-
-                        let podium_slots = [
-                            (2usize, t.podium[1], 24.0f32, egui::Color32::from_rgb(186, 196, 210), "2nd Place"),
-                            (1usize, t.podium[0], 0.0f32, egui::Color32::from_rgb(245, 198, 56), "CHAMPION"),
-                            (3usize, t.podium[2], 36.0f32, egui::Color32::from_rgb(198, 128, 72), "3rd Place"),
-                        ];
-                        ui.columns(3, |cols| {
-                            for (col_idx, (place, elem, top_pad, border_col, subtitle)) in
-                                podium_slots.iter().enumerate()
-                            {
-                                cols[col_idx].add_space(*top_pad);
-                                let c = elem.primary_rgb();
-                                egui::Frame::none()
-                                    .fill(egui::Color32::from_rgb(24, 28, 40))
-                                    .stroke(egui::Stroke::new(2.0_f32, *border_col))
-                                    .rounding(egui::Rounding::same(6.0))
-                                    .inner_margin(egui::Margin::same(12.0))
-                                    .show(&mut cols[col_idx], |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!("#{}  {}", place, subtitle))
-                                                    .color(*border_col)
-                                                    .strong()
-                                                    .size(16.0),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new(elem.display_title())
-                                                    .color(egui::Color32::from_rgb(c[0], c[1], c[2]))
-                                                    .strong()
-                                                    .size(18.0),
-                                            );
-                                        });
-                                    });
-                            }
+                                if let Some(t) = &self.tournament {
+                                    let pod_btn = egui::Button::new(
+                                        egui::RichText::new("🏆 Watch Elemental Podium Ceremony")
+                                            .color(egui::Color32::WHITE)
+                                            .strong()
+                                            .size(14.0),
+                                    )
+                                    .fill(egui::Color32::from_rgb(180, 120, 24));
+                                    if ui.add(pod_btn).clicked() {
+                                        watch_podium = Some(t.podium);
+                                    }
+                                }
+                            });
                         });
 
-                        ui.add_space(14.0);
-                        ui.separator();
+                        ui.add_space(12.0);
 
-                        if let (Some(a), Some(b)) = (t.grand_grand_final.a, t.grand_grand_final.b) {
-                            ui.heading("Grand Grand Final (Best of 7 — vs Aaizen the Avatar)");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}   {} - {}   {}",
-                                        a.display_title(),
-                                        t.grand_grand_final.wins_a,
-                                        t.grand_grand_final.wins_b,
-                                        b.display_title()
-                                    ))
-                                    .strong()
-                                    .size(15.0),
-                                );
-                                if ui.small_button("Watch").clicked() {
-                                    watch_request = Some((a, b));
+                        if let Some(t) = &self.tournament {
+                            let podium_slots = [
+                                (2usize, t.podium[1], 24.0f32, egui::Color32::from_rgb(192, 202, 218), "2ND PLACE"),
+                                (1usize, t.podium[0], 0.0f32, egui::Color32::from_rgb(250, 204, 21), "CHAMPION"),
+                                (3usize, t.podium[2], 36.0f32, egui::Color32::from_rgb(205, 132, 74), "3RD PLACE"),
+                            ];
+                            ui.columns(3, |cols| {
+                                for (col_idx, (place, elem, top_pad, border_col, subtitle)) in
+                                    podium_slots.iter().enumerate()
+                                {
+                                    cols[col_idx].add_space(*top_pad);
+                                    let c = elem.primary_rgb();
+                                    egui::Frame::none()
+                                        .fill(BG_CARD)
+                                        .stroke(egui::Stroke::new(2.0_f32, *border_col))
+                                        .rounding(egui::Rounding::same(10.0))
+                                        .inner_margin(egui::Margin::same(14.0))
+                                        .show(&mut cols[col_idx], |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("#{}  {}", place, subtitle))
+                                                        .color(*border_col)
+                                                        .strong()
+                                                        .size(14.0),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(elem.display_title())
+                                                        .color(egui::Color32::from_rgb(c[0], c[1], c[2]))
+                                                        .strong()
+                                                        .size(19.0),
+                                                );
+                                            });
+                                        });
                                 }
                             });
-                        }
 
-                        ui.add_space(8.0);
-                        if let (Some(a), Some(b)) = (t.grand_final.a, t.grand_final.b) {
-                            ui.heading("Grand Final (Best of 5)");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}   {} - {}   {}",
-                                        a.display_title(),
-                                        t.grand_final.wins_a,
-                                        t.grand_final.wins_b,
-                                        b.display_title()
-                                    ))
-                                    .strong()
-                                    .size(14.0),
-                                );
-                                if ui.small_button("Watch").clicked() {
-                                    watch_request = Some((a, b));
+                            ui.add_space(14.0);
+
+                            ui.columns(2, |cols| {
+                                if let (Some(a), Some(b)) = (t.grand_grand_final.a, t.grand_grand_final.b) {
+                                    card_frame().show(&mut cols[0], |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(egui::RichText::new("GRAND GRAND FINAL (Bo7 vs Aaizen)").color(egui::Color32::from_rgb(250, 204, 21)).strong().size(11.5));
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}  {} - {}  {}",
+                                                    a.bender_name(),
+                                                    t.grand_grand_final.wins_a,
+                                                    t.grand_grand_final.wins_b,
+                                                    b.bender_name()
+                                                ))
+                                                .color(egui::Color32::WHITE)
+                                                .strong()
+                                                .size(16.0),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.button("▶ Watch").clicked() {
+                                                    watch_request = Some((a, b));
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                                if let (Some(a), Some(b)) = (t.grand_final.a, t.grand_final.b) {
+                                    card_frame().show(&mut cols[1], |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(egui::RichText::new("GRAND FINAL (Bo5)").color(ACCENT_CYAN).strong().size(11.5));
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}  {} - {}  {}",
+                                                    a.bender_name(),
+                                                    t.grand_final.wins_a,
+                                                    t.grand_final.wins_b,
+                                                    b.bender_name()
+                                                ))
+                                                .color(egui::Color32::WHITE)
+                                                .strong()
+                                                .size(16.0),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.button("▶ Watch").clicked() {
+                                                    watch_request = Some((a, b));
+                                                }
+                                            });
+                                        });
+                                    });
                                 }
                             });
-                        }
 
-                        ui.add_space(8.0);
-                        ui.heading("4-Element Group Stage (Best of 3)");
-                        for m in &t.group_matches {
-                            if let (Some(a), Some(b)) = (m.a, m.b) {
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [280.0, 18.0],
-                                        egui::Label::new(format!(
-                                            "{}   {} - {}   {}",
-                                            a.display_title(),
-                                            m.wins_a,
-                                            m.wins_b,
-                                            b.display_title()
-                                        )),
-                                    );
-                                    if ui.small_button("Watch").clicked() {
-                                        watch_request = Some((a, b));
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("4-ELEMENT GROUP STAGE (BEST OF 3)").color(TEXT_MUTED).strong().size(11.5));
+                            ui.add_space(4.0);
+
+                            for pair_chunk in t.group_matches.chunks(2) {
+                                ui.columns(2, |cols| {
+                                    for (ci, m) in pair_chunk.iter().enumerate() {
+                                        if let (Some(a), Some(b)) = (m.a, m.b) {
+                                            card_frame().show(&mut cols[ci], |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let ca = a.primary_rgb();
+                                                    let cb = b.primary_rgb();
+                                                    ui.label(egui::RichText::new(a.bender_name()).color(egui::Color32::from_rgb(ca[0], ca[1], ca[2])).strong());
+                                                    ui.label(egui::RichText::new(format!("{} - {}", m.wins_a, m.wins_b)).color(egui::Color32::WHITE).strong());
+                                                    ui.label(egui::RichText::new(b.bender_name()).color(egui::Color32::from_rgb(cb[0], cb[1], cb[2])).strong());
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        if ui.small_button("▶ Watch").clicked() {
+                                                            watch_request = Some((a, b));
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        }
                                     }
                                 });
+                                ui.add_space(6.0);
                             }
+                        } else {
+                            card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("Click '▶ Watch Full Tournament Live' to watch every Bo3/Bo5/Bo7 series live followed by the Elemental Podium Ceremony, or '⚡ Instant Simulate' for an immediate bracket!")
+                                        .color(TEXT_MUTED),
+                                );
+                            });
                         }
-                    } else {
-                        ui.label("Click '▶ Watch Full Tournament Live' to watch every match live followed by the Elemental Podium Ceremony!");
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
 
         if start_live {
             self.start_live_tournament();
@@ -1242,8 +2055,8 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.6 — Winter • Everest • Fenix • Avian • Aaizen (Avatar)")
-            .with_inner_size([1380.0, 780.0]),
+            .with_title("ElementaRL v0.7 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };
     eframe::run_native(

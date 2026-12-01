@@ -18,6 +18,25 @@ pub struct PolicyProbs {
     pub value: f32,
 }
 
+#[derive(Debug, Clone)]
+pub struct ForwardTrace {
+    pub obs: [f32; OBS_DIM],
+    pub h1: [f32; HIDDEN_1],
+    pub h2: [f32; HIDDEN_2],
+    pub probs: PolicyProbs,
+}
+
+impl Default for ForwardTrace {
+    fn default() -> Self {
+        Self {
+            obs: [0.0; OBS_DIM],
+            h1: [0.0; HIDDEN_1],
+            h2: [0.0; HIDDEN_2],
+            probs: PolicyProbs::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearLayer {
     pub in_dim: usize,
@@ -223,6 +242,25 @@ impl ActorCriticNet {
             cursor_angle: argmax(&cache.logits[5..17]),
             cursor_range: argmax(&cache.logits[17..19]),
             bend_mode: argmax(&cache.logits[19..25]),
+        }
+    }
+
+    pub fn forward_trace(&self, obs: &[f32; OBS_DIM]) -> ForwardTrace {
+        let cache = self.forward(obs);
+        let mut probs = PolicyProbs {
+            value: cache.value,
+            ..Default::default()
+        };
+        softmax_into(&cache.logits[0..3], &mut probs.move_probs);
+        softmax_into(&cache.logits[3..5], &mut probs.jump_probs);
+        softmax_into(&cache.logits[5..17], &mut probs.angle_probs);
+        softmax_into(&cache.logits[17..19], &mut probs.range_probs);
+        softmax_into(&cache.logits[19..25], &mut probs.mode_probs);
+        ForwardTrace {
+            obs: *obs,
+            h1: cache.h1,
+            h2: cache.h2,
+            probs,
         }
     }
 

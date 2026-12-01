@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.6.0</h1>
+<h1 align="center">ElementaRL v0.7.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,21 @@
 </p>
 
 ---
+
+## What's New in v0.7.0
+
+- **Truly "Sighted" Neural Networks (`84`-Dim Full Tactical Vision & `58,394`-Param CPU/GPU Policy)**:
+  - Upgraded the canonical opponent-right observation vector from `56` to **`84` floats** (`84 -> 192 -> 192 -> 25 + 1`, `58,394` weights synced across CPU Rayon and wgpu WGSL GPU compute shaders):
+    - **Opponent Tactics**: sees opponent's active physical orbiting shield density (`opp_orbit`), Avatar State, live bending cursor position `(dx, dy)` and Push/Pull cast direction (`-1 / 0 / +1`).
+    - **Own Elemental Matter**: tracks the centroid & velocity `(dx, dy, vx, vy)` of the agent's own active water/fire/air/shards so benders can magnetize, lift, freeze, and surf their own element deliberately.
+    - **Full Threat & Cover Perception**: nearest 2 `EarthBlock`s with full 2D velocity + ownership `(dx, dy, vx, vy, own)` (distinguishing cover vs incoming enemy boulders), nearest 3 hostile projectiles with element type + orbit-shield flag `(dx, dy, vx, vy, kind, is_shield)`, nearest active `AirVortex`, and 4 terrain/pit probes (`underfoot`, `+48px`, `+96px`, `-48px`).
+  - Legacy `v0.4–v0.6` (`56`-dim) checkpoints are automatically skipped so fresh `v0.7.0` brains train cleanly (`--fresh`).
+- **Modern Esports / AI-Lab GUI Redesign**:
+  - Sleek dark-slate theme (`#0C1018` canvas, `#161C2B` cards, `#28344C` borders, `#38BDF8` cyan accents) with segmented navigation pills and an arena HUD badge.
+  - Card-based right inspector with live **HP / Chi bars**, **Critic `V` value badge**, `SHIELD` / `AVATAR` status pills, element-colored top-action probability bars, sorted **League Elo Leaderboard** (`#1–#5`, HoF snapshots, Adaptive LR & KL telemetry), and gridlined reward sparkline.
+  - Upgraded **Tournament & Podium** view with hero banner, stepped 3-column podium, side-by-side Finals cards, and 2-column Group Stage match cards with `▶ Watch` live replay buttons.
+- **Updated Google Colab GPU Trainer (`notebooks/ElementaRL_Colab_Trainer.ipynb`)**:
+  - Updated for `v0.7.0` (`HORIZON = 1024`, `FRESH_START = True` for 84-dim models, automatic backup of `models/hof/` Hall-of-Fame snapshots).
 
 ## What's New in v0.6.0
 
@@ -65,14 +80,14 @@
 
 ## Architecture Summary
 
-- **Observation Space (`56` floats, canonical opponent-right frame)**: Self kinematics, HP, Chi, grounded/riding state, stuck-ice weight, shield & Avatar State timers, cliff distances, element one-hot, opponent relative pos/unit-aim/dist/vel/HP/Chi/state, local terrain/pit depth (underfoot/ahead/behind), local 2D gas wind vector, nearby Water/Fire/Earth counts, nearest 2 EarthBlocks, and nearest 2 hostile particles.
+- **Observation Space (`84` floats, canonical opponent-right frame)**: Self kinematics/HP/Chi/orbit-shield/Avatar State, opponent kinematics/orbit-shield/Avatar State/live bending cursor `(dx, dy, dir)`, 4 terrain/pit probes, local 2D gas wind, own elemental matter centroid `(dx, dy, vx, vy)` + nearby element counts, nearest 2 EarthBlocks `(dx, dy, vx, vy, own)`, nearest 3 hostile particles `(dx, dy, vx, vy, kind, is_shield)`, and nearest active AirVortex.
 - **Factored Multi-Discrete Action Space (`25` logits)**:
   - `Move` (`3`: Retreat / Idle / Advance)
   - `Jump` (`2`: No / Yes)
   - `Cursor Angle` (`12`: 360° in 30° increments)
   - `Cursor Range` (`2`: Near 64px / Far 170px)
   - `Bend Mode` (`6`: Rest + 5 element-specific push/pull/transform modes)
-- **Pure-Rust GPU PPO (`wgpu` / WGSL)**: Batched forward pass, clipped policy & value losses, approx KL, activation backprop, and parallel gradient reduction across all 53,018 weights.
+- **Pure-Rust GPU PPO (`wgpu` / WGSL)**: Batched forward pass, clipped policy & value losses, approx KL, activation backprop, and parallel gradient reduction across all 58,394 weights.
 
 ---
 
@@ -95,13 +110,13 @@ cargo build --release
 
 ```bash
 cargo run --release
-# Or load trained v0.4 checkpoints:
+# Or load trained v0.7 checkpoints:
 cargo run --release -- --load models/
 ```
 
 ### Accelerated Headless League Training (GPU / CPU — Auto-Resumes!)
 
-> **Note:** v0.4.0 upgrades the network architecture from `44 -> 128 -> 128` to `56 -> 192 -> 192`. Legacy v0.3.0 checkpoints are automatically detected and skipped so fresh v0.4.0 brains initialize cleanly (pass `--fresh` to overwrite old files).
+> **Note:** v0.7.0 upgrades the observation & network architecture from `56 -> 192 -> 192` to `84 -> 192 -> 192` (`58,394` weights). Legacy v0.4–v0.6 checkpoints are automatically detected and skipped so fresh v0.7.0 brains initialize cleanly (pass `--fresh` to overwrite old files).
 
 ```bash
 # Auto-detect GPU (Vulkan/Metal/DX12) with fallback to CPU:
