@@ -1,7 +1,7 @@
 #[cfg(feature = "gpu")]
 use crate::rl::gpu::GpuPpoEngine;
 use crate::rl::nn::{softmax_into, ActorCriticNet, AdamState, ACTION_HEADS, TOTAL_LOGITS};
-use crate::sim::{Action, OBS_DIM};
+use crate::sim::{Action, NET_IN};
 use rand::seq::SliceRandom;
 use rand::Rng;
 
@@ -38,7 +38,7 @@ impl Default for PpoConfig {
 
 #[derive(Debug, Clone)]
 pub struct Transition {
-    pub obs: [f32; OBS_DIM],
+    pub obs: [f32; NET_IN],
     pub action: Action,
     pub old_log_prob: f32,
     pub value: f32,

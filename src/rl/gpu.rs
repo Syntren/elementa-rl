@@ -1,11 +1,11 @@
 //! Pure-Rust GPU Compute Backend using `wgpu` (Vulkan / Metal / DX12).
 //! Executes batched PPO Actor-Critic forward pass, clipped surrogate loss + entropy gradients,
 //! activation backprop, and parallel weight gradient reduction directly on the GPU.
-//! Architecture: 84 -> 192 -> 192 -> 31 + 1 (59,552 parameters).
+//! Architecture: 100 (84 vision + 16 recurrent memory) -> 192 -> 192 -> 31 + 1 (62,624 parameters).
 
 use crate::rl::nn::{ActorCriticNet, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
 use crate::rl::ppo::{PpoConfig, Transition};
-use crate::sim::OBS_DIM;
+use crate::sim::NET_IN;
 use bytemuck::{Pod, Zeroable};
 
 /// Packed uniform parameters uploaded to WGSL compute shaders.
@@ -44,7 +44,7 @@ struct GpuSampleMeta {
 
 /// Flattened weight layout matching both CPU `ActorCriticNet` and GPU `weights` buffer.
 const W1_OFFSET: usize = 0;
-const W1_LEN: usize = HIDDEN_1 * OBS_DIM; // 16128
+const W1_LEN: usize = HIDDEN_1 * NET_IN; // 16128
 const B1_OFFSET: usize = W1_OFFSET + W1_LEN; // 16128
 const B1_LEN: usize = HIDDEN_1; // 192
 
@@ -66,7 +66,7 @@ const BC_LEN: usize = 1;
 pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 59552 floats (~238 KB)
 
 const _: () = assert!(
-    OBS_DIM == 84 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 31 && TOTAL_PARAMS == 59552
+    NET_IN == 100 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 31 && TOTAL_PARAMS == 62624
 );
 
 const WGSL_SHADER: &str = r#"
@@ -112,13 +112,13 @@ struct SampleMeta {
 @group(0) @binding(11) var<storage, read_write> grads_out: array<f32>;
 
 const W1_OFF: u32 = 0u;
-const B1_OFF: u32 = 16128u;
-const W2_OFF: u32 = 16320u;
-const B2_OFF: u32 = 53184u;
-const WA_OFF: u32 = 53376u;
-const BA_OFF: u32 = 59328u;
-const WC_OFF: u32 = 59359u;
-const BC_OFF: u32 = 59551u;
+const B1_OFF: u32 = 19200u;
+const W2_OFF: u32 = 19392u;
+const B2_OFF: u32 = 56256u;
+const WA_OFF: u32 = 56448u;
+const BA_OFF: u32 = 62400u;
+const WC_OFF: u32 = 62431u;
+const BC_OFF: u32 = 62623u;
 
 // Pass 1: Forward + PPO Clipped Loss + Value Clipping + Activation Backprop (1 thread per sample)
 @compute @workgroup_size(64)
@@ -128,7 +128,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let obs_base = s * 84u;
+    let obs_base = s * 100u;
     let h1_base = s * 192u;
     let h2_base = s * 192u;
     let lg_base = s * 31u;
@@ -136,8 +136,8 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Layer 1: h1 = tanh(W1 * obs + b1)
     for (var o: u32 = 0u; o < 192u; o = o + 1u) {
         var sum = weights[B1_OFF + o];
-        let row = W1_OFF + o * 84u;
-        for (var i: u32 = 0u; i < 84u; i = i + 1u) {
+        let row = W1_OFF + o * 100u;
+        for (var i: u32 = 0u; i < 100u; i = i + 1u) {
             sum = sum + weights[row + i] * obs_buf[obs_base + i];
         }
         h1_buf[h1_base + o] = tanh(sum);
@@ -281,7 +281,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= 59552u) {
+    if (p >= 62624u) {
         return;
     }
 
@@ -290,10 +290,10 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (p < B1_OFF) {
         // W1 [192 x 84]
-        let o = p / 84u;
-        let i = p % 84u;
+        let o = p / 100u;
+        let i = p % 100u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 84u + i];
+            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 100u + i];
         }
     } else if (p < W2_OFF) {
         // B1 [192]
@@ -492,7 +492,7 @@ impl GpuPpoEngine {
         let ro_stor = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
 
         let params_buf = mk_buf("params", std::mem::size_of::<PpoParams>(), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let obs_buf = mk_buf("obs", max_batch * OBS_DIM * 4, ro_stor);
+        let obs_buf = mk_buf("obs", max_batch * NET_IN * 4, ro_stor);
         let meta_buf = mk_buf("meta", max_batch * std::mem::size_of::<GpuSampleMeta>(), ro_stor);
         let weights_buf = mk_buf("weights", TOTAL_PARAMS * 4, ro_stor);
         let h1_buf = mk_buf("h1", max_batch * HIDDEN_1 * 4, rw_stor);
@@ -573,7 +573,7 @@ impl GpuPpoEngine {
             return (0.0, 0.0, 0.0, 0.0);
         }
 
-        let mut obs_flat = Vec::with_capacity(b * OBS_DIM);
+        let mut obs_flat = Vec::with_capacity(b * NET_IN);
         let mut metas = Vec::with_capacity(b);
         for &idx in &indices[..b] {
             let tr = &transitions[idx];
@@ -595,7 +595,7 @@ impl GpuPpoEngine {
         let weights_flat = pack_weights(net);
         let params = PpoParams {
             batch_size: b as u32,
-            obs_dim: OBS_DIM as u32,
+            obs_dim: NET_IN as u32,
             h1_dim: HIDDEN_1 as u32,
             h2_dim: HIDDEN_2 as u32,
             logits_dim: TOTAL_LOGITS as u32,

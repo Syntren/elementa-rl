@@ -1,18 +1,19 @@
 [package]
 name = "elementa-rl"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "Physical elemental bending Deep RL (PPO) simulation in pure Rust with cursor-magnetized matter, physical elemental shields, SPH fluid water, fire-jet flight, 240x135 metaball VFX, League PPO, and wgpu GPU compute shaders."
+description = "Physical elemental bending Deep RL (PPO) simulation in pure Rust with Recurrent Memory, Multi-Biome Maps, Weather, 2v2/FFA, Procedural Audio, SPH Fluid Water, Cohesive Air, League PPO, and wgpu GPU compute shaders."
 license = "MIT"
 readme = "README.md"
 keywords = ["reinforcement-learning", "ppo", "wgpu", "gpu", "physics", "sph"]
 categories = ["simulation", "science", "games"]
 
 [features]
-default = ["gui", "gpu"]
+default = ["gui", "gpu", "audio"]
 gui = ["dep:eframe", "dep:egui"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+audio = ["dep:rodio"]
 
 [dependencies]
 eframe = { version = "0.29", optional = true }
@@ -20,6 +21,7 @@ egui = { version = "0.29", optional = true }
 wgpu = { version = "22", optional = true }
 pollster = { version = "0.3", optional = true }
 bytemuck = { version = "1.16", features = ["derive"], optional = true }
+rodio = { version = "0.19", default-features = false, optional = true }
 rand = "0.8"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }

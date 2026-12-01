@@ -1,5 +1,5 @@
 use crate::sim::{
-    Arena, Bender, CursorDir, Element, ParticleKind, Vec2, BEDROCK_Y, BENDER_H, BENDER_W, FLOOR_Y, MAX_DIG_DEPTH,
+    Arena, BattleMode, Bender, CursorDir, Element, MapBiome, ParticleKind, Vec2, Weather, BEDROCK_Y, BENDER_H, BENDER_W, FLOOR_Y, MAX_DIG_DEPTH, STAGE_RIGHT,
     STAGE_LEFT, TERRAIN_COLS, TERRAIN_COL_W, WIND_CELL, WIND_COLS, WIND_ROWS, WORLD_H, WORLD_W,
 };
 use egui::{Color32, FontId, Painter, Pos2, Rect as EguiRect, Rounding, Shape, Stroke, Vec2 as EguiVec2};
@@ -487,10 +487,31 @@ pub fn draw_arena(
             painter.rect_filled(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.0, 4.0), Rounding::ZERO, Color32::from_rgb(76, 118, 146));
         }
 
-        // Lush grass + tufts on undisturbed surface
+        // Lush grass + Scorched (charred by Fire) / Frosted (iced by Water/Snow) overlay!
         if depth < 5.0 {
-            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), Rounding::ZERO, grass_hi);
+            let sc = arena.surface_scorch[col].clamp(0.0, 1.0);
+            let fr = arena.surface_frost[col].clamp(0.0, 1.0);
+            let g_col = if fr > 0.25 {
+                Color32::from_rgb(
+                    lerp_u8(grass_hi.r(), 210, fr),
+                    lerp_u8(grass_hi.g(), 242, fr),
+                    lerp_u8(grass_hi.b(), 255, fr),
+                )
+            } else if sc > 0.15 {
+                Color32::from_rgb(
+                    lerp_u8(grass_hi.r(), 46, sc),
+                    lerp_u8(grass_hi.g(), 32, sc),
+                    lerp_u8(grass_hi.b(), 28, sc),
+                )
+            } else {
+                grass_hi
+            };
+            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), Rounding::ZERO, g_col);
             painter.rect_filled(rect_s(x, top_y + 10.0, TERRAIN_COL_W + 0.6, 4.5), Rounding::ZERO, grass_lo);
+            if sc > 0.45 {
+                // Glowing ember flecks on charred earth
+                painter.rect_filled(rect_s(x + 12.0, top_y + 2.0, 6.0, 3.0), Rounding::ZERO, Color32::from_rgb(255, 118, 32));
+            }
             painter.rect_filled(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), Rounding::ZERO, grass_hi);
             painter.rect_filled(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), Rounding::ZERO, grass_hi);
             if col % 5 == 2 && time_of_day != TimeOfDay::Night {
@@ -510,6 +531,29 @@ pub fn draw_arena(
             painter.line_segment(
                 [to_s(Vec2::new(x + TERRAIN_COL_W, top_y)), to_s(Vec2::new(x + TERRAIN_COL_W, WORLD_H))],
                 Stroke::new(2.0_f32, Color32::from_rgb(30, 24, 22)),
+            );
+        }
+    }
+
+    // 3b. Air Temple Floating Stone Platforms
+    for plat in &arena.platforms {
+        let pr = rect_s(plat.x, plat.y, plat.w, plat.h);
+        painter.rect_filled(pr, Rounding::same(3.0), Color32::from_rgb(132, 144, 162));
+        painter.rect_filled(rect_s(plat.x, plat.y, plat.w, 5.0), Rounding::ZERO, Color32::from_rgb(232, 198, 102));
+        painter.rect_stroke(pr, Rounding::same(3.0), Stroke::new(2.0_f32, Color32::from_rgb(44, 52, 68)));
+    }
+
+    // 3c. Volcanic Crater Glowing Lava Sea at Bottom Ledges!
+    if arena.biome == MapBiome::VolcanicCrater {
+        let lava_y = FLOOR_Y + 105.0;
+        let pulse = (time_sec as f32 * 4.5).sin() * 0.5 + 0.5;
+        for (lx, lw) in [(0.0f32, STAGE_LEFT), (STAGE_RIGHT, WORLD_W - STAGE_RIGHT)] {
+            painter.rect_filled(rect_s(lx, lava_y, lw, WORLD_H - lava_y), Rounding::ZERO, Color32::from_rgb(205, 52, 16));
+            painter.rect_filled(rect_s(lx, lava_y, lw, 12.0), Rounding::ZERO, Color32::from_rgb(255, (150.0 + pulse * 65.0) as u8, 36));
+            painter.circle_filled(
+                to_s(Vec2::new(lx + lw * 0.5, lava_y)),
+                140.0 * scale,
+                Color32::from_rgba_unmultiplied(255, 108, 24, 34),
             );
         }
     }
@@ -575,13 +619,16 @@ pub fn draw_arena(
                 has_steam = true;
                 splat_field(&mut f_steam, p.pos, 19.0, 0.82);
             }
-            ParticleKind::EarthShard => {} // Drawn as crisp beveled pixel boulders below!
+            ParticleKind::EarthShard | ParticleKind::Mud => {} // Drawn as crisp boulders / mud blobs below!
         }
     }
 
-    // Splat 6-arm Air Vortex tentacles into the pixel-art Air grid!
+    // Splat 6-arm Air Vortex (or blazing FIRE TORNADO!) tentacles into the metaball grids!
     for v in &arena.vortices {
         has_air = true;
+        if v.on_fire {
+            has_fire = true;
+        }
         let spin = time_sec as f32 * if v.pull { -6.5 } else { 6.5 };
         for arm in 0..6 {
             let base_a = spin + arm as f32 * (std::f32::consts::TAU / 6.0);
@@ -590,7 +637,11 @@ pub fn draw_arena(
                 let a = base_a + frac * 1.15 * if v.pull { 1.0 } else { -1.0 };
                 let r = v.radius * frac;
                 let pt = v.pos + Vec2::new(a.cos() * r, a.sin() * r);
-                splat_field(&mut f_air, pt, 12.5, 0.80);
+                if v.on_fire {
+                    splat_field(&mut f_fire, pt, 18.0, 1.05);
+                } else {
+                    splat_field(&mut f_air, pt, 17.0, 0.85);
+                }
             }
         }
     }
@@ -734,6 +785,11 @@ pub fn draw_arena(
                 Rounding::ZERO,
                 s_hi,
             );
+        } else if p.kind == ParticleKind::Mud {
+            let r = p.radius * scale;
+            let c = to_s(p.pos);
+            painter.circle_filled(c, r * 1.15, Color32::from_rgb(92, 64, 38));
+            painter.circle_stroke(c, r * 1.15, Stroke::new(1.2_f32, Color32::from_rgb(52, 34, 20)));
         }
     }
 
@@ -834,18 +890,48 @@ pub fn draw_arena(
         );
     }
 
+    // 9b. Dynamic Weather Visual Overlay (Rain, Snow, Storm)
+    match arena.weather {
+        Weather::Rain | Weather::Storm => {
+            let count = if arena.weather == Weather::Storm { 95 } else { 55 };
+            let slant = if arena.weather == Weather::Storm { 14.0 } else { 5.0 };
+            for i in 0..count {
+                let rx = (i as f32 * 97.3 + time_sec as f32 * (260.0 + slant * 25.0)) % WORLD_W;
+                let ry = (i as f32 * 131.7 + time_sec as f32 * 820.0) % WORLD_H;
+                painter.line_segment(
+                    [to_s(Vec2::new(rx, ry)), to_s(Vec2::new(rx + slant, ry + 20.0))],
+                    Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(178, 216, 255, 115)),
+                );
+            }
+        }
+        Weather::Snow => {
+            for i in 0..65 {
+                let sx = (i as f32 * 113.1 + (time_sec as f32 * 45.0) + (time_sec as f32 * 2.0 + i as f32).sin() * 22.0).rem_euclid(WORLD_W);
+                let sy = (i as f32 * 89.7 + time_sec as f32 * 110.0) % WORLD_H;
+                painter.rect_filled(
+                    rect_s(sx, sy, 4.0, 4.0),
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(240, 248, 255, 195),
+                );
+            }
+        }
+        Weather::Clear => {}
+    }
+
     // 10. Top-Right HUD Overlay
-    let e0 = arena.benders[0].element;
-    let e1 = arena.benders[1].element;
     let hud_pos = Pos2::new(arena_rect.right() - 16.0, arena_rect.top() + 14.0);
-    let score_text = format!(
-        "{} vs {}   {} - {}   |   {:.1}h Training",
-        e0.bender_name(),
-        e1.bender_name(),
-        score_p1,
-        score_p2,
-        sim_hours
-    );
+    let score_text = match arena.battle_mode {
+        BattleMode::Team2v2 => format!("2v2 TEAM BATTLE  |  {}  |  {:.1}h", arena.biome.label(), sim_hours),
+        BattleMode::FreeForAll4 => format!("4-ELEMENT FREE-FOR-ALL  |  {}  |  {:.1}h", arena.biome.label(), sim_hours),
+        BattleMode::Duel1v1 => format!(
+            "{} vs {}   {} - {}   |   {:.1}h Training",
+            arena.benders[0].element.bender_name(),
+            arena.benders[1].element.bender_name(),
+            score_p1,
+            score_p2,
+            sim_hours
+        ),
+    };
     painter.text(
         Pos2::new(hud_pos.x + 1.5, hud_pos.y + 1.5),
         egui::Align2::RIGHT_TOP,
@@ -1154,6 +1240,15 @@ fn draw_bender(
         let h_ice = (b.stuck_ice * 4.5).min(BENDER_H * 0.7);
         painter.rect_filled(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), ice_col);
         painter.rect_stroke(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), Stroke::new(1.2_f32, Color32::from_rgb(225, 248, 255)));
+    }
+    if b.crystal_armor > 0.05 {
+        let cr = rect_s(x - 4.0, y - 4.0, BENDER_W + 8.0, BENDER_H + 8.0);
+        painter.rect_filled(cr, Rounding::same(3.0), Color32::from_rgba_unmultiplied(110, 236, 180, 48));
+        painter.rect_stroke(cr, Rounding::same(3.0), Stroke::new(2.2_f32, Color32::from_rgb(138, 255, 206)));
+    }
+    if b.stuck_mud > 0.3 {
+        let h_mud = (b.stuck_mud * 5.0).min(BENDER_H * 0.55);
+        painter.rect_filled(rect_s(x - 2.0, y + BENDER_H - h_mud, BENDER_W + 4.0, h_mud), Rounding::same(2.0), Color32::from_rgba_unmultiplied(92, 64, 38, 215));
     }
     if b.burn_timer > 0.05 {
         let flicker = (time_sec as f32 * 16.0).sin() * 0.5 + 0.5;

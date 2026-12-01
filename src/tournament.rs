@@ -47,10 +47,12 @@ fn play_series(pool: &BrainPool, ea: Element, eb: Element, first_to: u32) -> Ser
         let (e0, e1) = if swapped { (eb, ea) } else { (ea, eb) };
         let mut arena = Arena::new(e0, e1, false);
         loop {
-            let obs0 = arena.observe(0);
-            let obs1 = arena.observe(1);
-            let (ca0, _, _) = pool.net(e0).sample_action(&obs0, &mut rng);
-            let (ca1, _, _) = pool.net(e1).sample_action(&obs1, &mut rng);
+            let obs0 = arena.observe_with_memory(0);
+            let obs1 = arena.observe_with_memory(1);
+            let (ca0, _, _, nm0) = pool.net(e0).sample_action_mem(&obs0, &arena.benders[0].mem, &mut rng);
+            arena.benders[0].mem = nm0;
+            let (ca1, _, _, nm1) = pool.net(e1).sample_action_mem(&obs1, &arena.benders[1].mem, &mut rng);
+            arena.benders[1].mem = nm1;
             let act0 = arena.unmirror_action(0, ca0);
             let act1 = arena.unmirror_action(1, ca1);
             let out = arena.step_repeated([act0, act1]);

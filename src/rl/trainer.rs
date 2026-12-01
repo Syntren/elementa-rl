@@ -110,8 +110,8 @@ pub struct BrainPool {
     /// Rolling Hall-of-Fame historical snapshots (up to 6 per element) for League Self-Play.
     pub history_pool: [Vec<ActorCriticNet>; Element::COUNT],
     /// Pairwise win-rate tracking `matchup_wins[a][b]` for PFSP opponent prioritization.
-    matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
-    matchup_games: [[u64; Element::COUNT]; Element::COUNT],
+    pub matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
+    pub matchup_games: [[u64; Element::COUNT]; Element::COUNT],
     pub best_elo: [f32; Element::COUNT],
     pub adaptive_lr: f32,
     pub train_iters: u64,
@@ -305,8 +305,8 @@ impl BrainPool {
                 let mut traj1: Vec<Transition> = Vec::with_capacity(decision_steps);
 
                 for _ in 0..decision_steps {
-                    let obs0 = arena.observe(0);
-                    let obs1 = arena.observe(1);
+                    let obs0 = arena.observe_with_memory(0);
+                    let obs1 = arena.observe_with_memory(1);
 
                     let (can_act0, lp0, v0) = frozen_nets[e0.index()].sample_action(&obs0, &mut rng);
                     let world_act0 = arena.unmirror_action(0, can_act0);
@@ -413,12 +413,12 @@ impl BrainPool {
 
                 // Bootstrap remaining truncated trajectories cleanly!
                 if !traj0.is_empty() {
-                    let next_v0 = frozen_nets[e0.index()].forward(&arena.observe(0)).value;
+                    let next_v0 = frozen_nets[e0.index()].forward(&arena.observe_with_memory(0)).value;
                     finalize_trajectory_gae(&mut traj0, next_v0, gamma, lambda);
                     per_elem[e0.index()].append(&mut traj0);
                 }
                 if !traj1.is_empty() {
-                    let next_v1 = frozen_nets[e1.index()].forward(&arena.observe(1)).value;
+                    let next_v1 = frozen_nets[e1.index()].forward(&arena.observe_with_memory(1)).value;
                     finalize_trajectory_gae(&mut traj1, next_v1, gamma, lambda);
                     per_elem[e1.index()].append(&mut traj1);
                 }
@@ -603,8 +603,8 @@ impl BrainPool {
                 .map_err(|e| format!("Parse error {:?}: {}", path, e))?;
             let net = if saved.net.matches_current_arch() {
                 saved.net
-            } else if let Some(migrated) = saved.net.try_migrate_from_v07() {
-                eprintln!("[Auto-migrated {} from v0.7 (25 logits) -> v0.8 (31 logits)]", elem.display_title());
+            } else if let Some(migrated) = saved.net.try_migrate_legacy() {
+                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.9 (100-in Recurrent -> 31 logits)]", elem.display_title());
                 migrated
             } else {
                 skipped_legacy += 1;
@@ -618,7 +618,7 @@ impl BrainPool {
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.8.0); starting fresh v0.8.0 84->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.9.0); starting fresh v0.9.0 84->192->192 brains.",
                 skipped_legacy
             ));
         }
@@ -634,7 +634,7 @@ impl BrainPool {
                         if let Ok(net) = serde_json::from_str::<ActorCriticNet>(&text) {
                             if net.matches_current_arch() {
                                 self.history_pool[idx].push(net);
-                            } else if let Some(migrated) = net.try_migrate_from_v07() {
+                            } else if let Some(migrated) = net.try_migrate_legacy() {
                                 self.history_pool[idx].push(migrated);
                             }
                         }

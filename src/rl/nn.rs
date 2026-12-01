@@ -1,4 +1,4 @@
-use crate::sim::{Action, OBS_DIM};
+use crate::sim::{Action, MEM_DIM, NET_IN, OBS_DIM};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ pub struct PolicyProbs {
 
 #[derive(Debug, Clone)]
 pub struct ForwardTrace {
-    pub obs: [f32; OBS_DIM],
+    pub obs: [f32; NET_IN],
     pub h1: [f32; HIDDEN_1],
     pub h2: [f32; HIDDEN_2],
     pub probs: PolicyProbs,
@@ -30,7 +30,7 @@ pub struct ForwardTrace {
 impl Default for ForwardTrace {
     fn default() -> Self {
         Self {
-            obs: [0.0; OBS_DIM],
+            obs: [0.0; NET_IN],
             h1: [0.0; HIDDEN_1],
             h2: [0.0; HIDDEN_2],
             probs: PolicyProbs::default(),
@@ -149,7 +149,7 @@ pub struct ForwardCache {
 impl ActorCriticNet {
     pub fn new(rng: &mut impl Rng) -> Self {
         Self {
-            fc1: LinearLayer::new_xavier(OBS_DIM, HIDDEN_1, 1.414, rng),
+            fc1: LinearLayer::new_xavier(NET_IN, HIDDEN_1, 1.414, rng),
             fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, rng),
             actor: LinearLayer::new_xavier(HIDDEN_2, TOTAL_LOGITS, 0.05, rng),
             critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, rng),
@@ -157,7 +157,7 @@ impl ActorCriticNet {
     }
 
     pub fn matches_current_arch(&self) -> bool {
-        self.fc1.in_dim == OBS_DIM
+        self.fc1.in_dim == NET_IN
             && self.fc1.out_dim == HIDDEN_1
             && self.fc2.in_dim == HIDDEN_1
             && self.fc2.out_dim == HIDDEN_2
@@ -168,75 +168,113 @@ impl ActorCriticNet {
     }
 
 
-    /// Losslessly migrates a trained v0.7.0 brain (`84 -> 192 -> 192 -> 25 + 1`) into
-    /// v0.8.0 (`84 -> 192 -> 192 -> 31 + 1`), preserving fc1, fc2, critic, and all existing
-    /// action heads while initializing the new cursor_power & mode-6 outputs neutrally!
-    pub fn try_migrate_from_v07(&self) -> Option<Self> {
+    /// Losslessly migrates trained v0.7 (`84->192->192->25`) OR v0.8 (`84->192->192->31`)
+    /// checkpoints into v0.9 (`100 [84 obs + 16 recurrent mem] -> 192 -> 192 -> 31 + 1`)!
+    pub fn try_migrate_legacy(&self) -> Option<Self> {
         if self.fc1.in_dim != OBS_DIM
             || self.fc1.out_dim != HIDDEN_1
             || self.fc2.in_dim != HIDDEN_1
             || self.fc2.out_dim != HIDDEN_2
             || self.actor.in_dim != HIDDEN_2
-            || self.actor.out_dim != 25
+            || (self.actor.out_dim != 25 && self.actor.out_dim != TOTAL_LOGITS)
             || self.critic.in_dim != HIDDEN_2
             || self.critic.out_dim != 1
         {
             return None;
         }
         let mut rng = rand::thread_rng();
-        let mut new_w = vec![0.0f32; TOTAL_LOGITS * HIDDEN_2];
-        let mut new_b = vec![0.0f32; TOTAL_LOGITS];
 
-        let copy_row = |old_row: usize, new_row: usize, dst_w: &mut [f32], dst_b: &mut [f32]| {
-            let src_off = old_row * HIDDEN_2;
-            let dst_off = new_row * HIDDEN_2;
-            dst_w[dst_off..dst_off + HIDDEN_2].copy_from_slice(&self.actor.w[src_off..src_off + HIDDEN_2]);
-            dst_b[new_row] = self.actor.b[old_row];
+        // Expand fc1 from 84 -> 100 columns (copy 0..84 verbatim, small neutral init for 16 recurrent memory cols)
+        let mut new_fc1_w = vec![0.0f32; HIDDEN_1 * NET_IN];
+        for o in 0..HIDDEN_1 {
+            let src_off = o * OBS_DIM;
+            let dst_off = o * NET_IN;
+            new_fc1_w[dst_off..dst_off + OBS_DIM].copy_from_slice(&self.fc1.w[src_off..src_off + OBS_DIM]);
+            for m in 0..MEM_DIM {
+                new_fc1_w[dst_off + OBS_DIM + m] = rng.gen_range(-0.015..0.015);
+            }
+        }
+        let new_fc1 = LinearLayer {
+            in_dim: NET_IN,
+            out_dim: HIDDEN_1,
+            w: new_fc1_w,
+            b: self.fc1.b.clone(),
         };
 
-        // Move(0..3), Jump(3..5), CursorAngle(5..17) -> identical
-        for r in 0..17 {
-            copy_row(r, r, &mut new_w, &mut new_b);
-        }
-        // CursorRange: old Near(17) -> VeryNear(17) & Close(18); old Far(18) -> Mid(19) & Far(20)
-        copy_row(17, 17, &mut new_w, &mut new_b);
-        copy_row(17, 18, &mut new_w, &mut new_b);
-        copy_row(18, 19, &mut new_w, &mut new_b);
-        copy_row(18, 20, &mut new_w, &mut new_b);
-
-        // New CursorPower(21..24): small neutral init so PPO explores smoothly
-        for r in 21..24 {
-            let off = r * HIDDEN_2;
-            for i in 0..HIDDEN_2 {
-                new_w[off + i] = rng.gen_range(-0.015..0.015);
+        let new_actor = if self.actor.out_dim == TOTAL_LOGITS {
+            self.actor.clone()
+        } else {
+            let mut new_w = vec![0.0f32; TOTAL_LOGITS * HIDDEN_2];
+            let mut new_b = vec![0.0f32; TOTAL_LOGITS];
+            let copy_row = |old_row: usize, new_row: usize, dst_w: &mut [f32], dst_b: &mut [f32]| {
+                let src_off = old_row * HIDDEN_2;
+                let dst_off = new_row * HIDDEN_2;
+                dst_w[dst_off..dst_off + HIDDEN_2].copy_from_slice(&self.actor.w[src_off..src_off + HIDDEN_2]);
+                dst_b[new_row] = self.actor.b[old_row];
+            };
+            for r in 0..17 { copy_row(r, r, &mut new_w, &mut new_b); }
+            copy_row(17, 17, &mut new_w, &mut new_b);
+            copy_row(17, 18, &mut new_w, &mut new_b);
+            copy_row(18, 19, &mut new_w, &mut new_b);
+            copy_row(18, 20, &mut new_w, &mut new_b);
+            for r in 21..24 {
+                let off = r * HIDDEN_2;
+                for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
             }
-            new_b[r] = 0.0;
-        }
-
-        // BendMode(0..6): old 19..25 -> new 24..30
-        for m in 0..6 {
-            copy_row(19 + m, 24 + m, &mut new_w, &mut new_b);
-        }
-        // New BendMode 6 (30: Continuous Jet / Combustion): small neutral init
-        {
+            for m in 0..6 { copy_row(19 + m, 24 + m, &mut new_w, &mut new_b); }
             let off = 30 * HIDDEN_2;
-            for i in 0..HIDDEN_2 {
-                new_w[off + i] = rng.gen_range(-0.015..0.015);
-            }
-            new_b[30] = 0.0;
-        }
+            for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
+            LinearLayer { in_dim: HIDDEN_2, out_dim: TOTAL_LOGITS, w: new_w, b: new_b }
+        };
 
         Some(Self {
-            fc1: self.fc1.clone(),
+            fc1: new_fc1,
             fc2: self.fc2.clone(),
-            actor: LinearLayer {
-                in_dim: HIDDEN_2,
-                out_dim: TOTAL_LOGITS,
-                w: new_w,
-                b: new_b,
-            },
+            actor: new_actor,
             critic: self.critic.clone(),
         })
+    }
+
+    /// GRU-style gated recurrent memory update from hidden layer 2 (`h2`)!
+    #[inline]
+    pub fn update_memory(prev_mem: &[f32; MEM_DIM], h2: &[f32; HIDDEN_2]) -> [f32; MEM_DIM] {
+        let mut next = [0.0f32; MEM_DIM];
+        for m in 0..MEM_DIM {
+            let cand = h2[m];
+            let gate = 1.0 / (1.0 + (-h2[MEM_DIM + m]).exp()); // sigmoid update gate in (0, 1)
+            next[m] = (gate * prev_mem[m] + (1.0 - gate) * cand).clamp(-1.0, 1.0);
+        }
+        next
+    }
+
+    /// Sample action AND return updated 16-dim gated recurrent memory state!
+    pub fn sample_action_mem(
+        &self,
+        obs: &[f32; NET_IN],
+        prev_mem: &[f32; MEM_DIM],
+        rng: &mut impl Rng,
+    ) -> (Action, f32, f32, [f32; MEM_DIM]) {
+        let cache = self.forward(obs);
+        let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
+        let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
+        let (ang, lp2) = sample_categorical(&cache.logits[5..17], rng);
+        let (rng_i, lp3) = sample_categorical(&cache.logits[17..21], rng);
+        let (pwr_i, lp4) = sample_categorical(&cache.logits[21..24], rng);
+        let (mode, lp5) = sample_categorical(&cache.logits[24..31], rng);
+        let next_mem = Self::update_memory(prev_mem, &cache.h2);
+        (
+            Action {
+                move_dir: m,
+                jump: j,
+                cursor_angle: ang,
+                cursor_range: rng_i,
+                cursor_power: pwr_i,
+                bend_mode: mode,
+            },
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5,
+            cache.value,
+            next_mem,
+        )
     }
 
     pub fn new_grads(&self) -> NetGrads {
@@ -258,7 +296,7 @@ impl ActorCriticNet {
         }
     }
 
-    pub fn forward(&self, obs: &[f32; OBS_DIM]) -> ForwardCache {
+    pub fn forward(&self, obs: &[f32; NET_IN]) -> ForwardCache {
         let mut h1 = [0.0f32; HIDDEN_1];
         self.fc1.forward(obs, &mut h1);
         for v in &mut h1 {
@@ -285,7 +323,7 @@ impl ActorCriticNet {
         }
     }
 
-    pub fn sample_action(&self, obs: &[f32; OBS_DIM], rng: &mut impl Rng) -> (Action, f32, f32) {
+    pub fn sample_action(&self, obs: &[f32; NET_IN], rng: &mut impl Rng) -> (Action, f32, f32) {
         let cache = self.forward(obs);
         let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
         let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
@@ -309,7 +347,7 @@ impl ActorCriticNet {
     }
 
     /// Low-temperature / greedy action selection for crisp tournament play.
-    pub fn greedy_action(&self, obs: &[f32; OBS_DIM]) -> Action {
+    pub fn greedy_action(&self, obs: &[f32; NET_IN]) -> Action {
         let cache = self.forward(obs);
         Action {
             move_dir: argmax(&cache.logits[0..3]),
@@ -321,7 +359,7 @@ impl ActorCriticNet {
         }
     }
 
-    pub fn forward_trace(&self, obs: &[f32; OBS_DIM]) -> ForwardTrace {
+    pub fn forward_trace(&self, obs: &[f32; NET_IN]) -> ForwardTrace {
         let cache = self.forward(obs);
         let mut probs = PolicyProbs {
             value: cache.value,
@@ -341,7 +379,7 @@ impl ActorCriticNet {
         }
     }
 
-    pub fn action_probs(&self, obs: &[f32; OBS_DIM]) -> PolicyProbs {
+    pub fn action_probs(&self, obs: &[f32; NET_IN]) -> PolicyProbs {
         let cache = self.forward(obs);
         let mut p = PolicyProbs {
             value: cache.value,
@@ -358,7 +396,7 @@ impl ActorCriticNet {
 
     pub fn backward(
         &self,
-        obs: &[f32; OBS_DIM],
+        obs: &[f32; NET_IN],
         cache: &ForwardCache,
         d_logits: &[f32; TOTAL_LOGITS],
         d_value: f32,
@@ -404,8 +442,8 @@ impl ActorCriticNet {
         for o in 0..HIDDEN_1 {
             let g = dh1[o];
             grads.fc1.db[o] += g;
-            let row_start = o * OBS_DIM;
-            for i in 0..OBS_DIM {
+            let row_start = o * NET_IN;
+            for i in 0..NET_IN {
                 grads.fc1.dw[row_start + i] += g * obs[i];
             }
         }

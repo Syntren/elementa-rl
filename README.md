@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.8.0</h1>
+<h1 align="center">ElementaRL v0.9.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,22 @@
 </p>
 
 ---
+
+## What's New in v0.9.0
+
+- **16-Dim Gated Recurrent Memory (`100 → 192 → 192 → 31 + 1`, `62,624` params on CPU + GPU WGSL)**:
+  - Every bender now carries a GRU-style gated 16-dim recurrent memory state fed back into `fc1` so agents remember recent trajectories, thrown boulders, and traps across ticks — with **automatic lossless migration** from `v0.7` and `v0.8` checkpoints!
+- **4 Multi-Biome Maps & 4 Dynamic Weather Presets**:
+  - **Mountain Island** (indestructible basalt bedrock), **Lake Valley** (carved central SPH water basin), **Volcanic Crater** (glowing lava sea under ledges), and **Air Temple** (multi-level floating sky platforms).
+  - **Clear / Rain / Snow / Storm** weather affecting real arena physics (rain spawns water & douses fire, snow frosts ground, storm injects wind gusts).
+- **2v2 Team Battle & 4-Element Free-For-All (`1v1 | 2v2 | FFA 4`)**:
+  - Switch battle modes live in the GUI on the expanded `1920 × 1080` arena!
+- **Deep Elemental Combos & Balance**:
+  - **Blue Fire Shield** (Fenix `Mode 2` near + Overdrive power — stronger than Orange Fire Shield, blocks EarthBlocks with 1 particle!).
+  - **Weaker Small `EarthShard`s** (rebalanced to tactical chip/cover/mud ingredients) + **Crystal / Metal Armor** (`Everest Mode 3` near + Overdrive: `-35%` dmg, `-40%` knockback).
+  - **Mud (`Water + EarthShard`)** sticky slow, **Fire Tornado (`Fire + AirVortex`)**, **Lightning Redirection (Parry)** for Fire & Avatar, and **Scorched Grass / Frosted Ground**.
+- **5×5 Matchup Win-Rate Heatmap & Procedural Pure-Rust Audio (`rodio`)**:
+  - Live color-coded 5×5 matchup matrix in the sidebar + zero-asset synthesized elemental sound effects (`SFX: ON / OFF`).
 
 ## What's New in v0.8.0
 

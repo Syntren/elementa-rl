@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 /// 56-dim canonical observation vector (always mirrored so opponent is in +X direction!).
 pub const OBS_DIM: usize = 84;
+pub const MEM_DIM: usize = 16;
+pub const NET_IN: usize = OBS_DIM + MEM_DIM;
 
 fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> {
     if x < STAGE_LEFT || x > STAGE_RIGHT {
@@ -67,6 +69,87 @@ pub enum CursorDir {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapBiome {
+    MountainIsland,
+    LakeValley,
+    VolcanicCrater,
+    AirTemple,
+}
+
+impl MapBiome {
+    pub const ALL: [MapBiome; 4] = [
+        MapBiome::MountainIsland,
+        MapBiome::LakeValley,
+        MapBiome::VolcanicCrater,
+        MapBiome::AirTemple,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            MapBiome::MountainIsland => "Mountain",
+            MapBiome::LakeValley => "Lake Valley",
+            MapBiome::VolcanicCrater => "Volcano",
+            MapBiome::AirTemple => "Air Temple",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Weather {
+    Clear,
+    Rain,
+    Snow,
+    Storm,
+}
+
+impl Weather {
+    pub const ALL: [Weather; 4] = [Weather::Clear, Weather::Rain, Weather::Snow, Weather::Storm];
+    pub fn label(self) -> &'static str {
+        match self {
+            Weather::Clear => "Clear",
+            Weather::Rain => "Rain",
+            Weather::Snow => "Snow",
+            Weather::Storm => "Storm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattleMode {
+    Duel1v1,
+    Team2v2,
+    FreeForAll4,
+}
+
+impl BattleMode {
+    pub const ALL: [BattleMode; 3] = [BattleMode::Duel1v1, BattleMode::Team2v2, BattleMode::FreeForAll4];
+    pub fn label(self) -> &'static str {
+        match self {
+            BattleMode::Duel1v1 => "1v1",
+            BattleMode::Team2v2 => "2v2",
+            BattleMode::FreeForAll4 => "FFA 4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SfxEvent {
+    Fire,
+    Water,
+    Earth,
+    Air,
+    Lightning,
+    Explosion,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StaticPlatform {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParticleKind {
     Water,
     Ice,
@@ -75,6 +158,7 @@ pub enum ParticleKind {
     AirWave,
     EarthShard,
     Steam,
+    Mud,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +197,7 @@ impl ElemParticle {
             ParticleKind::AirWave => 20.0,
             ParticleKind::EarthShard => 25.0,
             ParticleKind::Steam => 125.0,
+            ParticleKind::Mud => 18.0,
         };
         Self {
             owner,
@@ -165,6 +250,7 @@ pub struct AirVortex {
     pub pull: bool,
     pub radius: f32,
     pub ttl: f32,
+    pub on_fire: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +276,7 @@ pub struct VfxSpark {
 #[derive(Debug, Clone)]
 pub struct Bender {
     pub element: Element,
+    pub team: usize,
     pub pos: Vec2,
     pub vel: Vec2,
     pub hp: f32,
@@ -204,6 +291,9 @@ pub struct Bender {
     pub stuck_ice: f32,
     pub burn_timer: f32,
     pub on_ice: bool,
+    pub stuck_mud: f32,
+    pub crystal_armor: f32,
+    pub mem: [f32; MEM_DIM],
     /// Derived >0 when bender has >=3 active physical orbiting shield particles (no fake invincibility!)
     pub shield_timer: f32,
     pub avatar_state: f32,
@@ -221,6 +311,7 @@ impl Bender {
         let max_hp = element.max_hp();
         Self {
             element,
+            team: 0,
             pos,
             vel: Vec2::ZERO,
             hp: max_hp,
@@ -235,6 +326,9 @@ impl Bender {
             stuck_ice: 0.0,
             burn_timer: 0.0,
             on_ice: false,
+            stuck_mud: 0.0,
+            crystal_armor: 0.0,
+            mem: [0.0; MEM_DIM],
             shield_timer: 0.0,
             avatar_state: 0.0,
             avatar_used: false,
@@ -380,8 +474,14 @@ impl Default for WindField {
 
 #[derive(Debug, Clone)]
 pub struct Arena {
-    pub benders: [Bender; 2],
+    pub benders: Vec<Bender>,
     pub terrain_depth: [f32; TERRAIN_COLS],
+    pub surface_scorch: [f32; TERRAIN_COLS],
+    pub surface_frost: [f32; TERRAIN_COLS],
+    pub biome: MapBiome,
+    pub weather: Weather,
+    pub battle_mode: BattleMode,
+    pub platforms: Vec<StaticPlatform>,
     pub wind: WindField,
     pub particles: Vec<ElemParticle>,
     pub blocks: Vec<EarthBlock>,
@@ -389,6 +489,7 @@ pub struct Arena {
     pub vortices: Vec<AirVortex>,
     pub floating_texts: Vec<FloatingText>,
     pub vfx: Vec<VfxSpark>,
+    pub sfx_events: Vec<SfxEvent>,
     pub screen_shake: f32,
     pub step_count: u32,
     pub visual_fx: bool,
@@ -396,12 +497,15 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(e0: Element, e1: Element, visual_fx: bool) -> Self {
-        Self {
-            benders: [
-                Bender::new(e0, Vec2::new(STAGE_LEFT + 150.0, FLOOR_Y - BENDER_H * 0.5), 1.0),
-                Bender::new(e1, Vec2::new(STAGE_RIGHT - 150.0, FLOOR_Y - BENDER_H * 0.5), -1.0),
-            ],
+        let mut a = Self {
+            benders: Vec::with_capacity(4),
             terrain_depth: [0.0; TERRAIN_COLS],
+            surface_scorch: [0.0; TERRAIN_COLS],
+            surface_frost: [0.0; TERRAIN_COLS],
+            biome: MapBiome::MountainIsland,
+            weather: Weather::Clear,
+            battle_mode: BattleMode::Duel1v1,
+            platforms: Vec::new(),
             wind: WindField::new(),
             particles: Vec::with_capacity(MAX_PARTICLES),
             blocks: Vec::with_capacity(MAX_EARTH_BLOCKS),
@@ -409,16 +513,62 @@ impl Arena {
             vortices: Vec::with_capacity(4),
             floating_texts: Vec::with_capacity(32),
             vfx: Vec::with_capacity(if visual_fx { MAX_VFX_SPARKS } else { 0 }),
+            sfx_events: Vec::with_capacity(16),
             screen_shake: 0.0,
             step_count: 0,
             visual_fx,
+        };
+        a.reset(e0, e1);
+        a
+    }
+
+    pub fn setup_biome(&mut self) {
+        self.terrain_depth = [0.0; TERRAIN_COLS];
+        self.surface_scorch = [0.0; TERRAIN_COLS];
+        self.surface_frost = [0.0; TERRAIN_COLS];
+        self.platforms.clear();
+
+        match self.biome {
+            MapBiome::MountainIsland => {}
+            MapBiome::LakeValley => {
+                // Carved central lake basin pre-filled with real SPH water!
+                for col in 13..26 {
+                    let dist_c = ((col as f32) - 19.0).abs();
+                    self.terrain_depth[col] = (70.0 - dist_c * 6.5).clamp(24.0, 70.0);
+                }
+                for i in 0..34 {
+                    let x = STAGE_LEFT + (14.0 + (i as f32) * 0.34) * TERRAIN_COL_W;
+                    let y = FLOOR_Y + 26.0 + ((i % 3) as f32) * 10.0;
+                    self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(x, y), Vec2::ZERO, 8.2, 40.0));
+                }
+            }
+            MapBiome::VolcanicCrater => {
+                // Scorched volcanic rim + magma glow at bottom ledges
+                for col in 0..TERRAIN_COLS {
+                    if col < 4 || col >= TERRAIN_COLS - 4 {
+                        self.terrain_depth[col] = 28.0;
+                        self.surface_scorch[col] = 0.9;
+                    } else if (16..23).contains(&col) {
+                        self.surface_scorch[col] = 0.55;
+                    }
+                }
+            }
+            MapBiome::AirTemple => {
+                // Floating stone sky platforms at multiple heights for vertical bending!
+                self.platforms.push(StaticPlatform { x: 420.0, y: 650.0, w: 230.0, h: 20.0 });
+                self.platforms.push(StaticPlatform { x: 1270.0, y: 650.0, w: 230.0, h: 20.0 });
+                self.platforms.push(StaticPlatform { x: 830.0, y: 510.0, w: 260.0, h: 22.0 });
+            }
         }
     }
 
     pub fn reset(&mut self, e0: Element, e1: Element) {
-        self.benders[0] = Bender::new(e0, Vec2::new(STAGE_LEFT + 150.0, FLOOR_Y - BENDER_H * 0.5), 1.0);
-        self.benders[1] = Bender::new(e1, Vec2::new(STAGE_RIGHT - 150.0, FLOOR_Y - BENDER_H * 0.5), -1.0);
-        self.terrain_depth = [0.0; TERRAIN_COLS];
+        self.battle_mode = BattleMode::Duel1v1;
+        let mut b0 = Bender::new(e0, Vec2::new(560.0, FLOOR_Y - BENDER_H * 0.5), 1.0);
+        let mut b1 = Bender::new(e1, Vec2::new(1360.0, FLOOR_Y - BENDER_H * 0.5), -1.0);
+        b0.team = 0;
+        b1.team = 1;
+        self.benders = vec![b0, b1];
         self.wind.clear();
         self.particles.clear();
         self.blocks.clear();
@@ -426,8 +576,65 @@ impl Arena {
         self.vortices.clear();
         self.floating_texts.clear();
         self.vfx.clear();
+        self.sfx_events.clear();
         self.screen_shake = 0.0;
         self.step_count = 0;
+        self.setup_biome();
+    }
+
+    /// Reset arena for 2v2 Team Battle or 4-Element Free-For-All!
+    pub fn reset_multi(&mut self, mode: BattleMode, elems: [Element; 4]) {
+        self.battle_mode = mode;
+        let xs = [380.0f32, 740.0, 1180.0, 1540.0];
+        let teams = match mode {
+            BattleMode::Team2v2 => [0usize, 0, 1, 1],
+            _ => [0usize, 1, 2, 3],
+        };
+        self.benders.clear();
+        for i in 0..4 {
+            let mut b = Bender::new(elems[i], Vec2::new(xs[i], FLOOR_Y - BENDER_H * 0.5), if i < 2 { 1.0 } else { -1.0 });
+            b.team = teams[i];
+            self.benders.push(b);
+        }
+        self.wind.clear();
+        self.particles.clear();
+        self.blocks.clear();
+        self.bolts.clear();
+        self.vortices.clear();
+        self.floating_texts.clear();
+        self.vfx.clear();
+        self.sfx_events.clear();
+        self.screen_shake = 0.0;
+        self.step_count = 0;
+        self.setup_biome();
+    }
+
+    #[inline]
+    pub fn push_sfx(&mut self, ev: SfxEvent) {
+        if self.visual_fx && self.sfx_events.len() < 12 {
+            self.sfx_events.push(ev);
+        }
+    }
+
+    #[inline]
+    pub fn nearest_enemy(&self, idx: usize) -> usize {
+        if self.benders.len() == 2 {
+            return 1 - idx;
+        }
+        let my_team = self.benders[idx].team;
+        let my_pos = self.benders[idx].pos;
+        let mut best = (idx + 1) % self.benders.len();
+        let mut best_d2 = f32::INFINITY;
+        for (j, b) in self.benders.iter().enumerate() {
+            if j != idx && b.team != my_team && b.is_alive() {
+                let d2 = (b.pos - my_pos).len_sq();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best = j;
+                }
+            }
+        }
+        best
     }
 
     #[inline]
@@ -437,7 +644,8 @@ impl Arena {
 
     #[inline]
     pub fn should_mirror(&self, agent_idx: usize) -> bool {
-        self.benders[1 - agent_idx].pos.x < self.benders[agent_idx].pos.x
+        let opp = self.nearest_enemy(agent_idx);
+        self.benders[opp].pos.x < self.benders[agent_idx].pos.x
     }
 
     #[inline]
@@ -455,7 +663,7 @@ impl Arena {
     /// type & orbit-shield flag), nearest AirVortex, and 4 terrain/pit depth probes!
     pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
         let me = &self.benders[agent_idx];
-        let opp = &self.benders[1 - agent_idx];
+        let opp = &self.benders[self.nearest_enemy(agent_idx)];
         let mirror = self.should_mirror(agent_idx);
         let sx = if mirror { -1.0f32 } else { 1.0f32 };
 
@@ -616,6 +824,7 @@ impl Arena {
                     ParticleKind::Fire => 0.6,
                     ParticleKind::BlueFire => 1.0,
                     ParticleKind::Steam => 0.0,
+                    ParticleKind::Mud => -0.4,
                 };
                 obs[k + 5] = if p.shield_orbit > 0.0 { 1.0 } else { 0.0 };
             }
@@ -644,6 +853,15 @@ impl Arena {
         obs
     }
 
+    /// Full 100-dim input `[84 tactical vision | 16 gated recurrent memory]` for v0.9 networks!
+    pub fn observe_with_memory(&self, agent_idx: usize) -> [f32; NET_IN] {
+        let base = self.observe(agent_idx);
+        let mut full = [0.0f32; NET_IN];
+        full[..OBS_DIM].copy_from_slice(&base);
+        full[OBS_DIM..].copy_from_slice(&self.benders[agent_idx].mem);
+        full
+    }
+
     pub fn step_repeated(&mut self, actions: [Action; 2]) -> StepOutcome {
         let mut total_rewards = [0.0f32; 2];
         let mut final_out = StepOutcome {
@@ -666,7 +884,7 @@ impl Arena {
 
     pub fn scripted_bot_action(&self, idx: usize, rng: &mut impl Rng) -> Action {
         let me = &self.benders[idx];
-        let opp = &self.benders[1 - idx];
+        let opp = &self.benders[self.nearest_enemy(idx)];
         let delta = opp.pos - me.pos;
         let dist = delta.len().max(1.0);
 
@@ -756,12 +974,26 @@ impl Arena {
     }
 
     pub fn step(&mut self, actions: [Action; 2]) -> StepOutcome {
+        self.step_multi(&actions)
+    }
+
+    pub fn step_multi(&mut self, actions: &[Action]) -> StepOutcome {
         self.step_count += 1;
         self.screen_shake = (self.screen_shake - 22.0 * DT).max(0.0);
         let mut rewards = [-0.0008f32, -0.0008f32];
+        let nb = self.benders.len();
+
+        // Decay scorched grass & frosted ground gradually
+        for col in 0..TERRAIN_COLS {
+            self.surface_scorch[col] = (self.surface_scorch[col] - 0.045 * DT).max(0.0);
+            self.surface_frost[col] = (self.surface_frost[col] - 0.030 * DT).max(0.0);
+        }
+
+        // Dynamic Weather effects (Rain drops, Snow frost, Storm wind gusts!)
+        self.update_weather();
 
         // Update derived physical shield indicator from actual orbiting shield particles!
-        for i in 0..2 {
+        for i in 0..nb {
             let orbit_cnt = self
                 .particles
                 .iter()
@@ -771,14 +1003,20 @@ impl Arena {
         }
 
         // 1. Bender movement, Avatar State, chi regen, cursor update, and bending execution
-        for i in 0..2 {
-            let act = actions[i];
-            let opp_pos = self.benders[1 - i].pos;
+        for i in 0..nb {
+            if !self.benders[i].is_alive() {
+                continue;
+            }
+            let act = actions.get(i).copied().unwrap_or_default();
+            let opp_idx = self.nearest_enemy(i);
+            let opp_pos = self.benders[opp_idx].pos;
 
             {
                 let b = &mut self.benders[i];
                 b.hit_cooldown = (b.hit_cooldown - DT).max(0.0);
                 b.stuck_ice = (b.stuck_ice - 0.55 * DT).max(0.0);
+                b.stuck_mud = (b.stuck_mud - 0.45 * DT).max(0.0);
+                b.crystal_armor = (b.crystal_armor - DT).max(0.0);
                 if b.burn_timer > 0.0 {
                     b.burn_timer = (b.burn_timer - DT).max(0.0);
                     b.hp = (b.hp - 3.2 * DT).max(0.0);
@@ -812,7 +1050,7 @@ impl Arena {
                     b.facing = if opp_pos.x >= b.pos.x { 1.0 } else { -1.0 };
                 }
 
-                let weight_slow = (1.0 - b.stuck_ice * 0.085).clamp(0.35, 1.0);
+                let weight_slow = (1.0 - b.stuck_ice * 0.085 - b.stuck_mud * 0.14).clamp(0.28, 1.0);
                 let speed = b.element.move_speed() * weight_slow;
                 let target_vx = match act.move_dir {
                     0 => -speed,
@@ -837,11 +1075,11 @@ impl Arena {
                 let to_opp = (opp_pos - my_pos).normalized();
                 let aim_dir = angle_index_to_dir(act.cursor_angle);
                 if to_opp.dot(aim_dir) > 0.65 && (opp_pos - my_pos).len() < 620.0 {
-                    rewards[i] += 0.0025;
+                    if i < 2 { rewards[i] += 0.0025; }
                 }
 
                 let extra_dmg = self.execute_bending(i, mode, act.cursor_range, self.benders[i].cursor_power);
-                if extra_dmg > 0.0 {
+                if extra_dmg > 0.0 && i < 2 {
                     rewards[i] += extra_dmg * 0.10;
                     rewards[1 - i] -= extra_dmg * 0.07;
                 }
@@ -851,22 +1089,22 @@ impl Arena {
             let x = self.benders[i].pos.x;
             let y = self.benders[i].pos.y;
             if x > STAGE_LEFT + 50.0 && x < STAGE_RIGHT - 50.0 {
-                rewards[i] += 0.0012;
+                if i < 2 { rewards[i] += 0.0012; }
             } else {
                 let toward_center = if x < STAGE_LEFT + 50.0 { 1.0 } else { -1.0 };
                 if self.benders[i].vel.x * toward_center > 40.0 || self.benders[i].riding_element {
-                    rewards[i] += 0.006;
+                    if i < 2 { rewards[i] += 0.006; }
                 } else if y > FLOOR_Y - 10.0 {
-                    rewards[i] -= 0.012;
+                    if i < 2 { rewards[i] -= 0.012; }
                 }
             }
             let dist = (opp_pos - self.benders[i].pos).len();
             if dist < 440.0 {
-                rewards[i] += 0.0008;
+                if i < 2 { rewards[i] += 0.0008; }
             }
             // Anti-passive collapse: discourage sitting in Rest when full on Chi and within fighting range
             if mode == 0 && self.benders[i].chi > 82.0 && dist < 500.0 {
-                rewards[i] -= 0.0022;
+                if i < 2 { rewards[i] -= 0.0022; }
             }
         }
 
@@ -905,10 +1143,29 @@ impl Arena {
             self.vfx.retain(|s| s.life > 0.0);
         }
 
-        // 7. Check win condition (KO or knocked off stage!)
+        // 7. Check win condition (1v1 or Multi-Team 2v2 / FFA4!)
+        let timeout = self.step_count >= MAX_EPISODE_STEPS;
+        if self.benders.len() > 2 {
+            let mut alive_teams: Vec<usize> = Vec::new();
+            for b in &self.benders {
+                if b.is_alive() && !alive_teams.contains(&b.team) {
+                    alive_teams.push(b.team);
+                }
+            }
+            let (done, winner) = if alive_teams.is_empty() {
+                (true, None)
+            } else if alive_teams.len() == 1 {
+                (true, Some(alive_teams[0]))
+            } else if timeout {
+                (true, Some(alive_teams[0]))
+            } else {
+                (false, None)
+            };
+            return StepOutcome { rewards, done, winner };
+        }
+
         let alive0 = self.benders[0].is_alive();
         let alive1 = self.benders[1].is_alive();
-        let timeout = self.step_count >= MAX_EPISODE_STEPS;
 
         let (done, winner) = if !alive0 && !alive1 {
             (true, None)
@@ -948,6 +1205,58 @@ impl Arena {
         }
     }
 
+    fn update_weather(&mut self) {
+        if self.weather == Weather::Clear {
+            // LakeValley gentle water replenishment so the lake never dries out completely
+            if self.biome == MapBiome::LakeValley && self.step_count % 35 == 0 {
+                let lake_cnt = self.count_nearby_particles(&[ParticleKind::Water], Vec2::new(960.0, FLOOR_Y + 30.0), 280.0);
+                if lake_cnt < 26 {
+                    self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(960.0, FLOOR_Y + 15.0), Vec2::ZERO, 8.2, 35.0));
+                    self.trim_particles();
+                }
+            }
+            return;
+        }
+        let mut rng = rand::thread_rng();
+        match self.weather {
+            Weather::Rain => {
+                if self.step_count % 14 == 0 {
+                    let x = rng.gen_range(STAGE_LEFT + 30.0..STAGE_RIGHT - 30.0);
+                    self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(x, 30.0), Vec2::new(35.0, 280.0), 7.2, 8.0));
+                    self.trim_particles();
+                }
+                for b in &mut self.benders {
+                    b.burn_timer = (b.burn_timer - 1.5 * DT).max(0.0);
+                }
+            }
+            Weather::Snow => {
+                if self.step_count % 18 == 0 {
+                    let col = rng.gen_range(0..TERRAIN_COLS);
+                    self.surface_frost[col] = (self.surface_frost[col] + 0.14).min(1.0);
+                }
+                for p in &mut self.particles {
+                    if p.kind == ParticleKind::Water {
+                        p.temp -= 2.5 * DT;
+                    }
+                }
+            }
+            Weather::Storm => {
+                let gust_dir = if (self.step_count / 240) % 2 == 0 { 1.0 } else { -1.0 };
+                if self.step_count % 10 == 0 {
+                    let x = rng.gen_range(STAGE_LEFT..STAGE_RIGHT);
+                    let y = rng.gen_range(260.0..FLOOR_Y - 60.0);
+                    self.wind.add_impulse(Vec2::new(x, y), Vec2::new(gust_dir * 165.0, -25.0), 220.0);
+                }
+                if self.step_count % 18 == 0 {
+                    let x = rng.gen_range(STAGE_LEFT + 30.0..STAGE_RIGHT - 30.0);
+                    self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(x, 30.0), Vec2::new(gust_dir * 140.0, 320.0), 7.2, 7.0));
+                    self.trim_particles();
+                }
+            }
+            Weather::Clear => {}
+        }
+    }
+
     fn execute_bending(&mut self, caster: usize, mode: usize, range: usize, power: f32) -> f32 {
         let elem = self.benders[caster].element;
         let pos = self.benders[caster].pos;
@@ -962,6 +1271,7 @@ impl Arena {
             (Element::Water, 1) => {
                 if !self.spend_chi(caster, 3.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
+                self.push_sfx(SfxEvent::Water);
                 self.spawn_particle_cluster(caster, ParticleKind::Water, pos + dir * 24.0, dir * (510.0 * power.clamp(0.8, 1.25)), 5, 8.0, 9.0);
                 self.push_particles(caster, &[ParticleKind::Water], pos, dir, 210.0 * power.clamp(0.85, 1.3), 560.0 * power.clamp(0.85, 1.25));
             }
@@ -1073,6 +1383,11 @@ impl Arena {
                 } else if is_near {
                     self.benders[caster].cursor_dir = CursorDir::Pull;
                     self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 12, 8.0, 2.4);
+                    if power > 1.3 {
+                        // Crystal / Metal Armor (-35% dmg, -40% knockback for 2.6s!)
+                        self.benders[caster].crystal_armor = 2.6;
+                    }
+                    self.push_sfx(SfxEvent::Earth);
                 } else {
                     self.benders[caster].cursor_dir = CursorDir::Push;
                     let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
@@ -1115,6 +1430,7 @@ impl Arena {
             (Element::Fire, 1) => {
                 if !self.spend_chi(caster, 2.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
+                self.push_sfx(SfxEvent::Fire);
                 let spd = 650.0 * power.clamp(0.85, 1.25);
                 for k in 0..4 {
                     let o = pos + dir * (22.0 + k as f32 * 12.0);
@@ -1127,12 +1443,19 @@ impl Arena {
                     self.benders[caster].vel += dir * (-65.0);
                 }
             }
-            // 2: Low-cost Magnetize Fire into Flame Ring Shield (near) OR Swirling Fireball at cursor (far)!
+            // 2: Flame Ring Shield (Normal = Orange Fire, Overdrive power = STRONGER Blue Fire Shield!) OR Swirling Fireball!
             (Element::Fire, 2) => {
-                if !self.spend_chi(caster, 1.2) { return 0.0; }
+                let use_blue_shield = is_near && power > 1.3;
+                let cost = if use_blue_shield { 2.6 } else { 1.2 };
+                if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
                 if is_near {
-                    self.spawn_orbit_shield(caster, ParticleKind::Fire, 5, 12, 8.8, 1.9);
+                    if use_blue_shield {
+                        self.spawn_orbit_shield(caster, ParticleKind::BlueFire, 5, 12, 9.2, 2.3);
+                    } else {
+                        self.spawn_orbit_shield(caster, ParticleKind::Fire, 5, 12, 8.8, 1.9);
+                    }
+                    self.push_sfx(SfxEvent::Fire);
                 } else {
                     self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 26.0, dir * 210.0, 3, 9.2, 3.2);
                     self.magnetize_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], cursor, 290.0 * power.clamp(0.85, 1.35), 21.0 * power, true);
@@ -1171,7 +1494,7 @@ impl Arena {
                 if !self.spend_chi(caster, 9.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 let blast_r = 128.0 * power.clamp(0.85, 1.25);
-                let opp = 1 - caster;
+                let opp = self.nearest_enemy(caster);
                 let d_opp = self.benders[opp].pos - cursor;
                 let dist_opp = d_opp.len();
                 if dist_opp < blast_r {
@@ -1207,6 +1530,7 @@ impl Arena {
                 if self.visual_fx {
                     self.screen_shake = (self.screen_shake + 5.5).min(11.0);
                     self.spawn_vfx_burst(cursor, [255, 160, 40], 14, 290.0);
+                    self.push_sfx(SfxEvent::Explosion);
                 }
             }
 
@@ -1215,6 +1539,7 @@ impl Arena {
             (Element::Air, 1) => {
                 if !self.spend_chi(caster, 3.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
+                self.push_sfx(SfxEvent::Air);
                 self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.45, 640.0 * power.clamp(0.85, 1.25), 11.5, 1.35);
                 self.wind.add_impulse(pos + dir * 70.0, dir * (290.0 * power.clamp(0.85, 1.25)), 145.0);
                 self.deflect_nearby_elements(caster, pos + dir * 40.0, dir, 180.0, 550.0);
@@ -1229,7 +1554,7 @@ impl Arena {
                 }
                 self.magnetize_particles(caster, &[ParticleKind::AirWave], cursor, 280.0 * power.clamp(0.85, 1.35), 22.0 * power, true);
                 self.wind.add_impulse(cursor, dir * (-270.0 * power.clamp(0.85, 1.25)), 165.0);
-                let opp = 1 - caster;
+                let opp = self.nearest_enemy(caster);
                 if (self.benders[opp].pos - cursor).len() < 200.0 {
                     let kb = dir * (-195.0 * self.benders[opp].element.knockback_scale());
                     self.benders[opp].vel += kb;
@@ -1265,7 +1590,9 @@ impl Arena {
                     pull,
                     radius: 118.0 * power.clamp(0.85, 1.25),
                     ttl: 2.0,
+                    on_fire: false,
                 });
+                self.push_sfx(SfxEvent::Air);
                 if self.vortices.len() > 4 {
                     self.vortices.remove(0);
                 }
@@ -1620,7 +1947,8 @@ impl Arena {
         let mut cur = origin + dir * 20.0;
         pts.push(cur);
 
-        let opp = 1 - caster;
+        self.push_sfx(SfxEvent::Lightning);
+        let opp = self.nearest_enemy(caster);
         let opp_pos = self.benders[opp].pos;
         let mut hit_opp = false;
         let mut hit_water = false;
@@ -1667,6 +1995,26 @@ impl Arena {
         }
 
         if hit_opp {
+            // Lightning Redirection (Parry)! Firebender or Avatar actively pulling/channeling redirects the bolt back!
+            let can_redirect = matches!(self.benders[opp].element, Element::Fire | Element::Avatar)
+                && self.benders[opp].cursor_dir == CursorDir::Pull;
+            if can_redirect {
+                let back_dir = (self.benders[caster].pos - opp_pos).normalized();
+                self.deal_damage(opp, caster, 22.0, back_dir * 240.0 + Vec2::new(0.0, -120.0), [96, 238, 255]);
+                if self.visual_fx {
+                    self.bolts.push(LightningBolt {
+                        points: vec![opp_pos, (opp_pos + self.benders[caster].pos) * 0.5 + Vec2::new(0.0, -24.0), self.benders[caster].pos],
+                        life: 0.32,
+                    });
+                    self.floating_texts.push(FloatingText {
+                        pos: opp_pos + Vec2::new(0.0, -44.0),
+                        text: "REDIRECT!".to_string(),
+                        color: [96, 240, 255],
+                        life: 0.9,
+                    });
+                }
+                return 0.0;
+            }
             let dmg = if hit_water { 32.0 } else { 21.0 };
             self.deal_damage(caster, opp, dmg, dir * 210.0 + Vec2::new(0.0, -110.0), [255, 235, 59]);
             dmg
@@ -1705,19 +2053,32 @@ impl Arena {
             let swirl_dir = if v.pull { Vec2::new(0.0, -110.0) } else { Vec2::new(0.0, -160.0) };
             self.wind.add_impulse(v.pos, swirl_dir, v.radius);
 
-            let opp = 1 - v.owner;
-            let diff = v.pos - self.benders[opp].pos;
-            let dist = diff.len();
-            if dist < v.radius && dist > 4.0 {
-                let n = diff.normalized();
-                let kb_scale = self.benders[opp].element.knockback_scale();
-                let tang = Vec2::new(-n.y, n.x) * 140.0;
-                self.benders[opp].vel += (n * (340.0 * sign) + tang + Vec2::new(0.0, -120.0)) * (DT * kb_scale);
+            let v_team = self.benders[v.owner].team;
+            for b in &mut self.benders {
+                if b.team == v_team || !b.is_alive() {
+                    continue;
+                }
+                let diff = v.pos - b.pos;
+                let dist = diff.len();
+                if dist < v.radius && dist > 4.0 {
+                    let n = diff.normalized();
+                    let kb_scale = b.element.knockback_scale();
+                    let tang = Vec2::new(-n.y, n.x) * 140.0;
+                    b.vel += (n * (340.0 * sign) + tang + Vec2::new(0.0, -120.0)) * (DT * kb_scale);
+                    if v.on_fire {
+                        // Fire Tornado burns & chars enemies caught inside!
+                        b.burn_timer = (b.burn_timer + 1.2 * DT).min(3.0);
+                        b.hp = (b.hp - 5.5 * DT).max(0.0);
+                    }
+                }
             }
             for p in &mut self.particles {
                 let d = v.pos - p.pos;
                 let l = d.len();
                 if l < v.radius && l > 2.0 {
+                    if matches!(p.kind, ParticleKind::Fire | ParticleKind::BlueFire) {
+                        v.on_fire = true;
+                    }
                     let n = d * (1.0 / l);
                     let tang = Vec2::new(-n.y, n.x) * 320.0;
                     p.vel += (n * (740.0 * sign) + tang) * DT;
@@ -1971,6 +2332,10 @@ impl Arena {
                     p.vel += wind_v * (2.0 * DT);
                     p.vel.x *= 0.96;
                 }
+                ParticleKind::Mud => {
+                    p.vel.y += GRAVITY * 1.05 * DT;
+                    p.vel.x *= 0.985;
+                }
             }
 
             if p.kind == ParticleKind::AirWave {
@@ -2003,13 +2368,25 @@ impl Arena {
                             p.vel.y = -p.vel.y * 0.06;
                             p.vel.x *= 0.95;
                         }
-                        ParticleKind::Ice | ParticleKind::EarthShard => {
+                        ParticleKind::Ice => {
+                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            self.surface_frost[col] = (self.surface_frost[col] + 0.14).min(1.0);
+                            p.vel.y = -p.vel.y * 0.22;
+                            p.vel.x *= 0.85;
+                        }
+                        ParticleKind::EarthShard => {
                             p.vel.y = -p.vel.y * 0.22;
                             p.vel.x *= 0.85;
                         }
                         ParticleKind::Fire | ParticleKind::BlueFire => {
+                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            self.surface_scorch[col] = (self.surface_scorch[col] + 0.12).min(1.0);
                             p.vel.y = -32.0;
                             p.vel.x *= 0.85;
+                        }
+                        ParticleKind::Mud => {
+                            p.vel.y = 0.0;
+                            p.vel.x *= 0.55;
                         }
                         _ => {
                             p.vel.y = 0.0;
@@ -2028,7 +2405,7 @@ impl Arena {
             let p_kind = p.kind;
             let p_rad = p.radius;
 
-            let target = 1 - p_owner;
+            let target = self.nearest_enemy(p_owner);
             let t_pos = self.benders[target].pos;
 
             // EarthBlocks physically block ALL enemy projectiles!
@@ -2043,7 +2420,7 @@ impl Arena {
                             blk.heat += if p_kind == ParticleKind::BlueFire { 0.15 } else { 0.085 };
                             blk.hp -= if p_kind == ParticleKind::BlueFire { 6.0 } else { 3.5 };
                             if blk.heat >= 1.0 || blk.hp <= 0.0 {
-                                rewards[p_owner] += 0.15;
+                                if p_owner < 2 { rewards[p_owner] += 0.15; }
                             }
                             hit_block = true;
                             break;
@@ -2120,7 +2497,7 @@ impl Arena {
                             hit_block = true;
                             break;
                         }
-                        ParticleKind::Steam => {}
+                        ParticleKind::Steam | ParticleKind::Mud => {}
                     }
                 }
             }
@@ -2146,14 +2523,19 @@ impl Arena {
                         (d, p_vel.normalized() * 160.0, [144, 224, 255], 0.14)
                     }
                     ParticleKind::EarthShard => {
+                        // Weaker small rock shards (tactical chip/cover/mud instead of boulder damage!)
                         let molten = self.particles[i].temp > 220.0;
                         if molten {
-                            self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.4).min(3.0);
+                            self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.2).min(3.0);
                         }
-                        let bonus = if molten { 3.5 } else { 0.0 };
-                        let d = (4.0 + bonus + speed * 0.014).clamp(4.0, 17.0);
+                        let bonus = if molten { 2.5 } else { 0.0 };
+                        let d = (2.2 + bonus + speed * 0.008).clamp(2.2, 9.5);
                         let col = if molten { [255, 118, 28] } else { [184, 142, 102] };
-                        (d, p_vel.normalized() * 165.0 + Vec2::new(0.0, -40.0), col, 0.05)
+                        (d, p_vel.normalized() * 105.0 + Vec2::new(0.0, -24.0), col, 0.02)
+                    }
+                    ParticleKind::Mud => {
+                        self.benders[target].stuck_mud = (self.benders[target].stuck_mud + 1.5).min(4.5);
+                        (1.8, p_vel.normalized() * 75.0, [118, 88, 56], 0.06)
                     }
                     ParticleKind::Fire => {
                         self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.1).min(3.0);
@@ -2169,10 +2551,10 @@ impl Arena {
                     ParticleKind::Steam => (0.0, Vec2::ZERO, [200, 200, 200], 0.0),
                 };
                 if p_kind == ParticleKind::EarthShard {
-                    if speed > 140.0 && dmg > 0.0 {
+                    if speed > 180.0 && dmg > 0.0 {
                         self.deal_damage(p_owner, target, dmg, kb, color);
-                        rewards[p_owner] += dmg * 0.10 + extra_reward;
-                        rewards[target] -= dmg * 0.07;
+                        if p_owner < 2 { rewards[p_owner] += dmg * 0.10 + extra_reward; }
+                        if target < 2 { rewards[target] -= dmg * 0.07; }
                         self.spawn_vfx_burst(p_pos, color, 4, 170.0);
                     }
                     // Persistent rock shard bounces off instead of disappearing!
@@ -2182,8 +2564,8 @@ impl Arena {
                 } else {
                     if dmg > 0.0 {
                         self.deal_damage(p_owner, target, dmg, kb, color);
-                        rewards[p_owner] += dmg * 0.10 + extra_reward;
-                        rewards[target] -= dmg * 0.07;
+                        if p_owner < 2 { rewards[p_owner] += dmg * 0.10 + extra_reward; }
+                        if target < 2 { rewards[target] -= dmg * 0.07; }
                         self.spawn_vfx_burst(p_pos, color, 4, 170.0);
                     }
                     alive[i] = false;
@@ -2225,7 +2607,7 @@ impl Arena {
                             self.particles[atk_idx].vel = out * 500.0;
                             self.particles[atk_idx].owner = s_owner;
                             alive[shield_idx] = false;
-                            rewards[s_owner] += 0.10;
+                            if s_owner < 2 { rewards[s_owner] += 0.10; }
                             self.spawn_vfx_burst(s_pos, [220, 240, 255], 3, 120.0);
                             break;
                         }
@@ -2233,7 +2615,7 @@ impl Arena {
                             // Orbiting rock shard blocks & shatters both!
                             alive[shield_idx] = false;
                             alive[atk_idx] = false;
-                            rewards[s_owner] += 0.10;
+                            if s_owner < 2 { rewards[s_owner] += 0.10; }
                             self.spawn_vfx_burst(s_pos, [150, 114, 80], 4, 140.0);
                             break;
                         }
@@ -2247,7 +2629,7 @@ impl Arena {
                             } else {
                                 alive[atk_idx] = false;
                             }
-                            rewards[s_owner] += 0.10;
+                            if s_owner < 2 { rewards[s_owner] += 0.10; }
                             self.spawn_vfx_burst(s_pos, [80, 190, 255], 4, 120.0);
                             break;
                         }
@@ -2255,7 +2637,7 @@ impl Arena {
                             // Flame ring incinerates incoming water/ice/air!
                             alive[shield_idx] = false;
                             alive[atk_idx] = false;
-                            rewards[s_owner] += 0.08;
+                            if s_owner < 2 { rewards[s_owner] += 0.08; }
                             self.spawn_vfx_burst(s_pos, [255, 168, 48], 4, 150.0);
                             break;
                         }
@@ -2263,15 +2645,22 @@ impl Arena {
                     }
                 }
 
-                // 1b. Persistent solid EarthShards displace Water & physically block hostile projectiles!
+                // 1b. Water + EarthShard -> displaces water AND fuses into sticky Mud on fast mixing!
                 if (ki == ParticleKind::EarthShard && kj == ParticleKind::Water)
                     || (kj == ParticleKind::EarthShard && ki == ParticleKind::Water)
                 {
                     let (s_idx, w_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
-                    let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
-                    let n = diff.normalized();
-                    self.particles[w_idx].pos += n * 4.5;
-                    self.particles[w_idx].vel = self.particles[s_idx].vel * 0.8 + n * 110.0;
+                    let rel_spd = (self.particles[s_idx].vel - self.particles[w_idx].vel).len();
+                    if rel_spd > 210.0 {
+                        self.particles[w_idx].kind = ParticleKind::Mud;
+                        self.particles[w_idx].ttl = 5.5;
+                        self.particles[w_idx].vel = (self.particles[s_idx].vel + self.particles[w_idx].vel) * 0.5;
+                    } else {
+                        let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
+                        let n = diff.normalized();
+                        self.particles[w_idx].pos += n * 4.5;
+                        self.particles[w_idx].vel = self.particles[s_idx].vel * 0.8 + n * 110.0;
+                    }
                     continue;
                 }
                 if oi != oj
@@ -2407,7 +2796,7 @@ impl Arena {
                     b.ang_vel *= 0.7;
 
                     if impact_vy > 280.0 && blk_mass >= 1.2 {
-                        let opp = 1 - blk_owner;
+                        let opp = self.nearest_enemy(blk_owner);
                         let dx = self.benders[opp].pos.x - blk_pos.x;
                         if self.benders[opp].on_ground && dx.abs() < 120.0 {
                             self.benders[opp].vel.y -= 170.0;
@@ -2423,7 +2812,7 @@ impl Arena {
             }
 
             let owner = self.blocks[i].owner;
-            let target = 1 - owner;
+            let target = self.nearest_enemy(owner);
             let t_pos = self.benders[target].pos;
             let b_pos = self.blocks[i].pos;
             let b_vel = self.blocks[i].vel;
@@ -2431,22 +2820,23 @@ impl Arena {
             let b_h = self.blocks[i].h;
             let speed = b_vel.len();
 
-            // Physical orbiting shield particles can slow/deflect an incoming EarthBlock (consuming 2 orbit particles!)
+            // Physical orbiting shield blocks EarthBlocks (Blue Fire Shield is stronger: needs only 1 particle vs 2!)
             if speed > 115.0 && (b_pos - t_pos).len() < 64.0 {
-                let mut consumed = 0usize;
+                let mut power_pts = 0usize;
                 for p in &mut self.particles {
-                    if p.owner == target && p.shield_orbit > 0.0 && consumed < 2 {
+                    if p.owner == target && p.shield_orbit > 0.0 && power_pts < 2 {
+                        let pts = if p.kind == ParticleKind::BlueFire { 2 } else { 1 };
                         p.ttl = 0.0;
                         p.shield_orbit = 0.0;
-                        consumed += 1;
+                        power_pts += pts;
                     }
                 }
-                if consumed >= 2 {
+                if power_pts >= 2 {
                     let out_dir = (b_pos - t_pos).normalized();
-                    self.blocks[i].vel = out_dir * (300.0 / self.blocks[i].mass());
+                    self.blocks[i].vel = out_dir * (330.0 / self.blocks[i].mass());
                     self.blocks[i].owner = target;
-                    rewards[target] += 0.14;
-                    self.spawn_vfx_burst(b_pos, [215, 235, 250], 6, 180.0);
+                    if target < 2 { rewards[target] += 0.14; }
+                    self.spawn_vfx_burst(b_pos, [120, 220, 255], 6, 190.0);
                     continue;
                 }
             }
@@ -2460,8 +2850,8 @@ impl Arena {
                 let dmg = (speed * 0.042 * mass_factor).clamp(9.0, 42.0);
                 let kb = b_vel.normalized() * (215.0 * mass_factor) + Vec2::new(0.0, -115.0);
                 self.deal_damage(owner, target, dmg, kb, [188, 150, 110]);
-                rewards[owner] += dmg * 0.10;
-                rewards[target] -= dmg * 0.07;
+                if owner < 2 { rewards[owner] += dmg * 0.10; }
+                if target < 2 { rewards[target] -= dmg * 0.07; }
                 self.blocks[i].vel = self.blocks[i].vel * 0.32;
                 self.blocks[i].hp -= 10.0;
                 if self.visual_fx {
@@ -2513,7 +2903,9 @@ impl Arena {
     }
 
     fn integrate_benders(&mut self, rewards: &mut [f32; 2]) {
-        for i in 0..2 {
+        let nb = self.benders.len();
+        for i in 0..nb {
+            if !self.benders[i].is_alive() { continue; }
             let prev_foot = self.benders[i].foot_y();
             let extra_ice_grav = self.benders[i].stuck_ice * 140.0;
 
@@ -2528,7 +2920,8 @@ impl Arena {
             self.benders[i].vel.y += (GRAVITY + extra_ice_grav) * DT;
             self.benders[i].vel.x = self.benders[i].vel.x.clamp(-760.0, 760.0);
             self.benders[i].vel.y = self.benders[i].vel.y.clamp(-780.0, 860.0);
-            self.benders[i].pos += self.benders[i].vel * DT;
+            let bv = self.benders[i].vel;
+            self.benders[i].pos += bv * DT;
             self.benders[i].on_ground = false;
             self.benders[i].riding_element = false;
             self.benders[i].on_ice = false;
@@ -2649,6 +3042,20 @@ impl Arena {
                 }
             }
 
+            // 2d. Air Temple Floating Static Platforms
+            for plat in &self.platforms {
+                if self.benders[i].pos.x + BENDER_W * 0.45 >= plat.x
+                    && self.benders[i].pos.x - BENDER_W * 0.45 <= plat.x + plat.w
+                    && self.benders[i].vel.y >= -10.0
+                    && prev_foot <= plat.y + 18.0
+                    && self.benders[i].foot_y() >= plat.y
+                {
+                    self.benders[i].pos.y = plat.y - BENDER_H * 0.5;
+                    self.benders[i].vel.y = 0.0;
+                    self.benders[i].on_ground = true;
+                }
+            }
+
             // 3. Rock-solid stage terrain collision (prevents high-speed tunneling & pit-wall clipping!)
             let cur_x = self.benders[i].pos.x;
             let foot_samples = [cur_x, cur_x - 9.0, cur_x + 9.0];
@@ -2668,6 +3075,10 @@ impl Arena {
                         self.benders[i].pos.y = surf_y - BENDER_H * 0.5;
                         self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
                         self.benders[i].on_ground = true;
+                        let fcol = (((cur_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                        if self.surface_frost[fcol] > 0.35 {
+                            self.benders[i].on_ice = true;
+                        }
                     } else if let Some(center_surf) = self.terrain_surface_at(cur_x) {
                         // Deep inside solid dirt column (e.g. pushed sideways from a deep pit) -> eject upward safely!
                         if self.benders[i].foot_y() >= center_surf {
@@ -2684,15 +3095,21 @@ impl Arena {
                 self.benders[i].vel.y = self.benders[i].vel.y.max(0.0);
             }
 
-            // 4. Ring-out check
-            if self.benders[i].pos.y > WORLD_H + 35.0
+            // 4. Ring-out / Volcanic Lava check
+            let lava_ko = self.biome == MapBiome::VolcanicCrater
+                && (self.benders[i].pos.x < STAGE_LEFT - 10.0 || self.benders[i].pos.x > STAGE_RIGHT + 10.0)
+                && self.benders[i].pos.y > FLOOR_Y + 95.0;
+            if lava_ko
+                || self.benders[i].pos.y > WORLD_H + 35.0
                 || self.benders[i].pos.x < -70.0
                 || self.benders[i].pos.x > WORLD_W + 70.0
             {
                 self.benders[i].offstage_ko = true;
                 self.benders[i].hp = 0.0;
-                rewards[i] -= 1.2;
-                rewards[1 - i] += 1.2;
+                if i < 2 && self.benders.len() == 2 {
+                    rewards[i] -= 1.2;
+                    rewards[1 - i] += 1.2;
+                }
             }
         }
     }
@@ -2727,8 +3144,13 @@ impl Arena {
         if !v.is_alive() {
             return;
         }
-        v.hp = (v.hp - dmg).max(0.0);
-        let kb_scale = v.element.knockback_scale();
+        let (eff_dmg, armor_kb) = if v.crystal_armor > 0.0 {
+            (dmg * 0.65, 0.60)
+        } else {
+            (dmg, 1.0)
+        };
+        v.hp = (v.hp - eff_dmg).max(0.0);
+        let kb_scale = v.element.knockback_scale() * armor_kb;
         v.vel += kb * kb_scale;
         self.benders[attacker].damage_dealt += dmg;
 

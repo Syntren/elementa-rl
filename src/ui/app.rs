@@ -1,9 +1,10 @@
 use crate::rl::{ActorCriticNet, BrainPool, ComputeDevice, ElementStats, ForwardTrace, PolicyProbs, UpdateMetrics};
 use crate::sim::{
-    Action, Arena, Bender, CursorDir, EarthBlock, ElemParticle, Element, ParticleKind, Vec2,
+    Action, Arena, BattleMode, Bender, CursorDir, EarthBlock, ElemParticle, Element, MapBiome, ParticleKind, Vec2, Weather,
     VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY,
 };
 use crate::tournament::{run_video_tournament, SeriesResult, VideoTournamentSummary};
+use crate::ui::audio::ProceduralAudio;
 use crate::ui::renderer::{draw_arena, draw_podium_ceremony, TimeOfDay};
 use eframe::egui;
 use rand::Rng;
@@ -122,6 +123,8 @@ impl SimSpeed {
 struct UiBrainSnapshot {
     nets: [ActorCriticNet; Element::COUNT],
     stats: [ElementStats; Element::COUNT],
+    matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
+    matchup_games: [[u64; Element::COUNT]; Element::COUNT],
     hof_total: usize,
     total_env_steps: u64,
     total_episodes: u64,
@@ -138,6 +141,8 @@ impl UiBrainSnapshot {
         Self {
             nets: pool.nets.clone(),
             stats: pool.stats.clone(),
+            matchup_wins: pool.matchup_wins,
+            matchup_games: pool.matchup_games,
             hof_total: pool.history_pool.iter().map(|v| v.len()).sum(),
             total_env_steps: pool.total_env_steps,
             total_episodes: pool.total_episodes,
@@ -557,7 +562,11 @@ pub struct ElementaApp {
     active_tab: ActiveTab,
     last_probs: [PolicyProbs; 2],
     last_traces: [ForwardTrace; 2],
-    held_actions: [Action; 2],
+    held_actions: Vec<Action>,
+    audio: ProceduralAudio,
+    selected_biome: MapBiome,
+    selected_weather: Weather,
+    selected_mode: BattleMode,
     hold_ticks_left: usize,
     tournament: Option<VideoTournamentSummary>,
     live_tournament: Option<LiveTournament>,
@@ -578,10 +587,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.8 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.9 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.8 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.9 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -594,8 +603,8 @@ impl ElementaApp {
         let p2_elem = Element::Fire;
         let arena = Arena::new(p1_elem, p2_elem, true);
 
-        let obs0 = arena.observe(0);
-        let obs1 = arena.observe(1);
+        let obs0 = arena.observe_with_memory(0);
+        let obs1 = arena.observe_with_memory(1);
         let trace0 = initial_snap.nets[p1_elem.index()].forward_trace(&obs0);
         let trace1 = initial_snap.nets[p2_elem.index()].forward_trace(&obs1);
         let last_probs = [trace0.probs.clone(), trace1.probs.clone()];
@@ -624,7 +633,11 @@ impl ElementaApp {
             active_tab: ActiveTab::Arena,
             last_probs,
             last_traces: [trace0, trace1],
-            held_actions: [Action::default(), Action::default()],
+            held_actions: vec![Action::default(); 4],
+            audio: ProceduralAudio::new(),
+            selected_biome: MapBiome::MountainIsland,
+            selected_weather: Weather::Clear,
+            selected_mode: BattleMode::Duel1v1,
             hold_ticks_left: 0,
             tournament: None,
             live_tournament: None,
@@ -642,6 +655,23 @@ impl ElementaApp {
                 self.cached_snapshot = guard.clone();
             }
         }
+    }
+
+    fn reset_current_match(&mut self) {
+        self.arena.biome = self.selected_biome;
+        self.arena.weather = self.selected_weather;
+        match self.selected_mode {
+            BattleMode::Duel1v1 => self.arena.reset(self.p1_elem, self.p2_elem),
+            BattleMode::Team2v2 => self.arena.reset_multi(
+                BattleMode::Team2v2,
+                [Element::Water, Element::Earth, Element::Fire, Element::Air],
+            ),
+            BattleMode::FreeForAll4 => self.arena.reset_multi(
+                BattleMode::FreeForAll4,
+                [Element::Water, Element::Earth, Element::Fire, Element::Air],
+            ),
+        }
+        self.hold_ticks_left = 0;
     }
 
     fn start_live_tournament(&mut self) {
@@ -831,7 +861,7 @@ impl ElementaApp {
                         self.score_p1 = 0;
                         self.score_p2 = 0;
                     }
-                    self.arena.reset(self.p1_elem, self.p2_elem);
+                    self.reset_current_match();
                 }
                 self.hold_ticks_left = 0;
             }
@@ -865,36 +895,39 @@ impl ElementaApp {
         };
 
         let mut rng = rand::thread_rng();
-        // Zero-lock inference directly from cached_snapshot!
         let human_act = if self.human_p1 && self.live_tournament.is_none() && !lightweight_probe {
             Some(self.read_human_action(ctx))
         } else {
             None
         };
-        let net0 = &self.cached_snapshot.nets[self.arena.benders[0].element.index()];
-        let net1 = &self.cached_snapshot.nets[self.arena.benders[1].element.index()];
+        let nb = self.arena.benders.len();
+        if self.held_actions.len() < nb {
+            self.held_actions.resize(nb, Action::default());
+        }
 
         for _ in 0..actual_steps {
             if self.hold_ticks_left == 0 {
-                let obs0 = self.arena.observe(0);
-                let obs1 = self.arena.observe(1);
-
-                let act0 = if let Some(ha) = human_act {
-                    ha
-                } else {
-                    let (ca, _, _) = net0.sample_action(&obs0, &mut rng);
-                    self.arena.unmirror_action(0, ca)
-                };
-                let (ca1, _, _) = net1.sample_action(&obs1, &mut rng);
-                let act1 = self.arena.unmirror_action(1, ca1);
-
-                let trace0 = net0.forward_trace(&obs0);
-                let trace1 = net1.forward_trace(&obs1);
-                self.last_probs[0] = trace0.probs.clone();
-                self.last_probs[1] = trace1.probs.clone();
-                self.last_traces = [trace0, trace1];
-
-                self.held_actions = [act0, act1];
+                for bi in 0..nb {
+                    if !self.arena.benders[bi].is_alive() {
+                        self.held_actions[bi] = Action::default();
+                        continue;
+                    }
+                    let obs = self.arena.observe_with_memory(bi);
+                    let net = &self.cached_snapshot.nets[self.arena.benders[bi].element.index()];
+                    let act = if bi == 0 && human_act.is_some() {
+                        human_act.unwrap()
+                    } else {
+                        let (ca, _, _, next_mem) = net.sample_action_mem(&obs, &self.arena.benders[bi].mem, &mut rng);
+                        self.arena.benders[bi].mem = next_mem;
+                        self.arena.unmirror_action(bi, ca)
+                    };
+                    self.held_actions[bi] = act;
+                    if bi < 2 {
+                        let trace = net.forward_trace(&obs);
+                        self.last_probs[bi] = trace.probs.clone();
+                        self.last_traces[bi] = trace;
+                    }
+                }
                 self.hold_ticks_left = ACTION_REPEAT;
             }
 
@@ -903,7 +936,14 @@ impl ElementaApp {
             }
 
             self.hold_ticks_left = self.hold_ticks_left.saturating_sub(1);
-            let out = self.arena.step(self.held_actions);
+            let out = self.arena.step_multi(&self.held_actions[..nb]);
+            if !lightweight_probe {
+                for ev in self.arena.sfx_events.drain(..) {
+                    self.audio.play(ev);
+                }
+            } else {
+                self.arena.sfx_events.clear();
+            }
             if out.done {
                 if let Some(lt) = &mut self.live_tournament {
                     if let Some(summary) = lt.record_game(out.winner) {
@@ -1084,7 +1124,7 @@ impl ElementaApp {
 
         // Column Titles
         let titles = [
-            (x0, "84-DIM VISION"),
+            (x0, "84 VISION + 16 MEM"),
             (x1, "HIDDEN 1 (192)"),
             (x2, "HIDDEN 2 (192)"),
             (x3, "POLICY & CRITIC"),
@@ -1346,7 +1386,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.8", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.9", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -1433,6 +1473,16 @@ impl eframe::App for ElementaApp {
                         if ui.add(tb).on_hover_text("Visual-only sky & dynamic lighting preset").clicked() {
                             self.time_of_day = tod;
                         }
+                    }
+
+                    let sfx_btn = egui::Button::new(
+                        egui::RichText::new(if self.audio.enabled { "SFX: ON" } else { "SFX: OFF" })
+                            .size(11.5)
+                            .color(if self.audio.enabled { egui::Color32::from_rgb(74, 222, 128) } else { TEXT_MUTED }),
+                    )
+                    .fill(BG_SUBCARD);
+                    if ui.add(sfx_btn).on_hover_text("Toggle procedural elemental sound effects").clicked() {
+                        self.audio.enabled = !self.audio.enabled;
                     }
 
                     ui.add_space(4.0);
@@ -1619,9 +1669,42 @@ impl eframe::App for ElementaApp {
                             ui.checkbox(&mut self.human_p1, "Play P1");
                             ui.checkbox(&mut self.auto_rotate, "Auto-Rotate");
                         });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Mode").color(TEXT_MUTED).size(10.5));
+                            for m in BattleMode::ALL {
+                                let sel = self.selected_mode == m;
+                                if ui.selectable_label(sel, egui::RichText::new(m.label()).size(11.0)).clicked() {
+                                    self.selected_mode = m;
+                                    self.live_tournament = None;
+                                    self.podium_ceremony = None;
+                                    self.reset_current_match();
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Map").color(TEXT_MUTED).size(10.5));
+                            for bm in MapBiome::ALL {
+                                let sel = self.selected_biome == bm;
+                                if ui.selectable_label(sel, egui::RichText::new(bm.label()).size(11.0)).clicked() {
+                                    self.selected_biome = bm;
+                                    self.reset_current_match();
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Weather").color(TEXT_MUTED).size(10.5));
+                            for w in Weather::ALL {
+                                let sel = self.selected_weather == w;
+                                if ui.selectable_label(sel, egui::RichText::new(w.label()).size(11.0)).clicked() {
+                                    self.selected_weather = w;
+                                    self.arena.weather = w;
+                                }
+                            }
+                        });
                         if self.human_p1 {
                             ui.label(
-                                egui::RichText::new("A/D Move • W/Space Jump • Q/E Cursor Zoom • Shift Power • 1-6 Bend")
+                                egui::RichText::new("A/D Move • W/Space Jump • Q/E Cursor Zoom • Shift Power/BlueShield/Crystal • 1-6 Bend")
                                     .color(TEXT_MUTED)
                                     .size(10.5),
                             );
@@ -1736,6 +1819,51 @@ impl eframe::App for ElementaApp {
                                 .collect();
                             painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, color)));
                         }
+
+                        // 5x5 Matchup Win-Rate Heatmap (row vs col)
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("5×5 MATCHUP WIN-RATE HEATMAP").color(TEXT_MUTED).strong().size(10.0));
+                        let short = ["Wat", "Ear", "Fir", "Air", "Ava"];
+                        egui::Grid::new("matchup_heatmap_grid").spacing([3.0, 3.0]).show(ui, |ui| {
+                            ui.label(egui::RichText::new("vs").color(TEXT_MUTED).size(9.5));
+                            for s in short {
+                                ui.label(egui::RichText::new(s).color(TEXT_MUTED).strong().size(9.5));
+                            }
+                            ui.end_row();
+                            for r_i in 0..Element::COUNT {
+                                let c = Element::from_index(r_i).primary_rgb();
+                                ui.label(egui::RichText::new(short[r_i]).color(egui::Color32::from_rgb(c[0], c[1], c[2])).strong().size(9.5));
+                                for c_i in 0..Element::COUNT {
+                                    if r_i == c_i {
+                                        ui.label(egui::RichText::new("—").color(TEXT_MUTED).size(9.5));
+                                    } else {
+                                        let g = snap.matchup_games[r_i][c_i];
+                                        let w = snap.matchup_wins[r_i][c_i];
+                                        let (txt, bg) = if g == 0 {
+                                            ("--".to_string(), BG_SUBCARD)
+                                        } else {
+                                            let wr = w as f32 / g as f32;
+                                            let col = if wr >= 0.56 {
+                                                egui::Color32::from_rgb(22, 92, 54)
+                                            } else if wr <= 0.44 {
+                                                egui::Color32::from_rgb(108, 34, 42)
+                                            } else {
+                                                egui::Color32::from_rgb(42, 52, 72)
+                                            };
+                                            (format!("{:.0}%", wr * 100.0), col)
+                                        };
+                                        egui::Frame::none()
+                                            .fill(bg)
+                                            .rounding(egui::Rounding::same(3.0))
+                                            .inner_margin(egui::Margin::symmetric(4.0, 1.5))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(txt).color(egui::Color32::WHITE).size(9.5));
+                                            });
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
                     });
 
                     ui.add_space(6.0);
@@ -2107,7 +2235,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.8 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.9 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

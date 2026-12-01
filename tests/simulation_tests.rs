@@ -414,3 +414,34 @@ fn earthbender_cannot_dig_through_indestructible_bedrock_layer() {
         surf
     );
 }
+
+#[test]
+fn v09_blue_fire_shield_crystal_armor_and_multi_battle_work() {
+    use elementa_rl::sim::{BattleMode, MapBiome, NET_IN};
+    assert_eq!(NET_IN, 100);
+
+    // 1. Fenix Overdrive (cursor_power: 2) near Mode 2 -> BlueFire Shield!
+    let mut arena = Arena::new(Element::Fire, Element::Earth, false);
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 2 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 2, bend_mode: 3 },
+    ]);
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::BlueFire && p.shield_orbit > 0.0),
+        "Fenix Overdrive Mode 2 near should create a stronger Blue Fire Ring Shield"
+    );
+    assert!(
+        arena.benders[1].crystal_armor > 0.0,
+        "Everest Overdrive Mode 3 near should activate Crystal/Metal Armor"
+    );
+
+    // 2. 2v2 Team Battle on AirTemple biome with 4 benders & 100-dim recurrent obs
+    arena.biome = MapBiome::AirTemple;
+    arena.reset_multi(BattleMode::Team2v2, [Element::Water, Element::Earth, Element::Fire, Element::Air]);
+    assert_eq!(arena.benders.len(), 4);
+    assert_eq!(arena.platforms.len(), 3);
+    let obs_mem = arena.observe_with_memory(0);
+    assert_eq!(obs_mem.len(), 100);
+    assert!(obs_mem.iter().all(|v| v.is_finite()));
+    let _ = arena.step_multi(&[Action::default(); 4]);
+}
