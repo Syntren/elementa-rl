@@ -1,6 +1,6 @@
 [package]
 name = "elementa-rl"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 authors = ["Syntren"]
 description = "Physical elemental bending Deep RL (PPO) simulation in pure Rust with Recurrent Memory, Multi-Biome Maps, Weather, 2v2/FFA, Procedural Audio, SPH Fluid Water, Cohesive Air, League PPO, and wgpu GPU compute shaders."

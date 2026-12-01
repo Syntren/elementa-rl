@@ -796,21 +796,19 @@ pub fn draw_arena(
     // 5. True Rotated Rigid-Body Earth Blocks (beveled shading, damage cracks, molten glow!)
     for blk in &arena.blocks {
         let h_t = blk.heat.clamp(0.0, 1.0);
-        let fill = Color32::from_rgb(
-            lerp_u8(136, 255, h_t),
-            lerp_u8(98, 108, h_t),
-            lerp_u8(68, 22, h_t),
-        );
-        let hi = Color32::from_rgb(
-            lerp_u8(168, 255, h_t),
-            lerp_u8(128, 174, h_t),
-            lerp_u8(92, 54, h_t),
-        );
-        let border = Color32::from_rgb(
-            lerp_u8(58, 230, h_t),
-            lerp_u8(38, 72, h_t),
-            lerp_u8(24, 18, h_t),
-        );
+        let (fill, hi, border) = if blk.is_ice {
+            (
+                Color32::from_rgba_unmultiplied(154, 228, 255, 215),
+                Color32::from_rgb(240, 252, 255),
+                Color32::from_rgb(76, 172, 228),
+            )
+        } else {
+            (
+                Color32::from_rgb(lerp_u8(136, 255, h_t), lerp_u8(98, 108, h_t), lerp_u8(68, 22, h_t)),
+                Color32::from_rgb(lerp_u8(168, 255, h_t), lerp_u8(128, 174, h_t), lerp_u8(92, 54, h_t)),
+                Color32::from_rgb(lerp_u8(58, 230, h_t), lerp_u8(38, 72, h_t), lerp_u8(24, 18, h_t)),
+            )
+        };
 
         let (sin_a, cos_a) = blk.angle.sin_cos();
         let hw = blk.w * 0.5;
@@ -852,6 +850,33 @@ pub fn draw_arena(
             painter.add(Shape::line(pts.clone(), Stroke::new(3.6_f32, Color32::from_rgb(255, 226, 56))));
             painter.add(Shape::line(pts, Stroke::new(1.6_f32, Color32::from_rgb(255, 254, 220))));
         }
+    }
+
+    // 6b. Solar Beams (Plasma Lasers), Fire Mines & Mist / Sandstorm Clouds
+    for sb in &arena.solar_beams {
+        let p0 = to_s(sb.start);
+        let p1 = to_s(sb.end);
+        painter.line_segment([p0, p1], Stroke::new(14.0_f32 * scale, Color32::from_rgba_unmultiplied(44, 186, 255, 95)));
+        painter.line_segment([p0, p1], Stroke::new(6.5_f32 * scale, Color32::from_rgb(138, 236, 255)));
+        painter.line_segment([p0, p1], Stroke::new(2.5_f32 * scale, Color32::WHITE));
+    }
+    for mine in &arena.fire_mines {
+        let pulse = (time_sec as f32 * 10.0).sin() * 0.5 + 0.5;
+        let c = to_s(mine.pos);
+        painter.circle_stroke(c, (24.0 + pulse * 8.0) * scale, Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(255, 118, 36, 110)));
+        painter.circle_filled(c, 18.0 * scale, Color32::from_rgba_unmultiplied(255, 96, 24, 52));
+        painter.circle_filled(c, 7.5 * scale, Color32::from_rgb(255, 168, 42));
+        painter.circle_filled(c, 3.8 * scale, Color32::from_rgb(255, 248, 196));
+    }
+    for mc in &arena.mist_clouds {
+        let c = to_s(mc.pos);
+        let alpha = (mc.ttl.min(1.0) * 72.0) as u8;
+        painter.circle_filled(c, mc.radius * scale, Color32::from_rgba_unmultiplied(206, 222, 236, alpha));
+        painter.circle_filled(
+            to_s(mc.pos + Vec2::new(mc.radius * 0.25, -mc.radius * 0.15)),
+            mc.radius * 0.72 * scale,
+            Color32::from_rgba_unmultiplied(226, 238, 248, alpha),
+        );
     }
 
     // 7. Rectangular Pixel-Art Benders + Magnetic `O` Bending Cursors
@@ -1240,6 +1265,16 @@ fn draw_bender(
         let h_ice = (b.stuck_ice * 4.5).min(BENDER_H * 0.7);
         painter.rect_filled(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), ice_col);
         painter.rect_stroke(rect_s(x - 3.0, y + BENDER_H - h_ice, BENDER_W + 6.0, h_ice), Rounding::same(2.0), Stroke::new(1.2_f32, Color32::from_rgb(225, 248, 255)));
+    }
+    if b.scooter_timer > 0.05 {
+        let sc = to_s(Vec2::new(b.pos.x, b.foot_y() + 2.0));
+        let spin = (time_sec as f32 * 16.0).sin() * 3.0;
+        painter.circle_filled(sc, (17.0 + spin * 0.4) * scale, Color32::from_rgba_unmultiplied(210, 240, 255, 145));
+        painter.circle_stroke(sc, 17.0 * scale, Stroke::new(2.2_f32, Color32::from_rgb(242, 252, 255)));
+    }
+    if b.dash_iframes > 0.02 {
+        let dc = to_s(b.pos);
+        painter.circle_stroke(dc, 34.0 * scale, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 224, 120, 170)));
     }
     if b.crystal_armor > 0.05 {
         let cr = rect_s(x - 4.0, y - 4.0, BENDER_W + 8.0, BENDER_H + 8.0);

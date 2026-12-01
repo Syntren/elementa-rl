@@ -375,6 +375,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
         max_hp: 50.0,
         heat: 0.0,
         ttl: 10.0,
+        is_ice: false,
     });
     let blk_left = arena.blocks.last().unwrap().pos.x - 22.0;
     for _ in 0..8 {
@@ -444,4 +445,34 @@ fn v09_blue_fire_shield_crystal_armor_and_multi_battle_work() {
     assert_eq!(obs_mem.len(), 100);
     assert!(obs_mem.iter().all(|v| v.is_finite()));
     let _ = arena.step_multi(&[Action::default(); 4]);
+}
+
+#[test]
+fn v010_new_elemental_techniques_work_without_breaking_avatar_or_arch() {
+    // Water: Ice Prism Wall (near + Overdrive Mode 4) + Mist Veil (far Mode 4)
+    let mut a_w = Arena::new(Element::Water, Element::Fire, true);
+    a_w.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 2, cursor_power: 0, bend_mode: 6 },
+    ]);
+    assert!(a_w.blocks.iter().any(|b| b.is_ice), "Winter should create an Ice Prism Wall");
+    assert!(!a_w.fire_mines.is_empty(), "Fenix Precise Mode 6 should deploy a Fire Mine");
+
+    // Fire: Solar Beam (Overdrive Mode 4) + Air: Air Scooter (Overdrive Mode 4)
+    let mut a_fa = Arena::new(Element::Fire, Element::Air, true);
+    a_fa.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 2, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 1, cursor_power: 2, bend_mode: 4 },
+    ]);
+    assert!(!a_fa.solar_beams.is_empty(), "Fenix Overdrive Mode 4 should fire a Solar Beam");
+    assert!(a_fa.benders[1].scooter_timer > 0.0, "Avian Overdrive Mode 4 should ride the Air Scooter");
+
+    // Earth: Seismic Ripple (Precise Mode 4) levels pits
+    let mut a_e = Arena::new(Element::Earth, Element::Water, false);
+    a_e.terrain_depth[10] = 100.0;
+    a_e.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 0, bend_mode: 4 },
+        Action::default(),
+    ]);
+    assert!(a_e.terrain_depth[10] < 60.0, "Seismic Ripple should level dug pits");
 }

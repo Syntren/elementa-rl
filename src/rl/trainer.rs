@@ -604,7 +604,7 @@ impl BrainPool {
             let net = if saved.net.matches_current_arch() {
                 saved.net
             } else if let Some(migrated) = saved.net.try_migrate_legacy() {
-                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.9 (100-in Recurrent -> 31 logits)]", elem.display_title());
+                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.10 (100-in Recurrent -> 31 logits)]", elem.display_title());
                 migrated
             } else {
                 skipped_legacy += 1;
@@ -618,7 +618,7 @@ impl BrainPool {
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.9.0); starting fresh v0.9.0 84->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.10.0); starting fresh v0.10.0 84->192->192 brains.",
                 skipped_legacy
             ));
         }

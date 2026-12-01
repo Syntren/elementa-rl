@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.9.0</h1>
+<h1 align="center">ElementaRL v0.10.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,14 @@
 </p>
 
 ---
+
+## What's New in v0.10.0
+
+- **16 New Signature Elemental Techniques for the 4 Base Elements** (100% checkpoint-compatible with `v0.9.0` `100 → 192 → 192 → 31 + 1` via `bend_mode + cursor_range + cursor_power`, leaving Avatar untouched!):
+  - **Winter (Water)**: **Ice Spikes** (erupts vertical spikes from floor), **Water Whip** (grabs & flings enemies/blocks toward cliffs), **Mist Veil** (dense fog cloud that blurs enemy sensors), and **Ice Prism Wall** (solid crystalline barrier that shatters into 8 Ice shards).
+  - **Everest (Earth)**: **Seismic Ripple** (shockwave levels dug pits & launches grounded foes), **Earth Burrow** (underground dash with brief i-frames + upward eruption), **Rock Trap Cage** (raises dual clamping stone walls around the enemy), and **Sandstorm** (gravel + wind + sensor blur).
+  - **Fenix (Fire)**: **Fire Dash** (blazing dash with projectile i-frames), **Ring of Fire** (dual spreading floor flame walls), **Solar Beam** (shield-piercing plasma laser), and **Fire Mines** (proximity explosive embers in mid-air).
+  - **Avian (Air)**: **Air Scooter** (`1.55×` speed spinning air sphere underfoot), **Vacuum Implosion** (yanks enemies & projectiles inward then blasts outward), **Air Scythe** (razor crescent that slices `EarthBlock`s in half), and **Air Step** (crisp mid-air directional dodge).
 
 ## What's New in v0.9.0
 
