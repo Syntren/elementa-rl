@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.5.0</h1>
+<h1 align="center">ElementaRL v0.6.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,20 @@
 </p>
 
 ---
+
+## What's New in v0.6.0
+
+- **Real Physical Orbiting Shields for ALL 4 Elements (No Fake Invincibility!)**:
+  - Replaced the old unbreakable `shield_timer` bubble with **physical orbiting shield particles (`shield_orbit`)** that block/deflect incoming projectiles and **break/dissipate on impact**.
+  - **Air Ring Shield** (Avian / Aaizen), **Shattered Rock Armor (`EarthShard`)** (Everest / Aaizen), **Orbiting Water Shield** (Winter), and **Flame Ring / Swirling Fireball** (Fenix).
+- **Cursor Magnetism (`< < < O`)**: Pull/Magnet modes smoothly magnetize each bender's element to orbit tightly around their `O` cursor (countering gravity while magnetized) and launch violently on Push (`> > > O`).
+- **Realistic Water Buoyancy & Lifting**: Removed the cheesy "jump off liquid water" exploit — benders float buoyantly on water and rise only by physically lifting/magnetizing the water upward beneath them.
+- **Fire-Jet Flight (Newton's 3rd Law)**: Fenix's **Blue Fire Jet** (`mode 3`) generates rocket thrust in the opposite direction — aiming downward lets Fenix hover, fly over pits, and recover from ring-outs!
+- **Anti-Forgetting League RL Upgrades**: Persistent disk-backed **Hall of Fame** (`models/hof/`, up to 10 snapshots per element saved/reloaded across restarts + automatic Peak-Elo archiving), **Adaptive KL Learning Rate** (`5e-5..3.5e-4`), **AdamW decoupled weight decay** (`1e-4`), healthy entropy floor (`0.014`), anti-passive Rest shaping, and anti-tunneling terrain collision.
+- **Live Full Tournament & Elemental Podium Ceremony**: Click **▶ Watch Full Tournament Live** to watch every Bo3/Bo5/Bo7 series live in the arena, ending with all 3 medalists ascending their pedestals using their own elements!
+- **High-Res `240 × 135` 4-Tier Pixel-Art Metaballs, VFX & Fixed Tournament GUI**:
+  - Atmospheric sky gradient, sun glow, grass tufts, cracked/molten rotated earth blocks, beveled orbiting earth shards, magnetic cursor pulse ring, impact/elemental `VfxSpark` bursts, and screen-shake.
+  - Fixed the 3-column stepped **Tournament Podium** (`#2 Silver | #1 Gold | #3 Bronze`) and added **"Watch"** buttons for every tournament match.
 
 ## What's New in v0.5.0
 

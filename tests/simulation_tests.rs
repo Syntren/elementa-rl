@@ -27,7 +27,6 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
 fn water_sph_fluid_spreads_and_freezes_to_ice() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
     let center = Vec2::new(500.0, 480.0);
-    // Spawn dense overlapping water cluster -> SPH pressure should push particles apart!
     for i in 0..8 {
         arena.particles.push(ElemParticle::new(
             0,
@@ -53,7 +52,6 @@ fn water_sph_fluid_spreads_and_freezes_to_ice() {
         after_span
     );
 
-    // Move Winter near water and cast mode 3 (Freeze) -> water crystallizes to Ice!
     arena.benders[0].pos = center - Vec2::new(64.0, 0.0);
     arena.step([
         Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 3 },
@@ -62,6 +60,76 @@ fn water_sph_fluid_spreads_and_freezes_to_ice() {
     assert!(
         arena.particles.iter().any(|p| p.kind == ParticleKind::Ice),
         "Winter's Freeze mode should turn fluid water into solid Ice"
+    );
+}
+
+#[test]
+fn winter_cannot_jump_off_water_but_can_float_on_it() {
+    let mut arena = Arena::new(Element::Water, Element::Fire, false);
+    arena.benders[0].pos = Vec2::new(500.0, 320.0);
+    arena.benders[0].vel = Vec2::ZERO;
+    let foot_y = arena.benders[0].foot_y();
+    for i in 0..6 {
+        arena.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Water,
+            Vec2::new(485.0 + (i as f32) * 6.0, foot_y + 6.0),
+            Vec2::ZERO,
+            8.0,
+            5.0,
+        ));
+    }
+    // Attempt to jump while floating on water -> should NOT get jump impulse (-510)!
+    arena.step([
+        Action { move_dir: 1, jump: 1, cursor_angle: 0, cursor_range: 0, bend_mode: 0 },
+        Action::default(),
+    ]);
+    assert!(
+        arena.benders[0].riding_element,
+        "Winter should be buoyantly supported on fluid water"
+    );
+    assert!(
+        !arena.benders[0].on_ground,
+        "Fluid water should NOT count as solid ground for jumping"
+    );
+    assert!(
+        arena.benders[0].vel.y > -100.0,
+        "Winter should not be able to bunny-hop jump off liquid water (vy={})",
+        arena.benders[0].vel.y
+    );
+}
+
+#[test]
+fn fenix_blue_fire_jet_propels_upward_for_flight() {
+    let mut arena = Arena::new(Element::Fire, Element::Water, false);
+    // Aim Blue Fire straight down (angle 9 = Down) -> Newton's 3rd law rocket thrust lifts Fenix!
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 9, cursor_range: 1, bend_mode: 3 },
+        Action::default(),
+    ]);
+    assert!(
+        arena.benders[0].vel.y < -150.0,
+        "Downward Blue Fire Jet should propel Fenix upward (vy={})",
+        arena.benders[0].vel.y
+    );
+}
+
+#[test]
+fn earth_shatter_and_physical_orbit_shield_work() {
+    let mut arena = Arena::new(Element::Earth, Element::Fire, false);
+    // Mode 3 with range 0 -> spawns physical orbiting EarthShard shield!
+    arena.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, bend_mode: 3 },
+        Action::default(),
+    ]);
+    let orbit_shards = arena
+        .particles
+        .iter()
+        .filter(|p| p.kind == ParticleKind::EarthShard && p.shield_orbit > 0.0)
+        .count();
+    assert!(
+        orbit_shards >= 4,
+        "Everest should be able to create a physical orbiting EarthShard shield"
     );
 }
 
@@ -190,4 +258,20 @@ fn ppo_updates_and_video_tournament_run_cleanly() {
     let summary = run_video_tournament(&pool);
     assert_eq!(summary.group_matches.len(), 6);
     assert_eq!(summary.podium.len(), 3);
+}
+
+#[test]
+fn bender_never_falls_through_solid_ground_at_high_speed() {
+    let mut arena = Arena::new(Element::Fire, Element::Water, false);
+    // Drop Fenix from right above the stage at max terminal velocity (850 px/s)
+    arena.benders[0].pos = Vec2::new(640.0, 520.0);
+    arena.benders[0].vel = Vec2::new(0.0, 850.0);
+    for _ in 0..15 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        arena.benders[0].is_alive() && arena.benders[0].pos.y <= 560.0,
+        "Bender must never tunnel through solid terrain (y={})",
+        arena.benders[0].pos.y
+    );
 }

@@ -4,7 +4,7 @@ pub mod physics;
 
 pub use arena::{
     Action, AirVortex, Arena, Bender, CursorDir, EarthBlock, ElemParticle, FloatingText,
-    LightningBolt, ParticleKind, StepOutcome, WindField, OBS_DIM,
+    LightningBolt, ParticleKind, StepOutcome, VfxSpark, WindField, OBS_DIM,
 };
 pub use elements::Element;
 pub use physics::{

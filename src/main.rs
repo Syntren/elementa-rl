@@ -125,20 +125,20 @@ fn main() {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
                 match pool.load_dir(&load_src) {
                     Ok(n) if n > 0 => println!(
-                        "Auto-resumed {} existing v0.5 brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        "Auto-resumed {} existing v0.6 brains from {} (starting at {} total steps / {:.2}h eq.)",
                         n,
                         load_src.display(),
                         pool.total_env_steps,
                         pool.simulated_hours()
                     ),
                     Ok(_) => println!(
-                        "No existing checkpoints in {} — starting fresh v0.5 neural networks (56->192->192).",
+                        "No existing checkpoints in {} — starting fresh v0.6 neural networks (56->192->192).",
                         load_src.display()
                     ),
                     Err(e) => eprintln!("Note loading checkpoints from {}: {}", load_src.display(), e),
                 }
             } else {
-                println!("--fresh flag set: starting from newly initialized v0.5 neural networks (56->192->192).");
+                println!("--fresh flag set: starting from newly initialized v0.6 neural networks (56->192->192).");
             }
 
             let start_steps = pool.total_env_steps;

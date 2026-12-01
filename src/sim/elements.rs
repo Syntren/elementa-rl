@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The 5 benders from the video:
+/// The 5 benders:
 /// Winter (Water), Everest (Earth), Fenix (Fire), Avian (Air), and Aaizen (Avatar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Element {
@@ -39,7 +39,6 @@ impl Element {
         Self::ALL[i % Self::COUNT]
     }
 
-    /// Character name from the video.
     pub fn bender_name(self) -> &'static str {
         match self {
             Element::Water => "Winter",
@@ -80,53 +79,51 @@ impl Element {
         }
     }
 
-    /// Primary element RGB color (cursor, damage text, highlights).
     pub fn primary_rgb(self) -> [u8; 3] {
         match self {
-            Element::Water => [52, 152, 245],
+            Element::Water => [52, 168, 255],
             Element::Earth => [134, 198, 92],
-            Element::Fire => [244, 92, 44],
-            Element::Air => [235, 200, 95],
-            Element::Avatar => [72, 188, 255],
+            Element::Fire => [255, 108, 44],
+            Element::Air => [238, 206, 102],
+            Element::Avatar => [72, 212, 255],
         }
     }
 
     pub fn max_hp(self) -> f32 {
         match self {
-            Element::Earth => 120.0,
+            Element::Earth => 118.0,
             Element::Avatar => 115.0,
             _ => 100.0,
         }
     }
 
-    /// Knockback resistance multiplier (lower = heavier stance, harder to ring out).
     pub fn knockback_scale(self) -> f32 {
         match self {
-            Element::Earth => 0.72,
+            Element::Earth => 0.76,
             Element::Avatar => 0.90,
             Element::Water => 0.95,
-            Element::Fire => 1.00,
-            Element::Air => 1.08,
+            Element::Fire => 0.98,
+            Element::Air => 1.05,
         }
     }
 
     pub fn move_speed(self) -> f32 {
         match self {
-            Element::Air => 315.0,
-            Element::Avatar => 295.0,
-            Element::Fire => 285.0,
+            Element::Air => 320.0,
+            Element::Avatar => 298.0,
+            Element::Fire => 288.0,
             Element::Water => 278.0,
-            Element::Earth => 262.0,
+            Element::Earth => 260.0,
         }
     }
 
     pub fn jump_speed(self) -> f32 {
         match self {
-            Element::Air => 565.0,
+            Element::Air => 570.0,
             Element::Avatar => 535.0,
             Element::Fire => 515.0,
             Element::Water => 510.0,
-            Element::Earth => 495.0,
+            Element::Earth => 492.0,
         }
     }
 
@@ -136,24 +133,24 @@ impl Element {
             Element::Water => [
                 "Rest",
                 "Water Wave >",
-                "Draw / Ride <",
+                "Magnet / Lift <",
                 "Freeze Ice",
-                "Melt Ice",
+                "Water Shield",
                 "Tidal Surge >",
             ],
             Element::Earth => [
                 "Rest",
-                "Medium Block >",
-                "Lift / Ride <",
-                "Rock Chunks >",
+                "Earth Block >",
+                "Magnet / Lift <",
+                "Shatter Shards",
                 "Earth Pillar",
-                "Hurl Barrage >",
+                "Hurl All >",
             ],
             Element::Fire => [
                 "Rest",
                 "Fire Stream >",
-                "Swirl Ball <",
-                "Blue Fire >",
+                "Magnet / Ball <",
+                "Blue Jet (Fly)",
                 "Lightning",
                 "Throw Ball >",
             ],
@@ -162,15 +159,15 @@ impl Element {
                 "Air Blast >",
                 "Air Pull <",
                 "Air Gust >",
-                "Air Shield",
+                "Air Ring Shield",
                 "Air Vortex",
             ],
             Element::Avatar => [
                 "Rest",
-                "Fire / Blue >",
-                "Water / Ride <",
-                "Earth Block >",
-                "Air Blast/Shd",
+                "Fire / Blue Jet",
+                "Water Magnet <",
+                "Earth / Shards",
+                "Air Blast/Ring",
                 "Ice / Lightning",
             ],
         }

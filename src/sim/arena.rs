@@ -19,10 +19,11 @@ fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> 
     if d >= 145.0 { None } else { Some(FLOOR_Y + d) }
 }
 
-const MAX_PARTICLES: usize = 260;
+const MAX_PARTICLES: usize = 280;
 const MAX_EARTH_BLOCKS: usize = 16;
+const MAX_VFX_SPARKS: usize = 140;
 
-/// Factored multi-discrete action matching the video's movement + bending cursor + bend mode.
+/// Factored multi-discrete action matching movement + bending cursor + bend mode.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Action {
     /// 0 = Left (or Retreat in canonical), 1 = Idle, 2 = Right (or Advance in canonical)
@@ -31,14 +32,13 @@ pub struct Action {
     pub jump: usize,
     /// 0..12 target cursor angle (every 30 deg; 0=E, 3=Up, 6=W, 9=Down)
     pub cursor_angle: usize,
-    /// 0 = Near (64px: riding/shield/close), 1 = Far (170px: throwing/vortex/sniping)
+    /// 0 = Near (64px: orbit/shield/ride/close), 1 = Far (170px: throw/vortex/snipe)
     pub cursor_range: usize,
     /// 0..6 element-specific bend mode (0 = Rest)
     pub bend_mode: usize,
 }
 
 impl Action {
-    /// Mirror horizontal movement & cursor angle across the Y axis.
     #[inline]
     pub fn mirrored(self) -> Self {
         let move_dir = match self.move_dir {
@@ -60,7 +60,7 @@ impl Action {
 pub enum CursorDir {
     None,
     Push, // > > > O
-    Pull, // < < < O
+    Pull, // < < < O (Cursor Magnetism!)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,7 @@ pub enum ParticleKind {
     Fire,
     BlueFire,
     AirWave,
+    EarthShard,
     Steam,
 }
 
@@ -84,8 +85,12 @@ pub struct ElemParticle {
     pub electrified: f32,
     /// Physical temperature in °C: Water ~20, Ice ~-25, Fire ~380, BlueFire ~750, Steam ~120
     pub temp: f32,
-    /// Local SPH fluid density (used for water pressure & metaball cohesion)
+    /// Local SPH fluid density
     pub density: f32,
+    /// >0 when physically magnetized into a breakable orbiting shield ring around `owner`!
+    pub shield_orbit: f32,
+    /// Orbit phase angle (radians) for smooth physical shielding rings
+    pub orbit_angle: f32,
 }
 
 impl ElemParticle {
@@ -103,6 +108,7 @@ impl ElemParticle {
             ParticleKind::Fire => 380.0,
             ParticleKind::BlueFire => 750.0,
             ParticleKind::AirWave => 20.0,
+            ParticleKind::EarthShard => 25.0,
             ParticleKind::Steam => 125.0,
         };
         Self {
@@ -115,6 +121,8 @@ impl ElemParticle {
             electrified: 0.0,
             temp,
             density: 1.0,
+            shield_orbit: 0.0,
+            orbit_angle: 0.0,
         }
     }
 }
@@ -129,7 +137,8 @@ pub struct EarthBlock {
     pub angle: f32,
     pub ang_vel: f32,
     pub hp: f32,
-    pub heat: f32, // 0.0 = brown earth, 1.0 = superheated glowing orange -> shatters
+    pub max_hp: f32,
+    pub heat: f32,
     pub ttl: f32,
 }
 
@@ -163,10 +172,22 @@ pub struct FloatingText {
     pub life: f32,
 }
 
+/// Purely visual VFX spark/ember/droplet/dust particle (only populated when `visual_fx == true`).
+#[derive(Debug, Clone)]
+pub struct VfxSpark {
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub color: [u8; 3],
+    pub size: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub gravity_scale: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Bender {
     pub element: Element,
-    pub pos: Vec2, // Center of rectangular bender
+    pub pos: Vec2,
     pub vel: Vec2,
     pub hp: f32,
     pub max_hp: f32,
@@ -176,12 +197,13 @@ pub struct Bender {
     pub cursor_dir: CursorDir,
     pub on_ground: bool,
     pub riding_element: bool,
-    pub stuck_ice: f32,    // Ice stuck to body makes bender heavier (0..8)
-    pub shield_timer: f32, // Avian / Aaizen circular Air Shield
-    pub avatar_state: f32, // >0 when Aaizen enters Avatar State (<35% HP)
+    pub stuck_ice: f32,
+    /// Derived >0 when bender has >=3 active physical orbiting shield particles (no fake invincibility!)
+    pub shield_timer: f32,
+    pub avatar_state: f32,
     pub avatar_used: bool,
     pub hit_cooldown: f32,
-    pub ko_timer: f32, // >0 when knocked out (greyscale tumble!)
+    pub ko_timer: f32,
     pub ko_angle: f32,
     pub mode_uses: [u64; 6],
     pub damage_dealt: f32,
@@ -258,16 +280,18 @@ impl WindField {
         cy * WIND_COLS + cx
     }
 
-    /// Inject a gas velocity impulse within a radial footprint.
     pub fn add_impulse(&mut self, pos: Vec2, impulse: Vec2, radius: f32) {
-        let min_x = ((pos.x - radius) / WIND_CELL).floor().max(0.0) as usize;
-        let max_x = (((pos.x + radius) / WIND_CELL).ceil() as usize).min(WIND_COLS - 1);
-        let min_y = ((pos.y - radius) / WIND_CELL).floor().max(0.0) as usize;
-        let max_y = (((pos.y + radius) / WIND_CELL).ceil() as usize).min(WIND_ROWS - 1);
+        let min_x_i = ((pos.x - radius) / WIND_CELL).floor().max(0.0) as i32;
+        let max_x_i = (((pos.x + radius) / WIND_CELL).ceil() as i32).min(WIND_COLS as i32 - 1);
+        let min_y_i = ((pos.y - radius) / WIND_CELL).floor().max(0.0) as i32;
+        let max_y_i = (((pos.y + radius) / WIND_CELL).ceil() as i32).min(WIND_ROWS as i32 - 1);
+        if min_x_i > max_x_i || min_y_i > max_y_i {
+            return;
+        }
         let r2 = radius * radius;
-        for cy in min_y..=max_y {
+        for cy in min_y_i as usize..=max_y_i as usize {
             let wy = (cy as f32 + 0.5) * WIND_CELL;
-            for cx in min_x..=max_x {
+            for cx in min_x_i as usize..=max_x_i as usize {
                 let wx = (cx as f32 + 0.5) * WIND_CELL;
                 let dx = wx - pos.x;
                 let dy = wy - pos.y;
@@ -282,7 +306,6 @@ impl WindField {
         }
     }
 
-    /// Bilinearly sample gas velocity at world position `pos`.
     #[inline]
     pub fn sample(&self, pos: Vec2) -> Vec2 {
         let gx = (pos.x / WIND_CELL - 0.5).clamp(0.0, (WIND_COLS - 1) as f32);
@@ -307,7 +330,6 @@ impl WindField {
         Vec2::new(vx0 + (vx1 - vx0) * ty, vy0 + (vy1 - vy0) * ty)
     }
 
-    /// Diffuse + dissipate gas momentum across neighboring cells (fast 4-neighbor Laplacian).
     pub fn step(&mut self) {
         let diff = 0.18f32;
         let decay = 0.935f32;
@@ -350,7 +372,6 @@ impl Default for WindField {
 #[derive(Debug, Clone)]
 pub struct Arena {
     pub benders: [Bender; 2],
-    /// Vertical excavation depth per terrain column (`0.0` = untouched grass, `>=145.0` = open pit).
     pub terrain_depth: [f32; TERRAIN_COLS],
     pub wind: WindField,
     pub particles: Vec<ElemParticle>,
@@ -358,6 +379,8 @@ pub struct Arena {
     pub bolts: Vec<LightningBolt>,
     pub vortices: Vec<AirVortex>,
     pub floating_texts: Vec<FloatingText>,
+    pub vfx: Vec<VfxSpark>,
+    pub screen_shake: f32,
     pub step_count: u32,
     pub visual_fx: bool,
 }
@@ -376,6 +399,8 @@ impl Arena {
             bolts: Vec::with_capacity(4),
             vortices: Vec::with_capacity(4),
             floating_texts: Vec::with_capacity(32),
+            vfx: Vec::with_capacity(if visual_fx { MAX_VFX_SPARKS } else { 0 }),
+            screen_shake: 0.0,
             step_count: 0,
             visual_fx,
         }
@@ -391,6 +416,8 @@ impl Arena {
         self.bolts.clear();
         self.vortices.clear();
         self.floating_texts.clear();
+        self.vfx.clear();
+        self.screen_shake = 0.0;
         self.step_count = 0;
     }
 
@@ -480,11 +507,13 @@ impl Arena {
         // 4. Nearby elemental matter awareness (3)
         let mut near_water = 0.0f32;
         let mut near_fire = 0.0f32;
+        let mut near_earth_shards = 0.0f32;
         for p in &self.particles {
             if (p.pos - me.pos).len_sq() < 220.0 * 220.0 {
                 match p.kind {
                     ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
                     ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
+                    ParticleKind::EarthShard => near_earth_shards += 1.0,
                     _ => {}
                 }
             }
@@ -492,7 +521,7 @@ impl Arena {
         obs[k] = (near_water / 16.0).clamp(0.0, 1.0); k += 1;
         obs[k] = (near_fire / 16.0).clamp(0.0, 1.0); k += 1;
         let near_blk_cnt = self.blocks.iter().filter(|b| (b.pos - me.pos).len_sq() < 240.0 * 240.0).count();
-        obs[k] = (near_blk_cnt as f32 / 4.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = ((near_blk_cnt as f32 + near_earth_shards * 0.25) / 4.0).clamp(0.0, 1.0); k += 1;
 
         // 5. Nearest 2 EarthBlocks (6)
         let mut near_blocks: Vec<(f32, &EarthBlock)> = self
@@ -552,7 +581,6 @@ impl Arena {
         final_out
     }
 
-    /// Smart heuristic opponent used during early curriculum training.
     pub fn scripted_bot_action(&self, idx: usize, rng: &mut impl Rng) -> Action {
         let me = &self.benders[idx];
         let opp = &self.benders[1 - idx];
@@ -584,6 +612,17 @@ impl Arena {
             move_dir = if me.pos.x < WORLD_W * 0.5 { 2 } else { 0 };
         }
 
+        // Firebender uses Blue Jet downward to fly back when offstage!
+        if offstage && me.element == Element::Fire && me.chi > 12.0 {
+            return Action {
+                move_dir,
+                jump: 0,
+                cursor_angle: if me.pos.x < WORLD_W * 0.5 { 8 } else { 10 },
+                cursor_range: 1,
+                bend_mode: 3,
+            };
+        }
+
         let aim_vec = Vec2::new(delta.x + opp.vel.x * 0.18, delta.y + opp.vel.y * 0.12 - 10.0);
         let deg = (-aim_vec.y.atan2(aim_vec.x).to_degrees()).rem_euclid(360.0);
         let cursor_angle = ((deg + 15.0) / 30.0).floor() as usize % 12;
@@ -595,7 +634,7 @@ impl Arena {
 
         let bend_mode = if me.chi < 14.0 {
             0
-        } else if incoming && matches!(me.element, Element::Air | Element::Avatar) {
+        } else if incoming && matches!(me.element, Element::Air | Element::Water) && me.shield_timer <= 0.0 {
             4
         } else {
             match me.element {
@@ -603,7 +642,7 @@ impl Arena {
                     if dist < 240.0 && rng.gen_bool(0.35) { 3 } else if rng.gen_bool(0.22) { 5 } else { 1 }
                 }
                 Element::Earth => {
-                    if dist < 210.0 && rng.gen_bool(0.28) { 4 } else if rng.gen_bool(0.38) { 3 } else { 1 }
+                    if dist < 210.0 && rng.gen_bool(0.25) { 4 } else if rng.gen_bool(0.38) { 3 } else { 1 }
                 }
                 Element::Fire => {
                     if me.chi > 35.0 && dist < 400.0 && rng.gen_bool(0.18) { 4 }
@@ -631,7 +670,18 @@ impl Arena {
 
     pub fn step(&mut self, actions: [Action; 2]) -> StepOutcome {
         self.step_count += 1;
+        self.screen_shake = (self.screen_shake - 22.0 * DT).max(0.0);
         let mut rewards = [-0.0008f32, -0.0008f32];
+
+        // Update derived physical shield indicator from actual orbiting shield particles!
+        for i in 0..2 {
+            let orbit_cnt = self
+                .particles
+                .iter()
+                .filter(|p| p.owner == i && p.shield_orbit > 0.0)
+                .count();
+            self.benders[i].shield_timer = if orbit_cnt >= 3 { 1.0 } else { 0.0 };
+        }
 
         // 1. Bender movement, Avatar State, chi regen, cursor update, and bending execution
         for i in 0..2 {
@@ -640,7 +690,6 @@ impl Arena {
 
             {
                 let b = &mut self.benders[i];
-                b.shield_timer = (b.shield_timer - DT).max(0.0);
                 b.hit_cooldown = (b.hit_cooldown - DT).max(0.0);
                 b.stuck_ice = (b.stuck_ice - 0.55 * DT).max(0.0);
                 b.avatar_state = (b.avatar_state - DT).max(0.0);
@@ -676,7 +725,8 @@ impl Arena {
                 let accel = if b.on_ground || b.riding_element { 14.5 } else { 6.0 };
                 b.vel.x += (target_vx - b.vel.x) * (accel * DT).min(1.0);
 
-                if act.jump == 1 && (b.on_ground || b.riding_element) {
+                // IMPORTANT: Can ONLY jump from solid ground or solid EarthBlocks — NEVER bunny-hop off liquid Water!
+                if act.jump == 1 && b.on_ground {
                     b.vel.y = -b.element.jump_speed() * weight_slow * avatar_boost;
                     b.on_ground = false;
                     b.riding_element = false;
@@ -717,22 +767,26 @@ impl Arena {
             if dist < 440.0 {
                 rewards[i] += 0.0008;
             }
+            // Anti-passive collapse: discourage sitting in Rest when full on Chi and within fighting range
+            if mode == 0 && self.benders[i].chi > 82.0 && dist < 500.0 {
+                rewards[i] -= 0.0022;
+            }
         }
 
         // 2. Step 2D Eulerian Gas/Wind Field & Vortices
         self.update_vortices();
         self.wind.step();
 
-        // 3. Update elemental particles (SPH fluid water + gas coupling + thermal phase changes)
+        // 3. Update elemental particles (SPH fluid water, physical orbiting shields, thermal & shard clashes)
         self.update_particles(&mut rewards);
 
         // 4. Update rigid Earth blocks (gravity, block-block collisions, seismic slam, riding, impact)
         self.update_blocks(&mut rewards);
 
-        // 5. Integrate bender physics
+        // 5. Integrate bender physics (buoyant water lifting, earth standing, wind drag, ring-out)
         self.integrate_benders(&mut rewards);
 
-        // 6. Update visual-only bolts & floating damage numbers
+        // 6. Update visual-only bolts, floating damage numbers & VFX sparks
         for bolt in &mut self.bolts {
             bolt.life -= DT;
         }
@@ -744,6 +798,14 @@ impl Arena {
                 ft.pos.y -= 34.0 * DT;
             }
             self.floating_texts.retain(|t| t.life > 0.0);
+
+            for sp in &mut self.vfx {
+                sp.life -= DT;
+                sp.vel.y += GRAVITY * sp.gravity_scale * DT;
+                sp.vel = sp.vel * 0.96;
+                sp.pos += sp.vel * DT;
+            }
+            self.vfx.retain(|s| s.life > 0.0);
         }
 
         // 7. Check win condition (KO or knocked off stage!)
@@ -798,31 +860,35 @@ impl Arena {
         let mut instant_dmg = 0.0;
 
         match (elem, mode) {
-            // === WINTER (WATER — SPH Liquid + Glacial Ice) ===
+            // === WINTER (WATER — SPH Fluid + Cursor Magnetism + Physical Water Shield) ===
+            // 1: Throw water wave (> > > O)
             (Element::Water, 1) => {
                 if !self.spend_chi(caster, 4.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.spawn_particle_cluster(caster, ParticleKind::Water, pos + dir * 24.0, dir * 500.0, 5, 8.0, 8.5);
-                self.push_particles(caster, &[ParticleKind::Water], pos, dir, 195.0, 550.0);
+                self.push_particles(caster, &[ParticleKind::Water], pos, dir, 200.0, 550.0);
             }
+            // 2: Magnetize & Lift water around cursor `O` (< < < O) — lifting water underfoot buoys Winter up!
             (Element::Water, 2) => {
-                if !self.spend_chi(caster, 1.9) { return 0.0; }
+                if !self.spend_chi(caster, 2.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
                 let water_count = self.count_nearby_particles(&[ParticleKind::Water], pos, 230.0);
-                if water_count < 18 && self.spend_chi(caster, 1.6) {
+                if water_count < 18 && self.spend_chi(caster, 1.5) {
                     self.spawn_particle_cluster(caster, ParticleKind::Water, cursor, Vec2::ZERO, 4, 8.5, 9.0);
                 }
-                self.pull_particles(&[ParticleKind::Water], cursor, 290.0, 22.0, false);
+                self.magnetize_particles(caster, &[ParticleKind::Water], cursor, 300.0, 24.0, false);
             }
+            // 3: Flash-Freeze fluid water near cursor into solid Ice shards
             (Element::Water, 3) => {
                 if !self.spend_chi(caster, 5.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 let mut converted = 0;
                 for p in &mut self.particles {
-                    if p.kind == ParticleKind::Water && (p.pos - cursor).len() < 175.0 {
+                    if p.kind == ParticleKind::Water && (p.pos - cursor).len() < 180.0 {
                         p.kind = ParticleKind::Ice;
                         p.temp = -30.0;
                         p.owner = caster;
+                        p.shield_orbit = 0.0;
                         p.vel = dir * 560.0 + Vec2::new(0.0, -25.0);
                         p.ttl = p.ttl.max(4.2);
                         converted += 1;
@@ -832,26 +898,29 @@ impl Arena {
                     self.spawn_particle_cluster(caster, ParticleKind::Ice, pos + dir * 24.0, dir * 540.0, 3, 8.5, 4.2);
                 }
             }
+            // 4: Physical Orbiting Water Shield (thaws ice & wraps real water around Winter!)
             (Element::Water, 4) => {
-                if !self.spend_chi(caster, 2.0) { return 0.0; }
+                if !self.spend_chi(caster, 5.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
                 for p in &mut self.particles {
-                    if p.kind == ParticleKind::Ice && (p.pos - pos).len() < 300.0 {
+                    if p.kind == ParticleKind::Ice && (p.pos - pos).len() < 260.0 {
                         p.kind = ParticleKind::Water;
                         p.temp = 20.0;
                         p.owner = caster;
                         p.ttl = 8.5;
                     }
                 }
-                self.pull_particles(&[ParticleKind::Water], cursor, 270.0, 18.0, false);
+                self.spawn_orbit_shield(caster, ParticleKind::Water, 4, 12, 8.0, 1.9);
             }
+            // 5: Tidal Surge — launch ALL gathered/orbiting water & ice toward cursor!
             (Element::Water, 5) => {
                 if !self.spend_chi(caster, 5.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.push_particles(caster, &[ParticleKind::Water, ParticleKind::Ice], pos, dir, 270.0, 740.0);
+                self.push_particles(caster, &[ParticleKind::Water, ParticleKind::Ice], pos, dir, 280.0, 740.0);
             }
 
-            // === EVEREST (EARTH — Heavy Rigid Blocks & Walls) ===
+            // === EVEREST (EARTH — Rigid Blocks + Shattered Earth Shards + Rock Shield!) ===
+            // 1: Carve & launch medium earth block (> > > O)
             (Element::Earth, 1) => {
                 if !self.spend_chi(caster, 7.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
@@ -860,6 +929,7 @@ impl Arena {
                     self.hurl_blocks(caster, pos, dir, 260.0, 620.0);
                 }
             }
+            // 2: Magnetize & Lift EarthBlocks + EarthShards around cursor `O` (< < < O)
             (Element::Earth, 2) => {
                 if !self.spend_chi(caster, 2.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
@@ -869,131 +939,178 @@ impl Arena {
                     self.carve_earth_block(caster, carve_x, 52.0, 40.0, 44.0, Vec2::new(0.0, -200.0));
                 }
                 for b in &mut self.blocks {
-                    if (b.pos - cursor).len() < 280.0 {
+                    if (b.pos - cursor).len() < 290.0 {
                         let to_c = cursor - b.pos;
-                        b.vel += (to_c * 15.0 - b.vel * 5.0) * DT;
-                        b.vel.y -= GRAVITY * DT * 0.95;
+                        b.vel += (to_c * 15.5 - b.vel * 5.2) * DT;
+                        b.vel.y -= GRAVITY * DT * 0.96;
                         b.owner = caster;
                     }
                 }
+                self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, 290.0, 22.0, false);
             }
+            // 3: Shatter Earth into physical Rock Shards! (range 0 = orbiting Rock Shield, range 1 = shotgun barrage!)
             (Element::Earth, 3) => {
-                if !self.spend_chi(caster, 4.5) { return 0.0; }
-                self.benders[caster].cursor_dir = CursorDir::Push;
-                let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
-                if !self.carve_earth_block(caster, carve_x, 28.0, 24.0, 24.0, dir * 680.0 + Vec2::new(0.0, -95.0)) {
-                    self.hurl_blocks(caster, pos, dir, 250.0, 680.0);
+                if !self.spend_chi(caster, 5.5) { return 0.0; }
+                // Crumble one nearby block into extra rock shards if available
+                if let Some(bi) = self.blocks.iter().position(|b| (b.pos - cursor).len() < 150.0) {
+                    let b = self.blocks.remove(bi);
+                    self.spawn_vfx_burst(b.pos, [138, 102, 72], 8, 180.0);
+                    if range == 0 {
+                        self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 6, 12, 7.5, 2.2);
+                    } else {
+                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, b.pos, dir * 660.0, 7, 7.5, 4.5);
+                    }
+                } else if range == 0 {
+                    // Carve gravel from ground directly into an orbiting physical Rock Shield!
+                    self.benders[caster].cursor_dir = CursorDir::Pull;
+                    self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 12, 7.5, 2.2);
+                } else {
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
+                    let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                    self.terrain_depth[col] = (self.terrain_depth[col] + 18.0).min(150.0);
+                    let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
+                    self.spawn_particle_cluster(caster, ParticleKind::EarthShard, origin, dir * 680.0 + Vec2::new(0.0, -75.0), 6, 7.5, 4.2);
                 }
             }
+            // 4: Massive Earth Pillar erupting from terrain
             (Element::Earth, 4) => {
                 if !self.spend_chi(caster, 11.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 let spawn_x = cursor.x.clamp(STAGE_LEFT + 28.0, STAGE_RIGHT - 28.0);
                 self.carve_earth_block(caster, spawn_x, 54.0, 92.0, 92.0, Vec2::new(dir.x * 165.0, -360.0));
             }
+            // 5: Hurl ALL nearby EarthBlocks AND EarthShards violently toward cursor!
             (Element::Earth, 5) => {
-                if !self.spend_chi(caster, 5.0) { return 0.0; }
+                if !self.spend_chi(caster, 5.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.hurl_blocks(caster, pos, dir, 300.0, 720.0);
+                self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, 300.0, 760.0);
             }
 
-            // === FENIX (FIRE — Continuous Flames, Swirling Fireball, Blue Fire, Lightning) ===
+            // === FENIX (FIRE — Flames + Cursor Fireball + BLUE FIRE JET FLIGHT + Lightning) ===
+            // 1: Fire Stream (> > > O) + light airborne recoil
             (Element::Fire, 1) => {
                 if !self.spend_chi(caster, 3.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 24.0, dir * 560.0, 4, 8.5, 1.9);
-                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 185.0, 600.0);
+                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 190.0, 600.0);
                 self.wind.add_impulse(pos + dir * 45.0, dir * 75.0 + Vec2::new(0.0, -40.0), 85.0);
+                if !self.benders[caster].on_ground {
+                    self.benders[caster].vel += dir * (-58.0);
+                }
             }
+            // 2: Magnetize Fire into Swirling Fireball at cursor (range 1) OR Flame Ring Shield (range 0)!
             (Element::Fire, 2) => {
-                if !self.spend_chi(caster, 2.8) { return 0.0; }
+                if !self.spend_chi(caster, 3.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 26.0, dir * 180.0, 3, 9.0, 3.0);
-                self.pull_particles(&[ParticleKind::Fire, ParticleKind::BlueFire], cursor, 260.0, 17.5, true);
+                if range == 0 {
+                    self.spawn_orbit_shield(caster, ParticleKind::Fire, 4, 10, 8.5, 1.6);
+                } else {
+                    self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 26.0, dir * 180.0, 3, 9.0, 3.0);
+                    self.magnetize_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], cursor, 270.0, 19.0, true);
+                }
             }
+            // 3: Blue Fire Jet Propulsion! (High-pressure jet — shoots Blue Fire AND propels Fenix in opposite direction!)
             (Element::Fire, 3) => {
-                if !self.spend_chi(caster, 5.5) { return 0.0; }
+                if !self.spend_chi(caster, 5.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.spawn_particle_cluster(caster, ParticleKind::BlueFire, pos + dir * 24.0, dir * 690.0, 3, 8.5, 1.85);
-                self.wind.add_impulse(pos + dir * 55.0, dir * 110.0 + Vec2::new(0.0, -50.0), 90.0);
+                self.spawn_particle_cluster(caster, ParticleKind::BlueFire, pos + dir * 24.0, dir * 720.0, 3, 8.5, 1.75);
+                self.wind.add_impulse(pos + dir * 55.0, dir * 130.0 + Vec2::new(0.0, -45.0), 95.0);
+                // Newton's 3rd law rocket thrust! Aiming down lets Fenix fly & recover from cliffs!
+                let thrust = dir * (-225.0);
+                self.benders[caster].vel.x = (self.benders[caster].vel.x + thrust.x).clamp(-560.0, 560.0);
+                self.benders[caster].vel.y = (self.benders[caster].vel.y + thrust.y).clamp(-540.0, 780.0);
+                if thrust.y < -40.0 {
+                    self.benders[caster].on_ground = false;
+                }
+                self.spawn_vfx_burst(pos + dir * 16.0, [90, 220, 255], 3, 140.0);
             }
+            // 4: Lightning bolt (conducts through water puddles!)
             (Element::Fire, 4) => {
                 if !self.spend_chi(caster, 20.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 instant_dmg += self.cast_lightning(caster, pos, dir);
             }
+            // 5: Throw gathered Fireball / Flame Ring violently toward cursor!
             (Element::Fire, 5) => {
                 if !self.spend_chi(caster, 4.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 280.0, 760.0);
+                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 290.0, 770.0);
                 self.wind.add_impulse(pos + dir * 65.0, dir * 170.0, 120.0);
             }
 
-            // === AVIAN (AIR — Curved Crescent Waves, Fan Gusts, Swirling Shield, 6-Arm Vortex) ===
+            // === AVIAN (AIR — Physical Crescent Waves, Fan Gusts, Breakable Physical Air Ring, Vortex) ===
+            // 1: Air Blast crescent (> > > O)
             (Element::Air, 1) => {
-                if !self.spend_chi(caster, 4.5) { return 0.0; }
+                if !self.spend_chi(caster, 4.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.52, 620.0, 11.0, 0.68);
-                self.wind.add_impulse(pos + dir * 70.0, dir * 260.0, 135.0);
-                self.deflect_nearby_elements(caster, pos + dir * 40.0, dir, 165.0, 520.0);
+                self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.52, 630.0, 11.5, 0.72);
+                self.wind.add_impulse(pos + dir * 70.0, dir * 280.0, 140.0);
+                self.deflect_nearby_elements(caster, pos + dir * 40.0, dir, 175.0, 540.0);
             }
+            // 2: Reverse Air Pull (< < < O)
             (Element::Air, 2) => {
-                if !self.spend_chi(caster, 4.0) { return 0.0; }
+                if !self.spend_chi(caster, 3.8) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                self.spawn_air_crescent(caster, cursor, dir * -1.0, 4, 0.45, 420.0, 10.0, 0.55);
-                self.wind.add_impulse(cursor, dir * -280.0, 160.0);
+                self.spawn_air_crescent(caster, cursor, dir * -1.0, 4, 0.45, 430.0, 10.5, 0.55);
+                self.wind.add_impulse(cursor, dir * -290.0, 165.0);
                 let opp = 1 - caster;
-                if (self.benders[opp].pos - cursor).len() < 195.0 {
-                    let kb = dir * (-200.0 * self.benders[opp].element.knockback_scale());
+                if (self.benders[opp].pos - cursor).len() < 200.0 {
+                    let kb = dir * (-215.0 * self.benders[opp].element.knockback_scale());
                     self.benders[opp].vel += kb;
                 }
-                self.deflect_nearby_elements(caster, cursor, dir * -1.0, 200.0, 420.0);
+                self.deflect_nearby_elements(caster, cursor, dir * -1.0, 210.0, 440.0);
             }
+            // 3: Wide Air Gust fan (> > > O) + downward air-boost recoil!
             (Element::Air, 3) => {
-                if !self.spend_chi(caster, 7.0) { return 0.0; }
+                if !self.spend_chi(caster, 6.8) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.spawn_air_crescent(caster, pos + dir * 26.0, dir, 7, 0.78, 540.0, 12.5, 0.78);
-                self.wind.add_impulse(pos + dir * 90.0, dir * 340.0, 175.0);
-                self.deflect_nearby_elements(caster, pos + dir * 50.0, dir, 210.0, 600.0);
-                // Air-jump recoil when blasting downward!
-                if dir.y > 0.55 {
-                    self.benders[caster].vel.y = (self.benders[caster].vel.y - 200.0).max(-540.0);
+                self.spawn_air_crescent(caster, pos + dir * 26.0, dir, 7, 0.78, 560.0, 12.5, 0.80);
+                self.wind.add_impulse(pos + dir * 90.0, dir * 360.0, 180.0);
+                self.deflect_nearby_elements(caster, pos + dir * 50.0, dir, 220.0, 620.0);
+                if dir.y > 0.50 {
+                    self.benders[caster].vel.y = (self.benders[caster].vel.y - 220.0).max(-560.0);
                 }
             }
+            // 4: Physical Orbiting Air Ring Shield (real breakable orbiting AirWave particles — NO fake invincibility!)
             (Element::Air, 4) => {
-                if !self.spend_chi(caster, 4.8) { return 0.0; }
+                if !self.spend_chi(caster, 6.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                self.benders[caster].shield_timer = 0.52;
-                self.wind.add_impulse(pos, Vec2::new(0.0, -110.0), 100.0);
+                self.spawn_orbit_shield(caster, ParticleKind::AirWave, 5, 10, 12.0, 1.5);
+                self.wind.add_impulse(pos, Vec2::new(0.0, -90.0), 100.0);
             }
+            // 5: Swirling Air Vortex at cursor
             (Element::Air, 5) => {
-                if !self.spend_chi(caster, 11.0) { return 0.0; }
+                if !self.spend_chi(caster, 10.5) { return 0.0; }
                 let pull = range == 0;
                 self.benders[caster].cursor_dir = if pull { CursorDir::Pull } else { CursorDir::Push };
                 self.vortices.push(AirVortex {
                     owner: caster,
                     pos: cursor,
                     pull,
-                    radius: 112.0,
-                    ttl: 1.75,
+                    radius: 115.0,
+                    ttl: 1.8,
                 });
                 if self.vortices.len() > 4 {
                     self.vortices.remove(0);
                 }
             }
 
-            // === AAIZEN (THE AVATAR — ALL 4 ELEMENTS + AVATAR STATE) ===
+            // === AAIZEN (THE AVATAR — ALL 4 PHYSICAL ELEMENTS + AVATAR STATE) ===
+            // 1: Fire / Blue Fire Jet (far = Blue Jet with flight thrust, near = Orange Fire!)
             (Element::Avatar, 1) => {
-                if !self.spend_chi(caster, 4.0) { return 0.0; }
+                if !self.spend_chi(caster, 4.2) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                let kind = if range == 1 || self.benders[caster].avatar_state > 0.0 {
-                    ParticleKind::BlueFire
-                } else {
-                    ParticleKind::Fire
-                };
-                self.spawn_particle_cluster(caster, kind, pos + dir * 24.0, dir * (600.0 * avatar_mult), 3, 8.5, 1.9);
+                let blue = range == 1 || self.benders[caster].avatar_state > 0.0;
+                let kind = if blue { ParticleKind::BlueFire } else { ParticleKind::Fire };
+                self.spawn_particle_cluster(caster, kind, pos + dir * 24.0, dir * (610.0 * avatar_mult), 3, 8.5, 1.9);
                 self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 195.0, 620.0 * avatar_mult);
+                if blue && dir.y > 0.45 {
+                    self.benders[caster].vel += dir * (-160.0);
+                }
             }
+            // 2: Waterbend (near = magnetize/lift water, far = tidal water wave!)
             (Element::Avatar, 2) => {
                 if !self.spend_chi(caster, 3.6) { return 0.0; }
                 if range == 0 {
@@ -1001,33 +1118,43 @@ impl Arena {
                     if self.count_nearby_particles(&[ParticleKind::Water], pos, 200.0) < 14 {
                         self.spawn_particle_cluster(caster, ParticleKind::Water, cursor, Vec2::ZERO, 4, 8.0, 8.0);
                     }
-                    self.pull_particles(&[ParticleKind::Water], cursor, 260.0, 20.0, false);
+                    self.magnetize_particles(caster, &[ParticleKind::Water], cursor, 260.0, 22.0, false);
                 } else {
                     self.benders[caster].cursor_dir = CursorDir::Push;
                     self.spawn_particle_cluster(caster, ParticleKind::Water, pos + dir * 24.0, dir * (550.0 * avatar_mult), 4, 8.0, 7.5);
                     self.push_particles(caster, &[ParticleKind::Water, ParticleKind::Ice], pos, dir, 210.0, 620.0 * avatar_mult);
                 }
             }
+            // 3: Earthbend (near = orbiting EarthShard shield, far = carve & throw EarthBlock!)
             (Element::Avatar, 3) => {
-                if !self.spend_chi(caster, 8.0) { return 0.0; }
-                self.benders[caster].cursor_dir = CursorDir::Push;
-                let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
-                if !self.carve_earth_block(caster, carve_x, 48.0, 40.0, 48.0, dir * (550.0 * avatar_mult) + Vec2::new(0.0, -135.0)) {
-                    self.hurl_blocks(caster, pos, dir, 250.0, 640.0 * avatar_mult);
+                if range == 0 {
+                    if !self.spend_chi(caster, 5.5) { return 0.0; }
+                    self.benders[caster].cursor_dir = CursorDir::Pull;
+                    self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 10, 7.5, 1.8);
+                } else {
+                    if !self.spend_chi(caster, 8.0) { return 0.0; }
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
+                    if !self.carve_earth_block(caster, carve_x, 48.0, 40.0, 48.0, dir * (550.0 * avatar_mult) + Vec2::new(0.0, -135.0)) {
+                        self.hurl_blocks(caster, pos, dir, 250.0, 640.0 * avatar_mult);
+                    }
                 }
             }
+            // 4: Airbend (near = physical breakable Air Ring Shield, far = Crescent Air Blast!)
             (Element::Avatar, 4) => {
-                if !self.spend_chi(caster, 4.8) { return 0.0; }
                 if range == 0 {
+                    if !self.spend_chi(caster, 6.8) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Pull;
-                    self.benders[caster].shield_timer = 0.50;
+                    self.spawn_orbit_shield(caster, ParticleKind::AirWave, 4, 8, 11.5, 1.35);
                 } else {
+                    if !self.spend_chi(caster, 4.5) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Push;
-                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.55, 620.0 * avatar_mult, 11.5, 0.70);
+                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.55, 620.0 * avatar_mult, 11.5, 0.72);
                     self.wind.add_impulse(pos + dir * 75.0, dir * (280.0 * avatar_mult), 145.0);
                     self.deflect_nearby_elements(caster, pos + dir * 45.0, dir, 175.0, 540.0 * avatar_mult);
                 }
             }
+            // 5: Ice Freeze (near) or Lightning (far)
             (Element::Avatar, 5) => {
                 if range == 0 {
                     if !self.spend_chi(caster, 5.0) { return 0.0; }
@@ -1045,7 +1172,50 @@ impl Arena {
         instant_dmg
     }
 
-    /// Prevent Everest / Aaizen from excavating a pit directly beneath their own feet when throwing.
+    /// Spawn physical orbiting shield particles around `caster` (capped at `max_orbit` so it's never infinite!).
+    fn spawn_orbit_shield(
+        &mut self,
+        caster: usize,
+        kind: ParticleKind,
+        count: usize,
+        max_orbit: usize,
+        radius: f32,
+        duration: f32,
+    ) {
+        let existing = self
+            .particles
+            .iter()
+            .filter(|p| p.owner == caster && p.kind == kind && p.shield_orbit > 0.0)
+            .count();
+        let to_spawn = max_orbit.saturating_sub(existing).min(count);
+        let center = self.benders[caster].pos;
+        for k in 0..to_spawn {
+            let ang = (existing + k) as f32 * (std::f32::consts::TAU / max_orbit.max(1) as f32);
+            let mut p = ElemParticle::new(
+                caster,
+                kind,
+                center + Vec2::new(ang.cos() * 44.0, ang.sin() * 44.0),
+                Vec2::ZERO,
+                radius,
+                duration + 0.6,
+            );
+            p.shield_orbit = duration;
+            p.orbit_angle = ang;
+            self.particles.push(p);
+        }
+        // Refresh duration slightly on existing orbit particles of this kind
+        for p in &mut self.particles {
+            if p.owner == caster && p.kind == kind && p.shield_orbit > 0.0 {
+                p.shield_orbit = p.shield_orbit.max(duration * 0.75);
+                p.ttl = p.ttl.max(p.shield_orbit + 0.5);
+            }
+        }
+        if self.particles.len() > MAX_PARTICLES {
+            let excess = self.particles.len() - MAX_PARTICLES;
+            self.particles.drain(0..excess);
+        }
+    }
+
     #[inline]
     fn safe_carve_x(&self, caster_x: f32, target_x: f32, dir_x: f32) -> f32 {
         let mut x = target_x;
@@ -1078,7 +1248,6 @@ impl Arena {
             .count()
     }
 
-    /// Spawn a curved vertical crescent wall/fan of AirWave particles (matching the video's iconic air arcs!).
     #[allow(clippy::too_many_arguments)]
     fn spawn_air_crescent(
         &mut self,
@@ -1149,20 +1318,33 @@ impl Arena {
         for p in &mut self.particles {
             if kinds.contains(&p.kind) && (p.pos - origin).len_sq() <= r2 {
                 p.owner = caster;
+                p.shield_orbit = 0.0; // Release from orbit & launch!
                 p.vel = dir * speed + Vec2::new(0.0, -32.0);
             }
         }
     }
 
-    fn pull_particles(&mut self, kinds: &[ParticleKind], target: Vec2, radius: f32, strength: f32, swirl: bool) {
+    /// True Cursor Magnetism: pulls & orbits matching elements tightly around the `O` cursor!
+    fn magnetize_particles(
+        &mut self,
+        caster: usize,
+        kinds: &[ParticleKind],
+        target: Vec2,
+        radius: f32,
+        strength: f32,
+        swirl: bool,
+    ) {
         let r2 = radius * radius;
         for p in &mut self.particles {
             if kinds.contains(&p.kind) && (p.pos - target).len_sq() <= r2 {
+                p.owner = caster;
+                p.shield_orbit = 0.0;
                 let to_t = target - p.pos;
-                let mut acc = to_t * strength - p.vel * 5.5;
+                let mut acc = to_t * strength - p.vel * 5.6;
+                // Counter gravity while magnetized to the cursor!
+                acc.y -= GRAVITY * 0.92;
                 if swirl {
-                    // Tangential swirl makes gathered Fire form a giant spinning fireball!
-                    let tang = Vec2::new(-to_t.y, to_t.x).normalized() * 320.0;
+                    let tang = Vec2::new(-to_t.y, to_t.x).normalized() * 340.0;
                     acc += tang;
                 }
                 p.vel += acc * DT;
@@ -1178,22 +1360,26 @@ impl Arena {
         }
         let spawn_y = FLOOR_Y + self.terrain_depth[col] - h * 0.5 - 4.0;
         self.terrain_depth[col] = (self.terrain_depth[col] + dig_depth).min(150.0);
+        let max_hp = (w * h * 0.036).max(26.0);
+        let bpos = Vec2::new(STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W, spawn_y);
 
         self.blocks.push(EarthBlock {
             owner,
-            pos: Vec2::new(STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W, spawn_y),
+            pos: bpos,
             vel,
             w,
             h,
             angle: 0.0,
             ang_vel: vel.x * 0.005,
-            hp: (w * h * 0.036).max(26.0),
+            hp: max_hp,
+            max_hp,
             heat: 0.0,
             ttl: 14.0,
         });
         if self.blocks.len() > MAX_EARTH_BLOCKS {
             self.blocks.remove(0);
         }
+        self.spawn_vfx_burst(bpos + Vec2::new(0.0, h * 0.4), [122, 92, 64], 5, 130.0);
         true
     }
 
@@ -1256,6 +1442,8 @@ impl Arena {
                 points: pts,
                 life: 0.26,
             });
+            self.screen_shake = (self.screen_shake + 4.5).min(10.0);
+            self.spawn_vfx_burst(cur, [255, 240, 96], 8, 220.0);
         }
 
         if hit_opp {
@@ -1267,7 +1455,6 @@ impl Arena {
         }
     }
 
-    /// Deflect enemy projectiles and push blocks (without double-stacking bender knockback).
     fn deflect_nearby_elements(&mut self, caster: usize, origin: Vec2, dir: Vec2, radius: f32, strength: f32) {
         let r2 = radius * radius;
         for p in &mut self.particles {
@@ -1275,6 +1462,7 @@ impl Arena {
                 && (p.pos - origin).len_sq() <= r2
             {
                 p.vel = p.vel * 0.35 + dir * (strength * 0.95);
+                p.shield_orbit = 0.0;
                 if p.owner != caster {
                     p.owner = caster;
                 }
@@ -1331,10 +1519,10 @@ impl Arena {
         let len = self.particles.len();
         let mut alive = vec![true; len];
 
-        // --- PASS A: SPH Fluid Physics for Water (Pressure, Cohesion, XSPH Viscosity) ---
+        // --- PASS A: SPH Fluid Physics for non-orbiting Water ---
         let mut water_indices: Vec<usize> = Vec::with_capacity(96);
         for (i, p) in self.particles.iter().enumerate() {
-            if p.kind == ParticleKind::Water {
+            if p.kind == ParticleKind::Water && p.shield_orbit <= 0.0 {
                 water_indices.push(i);
             }
         }
@@ -1398,12 +1586,35 @@ impl Arena {
             }
         }
 
-        // --- PASS B: Integrate kinematics, 2D WindField, Terrain & Solid-Block collisions ---
+        // --- PASS B: Integrate kinematics, Physical Orbiting Shields, WindField & Collisions ---
         for i in 0..len {
             let wind_v = self.wind.sample(self.particles[i].pos);
+            let owner_pos = self.benders[self.particles[i].owner].pos;
             let p = &mut self.particles[i];
             p.ttl -= DT;
             p.electrified = (p.electrified - DT).max(0.0);
+
+            if p.shield_orbit > 0.0 {
+                // Physical orbiting shield particle! Moves around owner in a real physical ring.
+                p.shield_orbit = (p.shield_orbit - DT).max(0.0);
+                let spin_speed = match p.kind {
+                    ParticleKind::AirWave => 8.5,
+                    ParticleKind::Fire | ParticleKind::BlueFire => 6.8,
+                    ParticleKind::Water => 5.5,
+                    ParticleKind::EarthShard => 4.8,
+                    _ => 5.0,
+                };
+                p.orbit_angle += spin_speed * DT;
+                let orbit_r = 45.0;
+                let target_pt = owner_pos + Vec2::new(p.orbit_angle.cos() * orbit_r, p.orbit_angle.sin() * orbit_r);
+                let to_pt = target_pt - p.pos;
+                p.vel = to_pt * 18.0;
+                p.pos += p.vel * DT;
+                if p.ttl <= 0.0 {
+                    alive[i] = false;
+                }
+                continue;
+            }
 
             match p.kind {
                 ParticleKind::Water => {
@@ -1426,6 +1637,11 @@ impl Arena {
                         p.kind = ParticleKind::Water;
                         p.ttl = p.ttl.max(6.0);
                     }
+                }
+                ParticleKind::EarthShard => {
+                    p.vel.y += GRAVITY * 0.96 * DT;
+                    p.vel += wind_v * (0.30 * DT);
+                    p.vel.x *= 0.994;
                 }
                 ParticleKind::Fire | ParticleKind::BlueFire => {
                     let buoy = if p.kind == ParticleKind::BlueFire { 165.0 } else { 130.0 };
@@ -1461,7 +1677,7 @@ impl Arena {
                 continue;
             }
 
-            // Terrain floor collision (Water pools smoothly & splashes!)
+            // Terrain floor collision
             if let Some(surf_y) = surface_at_depth(&self.terrain_depth, p.pos.x) {
                 if p.pos.y + p.radius >= surf_y {
                     p.pos.y = surf_y - p.radius;
@@ -1474,9 +1690,9 @@ impl Arena {
                             p.vel.y = -p.vel.y * 0.06;
                             p.vel.x *= 0.95;
                         }
-                        ParticleKind::Ice => {
-                            p.vel.y = -p.vel.y * 0.18;
-                            p.vel.x *= 0.90;
+                        ParticleKind::Ice | ParticleKind::EarthShard => {
+                            p.vel.y = -p.vel.y * 0.22;
+                            p.vel.x *= 0.85;
                         }
                         ParticleKind::Fire | ParticleKind::BlueFire => {
                             p.vel.y = -32.0;
@@ -1502,21 +1718,13 @@ impl Arena {
             let target = 1 - p_owner;
             let t_pos = self.benders[target].pos;
 
-            // Air Shield repulsion around opponent
-            if self.benders[target].shield_timer > 0.0 && (p_pos - t_pos).len() < 56.0 {
-                let out_dir = (p_pos - t_pos).normalized();
-                self.particles[i].vel = out_dir * 520.0;
-                self.particles[i].owner = target;
-                rewards[target] += 0.12;
-                continue;
-            }
-
-            // EarthBlocks physically block ALL enemy projectiles (Fire, Water, Ice, AND AirWave!)
+            // EarthBlocks physically block ALL enemy projectiles!
             let mut hit_block = false;
             for blk in &mut self.blocks {
                 let dx = p_pos.x - blk.pos.x;
                 let dy = p_pos.y - blk.pos.y;
-                if dx.abs() < blk.w * 0.5 + p_rad && dy.abs() < blk.h * 0.5 + p_rad {
+                let bound = blk.w.max(blk.h) * 0.62 + p_rad;
+                if dx.abs() < bound && dy.abs() < bound {
                     match p_kind {
                         ParticleKind::Fire | ParticleKind::BlueFire => {
                             blk.heat += if p_kind == ParticleKind::BlueFire { 0.15 } else { 0.085 };
@@ -1528,23 +1736,61 @@ impl Arena {
                             break;
                         }
                         ParticleKind::Water => {
-                            if dx.abs() / blk.w > dy.abs() / blk.h {
-                                self.particles[i].vel.x = dx.signum() * self.particles[i].vel.x.abs().max(85.0) * 0.55;
-                            } else {
-                                self.particles[i].vel.y = dy.signum() * self.particles[i].vel.y.abs().max(55.0) * 0.35;
+                            // True rotated rigid-body <-> fluid displacement & splash!
+                            let (sin_a, cos_a) = (-blk.angle).sin_cos();
+                            let lx = dx * cos_a - dy * sin_a;
+                            let ly = dx * sin_a + dy * cos_a;
+                            let hw = blk.w * 0.5 + p_rad;
+                            let hh = blk.h * 0.5 + p_rad;
+                            let pen_x = hw - lx.abs();
+                            let pen_y = hh - ly.abs();
+                            if pen_x > 0.0 && pen_y > 0.0 {
+                                let (n_lx, n_ly, push_d) = if pen_x < pen_y {
+                                    (if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, pen_x + 1.5)
+                                } else {
+                                    (0.0, if ly >= 0.0 { 1.0 } else { -1.0 }, pen_y + 1.5)
+                                };
+                                // Rotate normal back to world space
+                                let (sin_w, cos_w) = blk.angle.sin_cos();
+                                let n = Vec2::new(
+                                    n_lx * cos_w - n_ly * sin_w,
+                                    n_lx * sin_w + n_ly * cos_w,
+                                );
+                                // 1. Eject water particle physically outside the solid rock!
+                                self.particles[i].pos += n * push_d;
+                                // 2. Transfer block momentum + splash impulse to the water!
+                                let rel_v = blk.vel - p_vel;
+                                let rel_n = rel_v.dot(n).max(0.0);
+                                let tang = Vec2::new(-n.y, n.x);
+                                let splash_side = if (i % 2) == 0 { 1.0 } else { -1.0 };
+                                self.particles[i].vel = blk.vel * 0.92
+                                    + n * (135.0 + rel_n * 0.75)
+                                    + tang * (splash_side * (35.0 + rel_n * 0.25));
+                                // 3. Hydrodynamic drag & cooling on the earth block
+                                blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
+                                blk.heat = (blk.heat - 0.06).max(0.0);
+                                if self.visual_fx && rel_v.len() > 160.0 && (i % 3 == 0) {
+                                    let sp_pos = self.particles[i].pos;
+                                    self.vfx.push(VfxSpark {
+                                        pos: sp_pos,
+                                        vel: n * 160.0 + Vec2::new(splash_side * 70.0, -90.0),
+                                        color: [110, 210, 255],
+                                        size: 3.5,
+                                        life: 0.30,
+                                        max_life: 0.30,
+                                        gravity_scale: 0.65,
+                                    });
+                                }
                             }
-                            blk.vel += p_vel * (0.014 / blk.mass());
-                            blk.heat = (blk.heat - 0.05).max(0.0);
                             break;
                         }
-                        ParticleKind::Ice => {
+                        ParticleKind::Ice | ParticleKind::EarthShard => {
                             blk.hp -= 3.5;
-                            blk.vel += p_vel * (0.028 / blk.mass());
+                            blk.vel += p_vel * (0.03 / blk.mass());
                             hit_block = true;
                             break;
                         }
                         ParticleKind::AirWave => {
-                            // AirWave is blocked by solid earth wall & transfers momentum!
                             blk.vel += p_vel * (0.065 / blk.mass());
                             blk.ang_vel += p_vel.x * 0.002 / blk.mass();
                             hit_block = true;
@@ -1567,12 +1813,16 @@ impl Arena {
                 let (dmg, kb, color, extra_reward) = match p_kind {
                     ParticleKind::Water => {
                         let d = (2.4 + speed * 0.011).clamp(2.4, 9.5);
-                        (d, p_vel.normalized() * 130.0, [52, 152, 245], 0.0)
+                        (d, p_vel.normalized() * 130.0, [52, 168, 255], 0.0)
                     }
                     ParticleKind::Ice => {
                         self.benders[target].stuck_ice = (self.benders[target].stuck_ice + 1.15).min(8.0);
                         let d = (4.6 + speed * 0.015).clamp(4.6, 14.0);
                         (d, p_vel.normalized() * 160.0, [144, 224, 255], 0.14)
+                    }
+                    ParticleKind::EarthShard => {
+                        let d = (4.0 + speed * 0.014).clamp(4.0, 14.5);
+                        (d, p_vel.normalized() * 165.0 + Vec2::new(0.0, -40.0), [184, 142, 102], 0.05)
                     }
                     ParticleKind::Fire => {
                         (3.6, p_vel.normalized() * 80.0, [255, 138, 43], 0.0)
@@ -1581,7 +1831,6 @@ impl Arena {
                         (5.4, p_vel.normalized() * 110.0, [64, 196, 255], 0.04)
                     }
                     ParticleKind::AirWave => {
-                        // Balanced video-accurate Air: low HP chip (1.8), crisp knockback!
                         (1.8, p_vel.normalized() * 175.0 + Vec2::new(0.0, -45.0), [224, 247, 250], 0.04)
                     }
                     ParticleKind::Steam => (0.0, Vec2::ZERO, [200, 200, 200], 0.0),
@@ -1590,40 +1839,109 @@ impl Arena {
                     self.deal_damage(p_owner, target, dmg, kb, color);
                     rewards[p_owner] += dmg * 0.10 + extra_reward;
                     rewards[target] -= dmg * 0.07;
+                    self.spawn_vfx_burst(p_pos, color, 4, 170.0);
                 }
                 alive[i] = false;
             }
         }
 
-        // --- PASS C: Pairwise Thermal & Elemental Interactions ---
+        // --- PASS C: Physical Shield Blocking & Pairwise Elemental Interactions ---
         for i in 0..len {
             if !alive[i] { continue; }
             let ki = self.particles[i].kind;
-            if !matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire) {
-                continue;
-            }
+            if ki == ParticleKind::Steam { continue; }
             let pi = self.particles[i].pos;
-            for j in 0..len {
-                if !alive[j] || i == j { continue; }
+            let oi = self.particles[i].owner;
+            let orb_i = self.particles[i].shield_orbit > 0.0;
+
+            for j in (i + 1)..len {
+                if !alive[j] { continue; }
                 let kj = self.particles[j].kind;
-                if matches!(kj, ParticleKind::Water | ParticleKind::Ice) {
-                    if (pi - self.particles[j].pos).len_sq() < 26.0 * 26.0 {
-                        self.particles[i].kind = ParticleKind::Steam;
-                        self.particles[i].temp = 120.0;
-                        self.particles[i].vel = Vec2::new(0.0, -75.0);
-                        self.particles[i].ttl = 0.7;
-                        if kj == ParticleKind::Ice {
-                            self.particles[j].kind = ParticleKind::Water;
-                            self.particles[j].temp = 25.0;
-                            self.particles[j].ttl = 7.5;
-                        } else {
-                            self.particles[j].kind = ParticleKind::Steam;
-                            self.particles[j].temp = 120.0;
-                            self.particles[j].vel = Vec2::new(0.0, -65.0);
-                            self.particles[j].ttl = 0.7;
+                if kj == ParticleKind::Steam { continue; }
+                let oj = self.particles[j].owner;
+                let orb_j = self.particles[j].shield_orbit > 0.0;
+
+                let d2 = (pi - self.particles[j].pos).len_sq();
+                if d2 > 26.0 * 26.0 {
+                    continue;
+                }
+
+                // 1. Physical Orbiting Shield particle intercepts hostile incoming projectile!
+                if oi != oj && (orb_i != orb_j) {
+                    let (shield_idx, atk_idx) = if orb_i { (i, j) } else { (j, i) };
+                    let s_kind = self.particles[shield_idx].kind;
+                    let s_owner = self.particles[shield_idx].owner;
+                    let s_pos = self.particles[shield_idx].pos;
+                    match s_kind {
+                        ParticleKind::AirWave => {
+                            // Air ring particle deflects the projectile back & dissipates!
+                            let out = (self.particles[atk_idx].pos - self.benders[s_owner].pos).normalized();
+                            self.particles[atk_idx].vel = out * 500.0;
+                            self.particles[atk_idx].owner = s_owner;
+                            alive[shield_idx] = false;
+                            rewards[s_owner] += 0.10;
+                            self.spawn_vfx_burst(s_pos, [220, 240, 255], 3, 120.0);
+                            break;
                         }
-                        break;
+                        ParticleKind::EarthShard => {
+                            // Orbiting rock shard blocks & shatters both!
+                            alive[shield_idx] = false;
+                            alive[atk_idx] = false;
+                            rewards[s_owner] += 0.10;
+                            self.spawn_vfx_burst(s_pos, [150, 114, 80], 4, 140.0);
+                            break;
+                        }
+                        ParticleKind::Water => {
+                            // Water shield absorbs hit (or steams fire!)
+                            alive[shield_idx] = false;
+                            if matches!(self.particles[atk_idx].kind, ParticleKind::Fire | ParticleKind::BlueFire) {
+                                self.particles[atk_idx].kind = ParticleKind::Steam;
+                                self.particles[atk_idx].vel = Vec2::new(0.0, -70.0);
+                                self.particles[atk_idx].ttl = 0.7;
+                            } else {
+                                alive[atk_idx] = false;
+                            }
+                            rewards[s_owner] += 0.10;
+                            self.spawn_vfx_burst(s_pos, [80, 190, 255], 4, 120.0);
+                            break;
+                        }
+                        ParticleKind::Fire | ParticleKind::BlueFire => {
+                            // Flame ring incinerates incoming water/ice/air!
+                            alive[shield_idx] = false;
+                            alive[atk_idx] = false;
+                            rewards[s_owner] += 0.08;
+                            self.spawn_vfx_burst(s_pos, [255, 168, 48], 4, 150.0);
+                            break;
+                        }
+                        _ => {}
                     }
+                }
+
+                // 2. Fire + Water -> Steam, Fire + Ice -> Melt
+                let is_fire_i = matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire);
+                let is_fire_j = matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire);
+                let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice);
+                let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice);
+
+                if (is_fire_i && is_wet_j) || (is_fire_j && is_wet_i) {
+                    let (f_idx, w_idx) = if is_fire_i { (i, j) } else { (j, i) };
+                    self.particles[f_idx].kind = ParticleKind::Steam;
+                    self.particles[f_idx].temp = 120.0;
+                    self.particles[f_idx].vel = Vec2::new(0.0, -75.0);
+                    self.particles[f_idx].ttl = 0.7;
+                    self.particles[f_idx].shield_orbit = 0.0;
+                    if self.particles[w_idx].kind == ParticleKind::Ice {
+                        self.particles[w_idx].kind = ParticleKind::Water;
+                        self.particles[w_idx].temp = 25.0;
+                        self.particles[w_idx].ttl = 7.5;
+                    } else {
+                        self.particles[w_idx].kind = ParticleKind::Steam;
+                        self.particles[w_idx].temp = 120.0;
+                        self.particles[w_idx].vel = Vec2::new(0.0, -65.0);
+                        self.particles[w_idx].ttl = 0.7;
+                        self.particles[w_idx].shield_orbit = 0.0;
+                    }
+                    break;
                 }
             }
         }
@@ -1660,22 +1978,27 @@ impl Arena {
 
             if b.heat >= 1.0 || b.hp <= 0.0 {
                 alive[i] = false;
-                if b.w > 30.0 {
+                let bpos = b.pos;
+                let bw = b.w;
+                let bowner = b.owner;
+                if bw > 30.0 {
                     for s in [-1.0f32, 1.0] {
                         debris_to_spawn.push(EarthBlock {
-                            owner: b.owner,
-                            pos: b.pos + Vec2::new(s * 12.0, -6.0),
+                            owner: bowner,
+                            pos: bpos + Vec2::new(s * 12.0, -6.0),
                             vel: Vec2::new(s * 175.0, -190.0),
                             w: 22.0,
                             h: 20.0,
                             angle: s * 0.3,
                             ang_vel: s * 4.5,
                             hp: 16.0,
+                            max_hp: 16.0,
                             heat: 0.75,
                             ttl: 3.5,
                         });
                     }
                 }
+                self.spawn_vfx_burst(bpos, [255, 130, 38], 8, 200.0);
                 continue;
             }
 
@@ -1693,7 +2016,6 @@ impl Arena {
                         b.vel.y = 0.0;
                     }
                     b.vel.x *= 0.82;
-                    // Settle angle smoothly toward nearest 90-degree multiple
                     let snap = (b.angle / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
                     b.angle += (snap - b.angle) * 0.18;
                     b.ang_vel *= 0.7;
@@ -1706,11 +2028,14 @@ impl Arena {
                             self.benders[opp].vel.x += dx.signum() * 125.0;
                             self.benders[opp].on_ground = false;
                         }
+                        if self.visual_fx {
+                            self.screen_shake = (self.screen_shake + 3.5).min(8.0);
+                            self.spawn_vfx_burst(Vec2::new(blk_pos.x, surf_y - 4.0), [140, 108, 76], 6, 160.0);
+                        }
                     }
                 }
             }
 
-            // Air Shield deflects incoming EarthBlocks!
             let owner = self.blocks[i].owner;
             let target = 1 - owner;
             let t_pos = self.benders[target].pos;
@@ -1720,12 +2045,24 @@ impl Arena {
             let b_h = self.blocks[i].h;
             let speed = b_vel.len();
 
-            if self.benders[target].shield_timer > 0.0 && (b_pos - t_pos).len() < 64.0 {
-                let out_dir = (b_pos - t_pos).normalized();
-                self.blocks[i].vel = out_dir * (360.0 / self.blocks[i].mass());
-                self.blocks[i].owner = target;
-                rewards[target] += 0.14;
-                continue;
+            // Physical orbiting shield particles can slow/deflect an incoming EarthBlock (consuming 2 orbit particles!)
+            if speed > 115.0 && (b_pos - t_pos).len() < 64.0 {
+                let mut consumed = 0usize;
+                for p in &mut self.particles {
+                    if p.owner == target && p.shield_orbit > 0.0 && consumed < 2 {
+                        p.ttl = 0.0;
+                        p.shield_orbit = 0.0;
+                        consumed += 1;
+                    }
+                }
+                if consumed >= 2 {
+                    let out_dir = (b_pos - t_pos).normalized();
+                    self.blocks[i].vel = out_dir * (300.0 / self.blocks[i].mass());
+                    self.blocks[i].owner = target;
+                    rewards[target] += 0.14;
+                    self.spawn_vfx_burst(b_pos, [215, 235, 250], 6, 180.0);
+                    continue;
+                }
             }
 
             // Crushing impact damage on opponent bender
@@ -1733,14 +2070,18 @@ impl Arena {
                 && (b_pos.x - t_pos.x).abs() < (b_w + BENDER_W) * 0.50
                 && (b_pos.y - t_pos.y).abs() < (b_h + BENDER_H) * 0.50
             {
-                let mass_factor = (b_w * b_h / 1600.0).clamp(0.55, 2.2);
-                let dmg = (speed * 0.045 * mass_factor).clamp(10.0, 44.0);
-                let kb = b_vel.normalized() * (220.0 * mass_factor) + Vec2::new(0.0, -120.0);
+                let mass_factor = (b_w * b_h / 1600.0).clamp(0.55, 2.1);
+                let dmg = (speed * 0.042 * mass_factor).clamp(9.0, 42.0);
+                let kb = b_vel.normalized() * (215.0 * mass_factor) + Vec2::new(0.0, -115.0);
                 self.deal_damage(owner, target, dmg, kb, [188, 150, 110]);
                 rewards[owner] += dmg * 0.10;
                 rewards[target] -= dmg * 0.07;
                 self.blocks[i].vel = self.blocks[i].vel * 0.32;
                 self.blocks[i].hp -= 10.0;
+                if self.visual_fx {
+                    self.screen_shake = (self.screen_shake + 4.0).min(9.0);
+                    self.spawn_vfx_burst(b_pos, [162, 126, 90], 7, 190.0);
+                }
             }
         }
 
@@ -1805,7 +2146,7 @@ impl Arena {
             self.benders[i].on_ground = false;
             self.benders[i].riding_element = false;
 
-            // 1. Water-cloud / fluid wave riding!
+            // 1. TRUE FLUID WATER BUOYANCY & LIFTING (Cannot jump off water! Must lift water to rise!)
             let bx = self.benders[i].pos.x;
             let foot = self.benders[i].foot_y();
             let mut support_n = 0;
@@ -1813,26 +2154,37 @@ impl Arena {
             let mut avg_vx = 0.0f32;
             for p in &self.particles {
                 if p.kind == ParticleKind::Water
-                    && (p.pos.x - bx).abs() < 40.0
-                    && p.pos.y >= foot - 14.0
-                    && p.pos.y <= foot + 40.0
+                    && p.shield_orbit <= 0.0
+                    && (p.pos.x - bx).abs() < 42.0
+                    && p.pos.y >= foot - 16.0
+                    && p.pos.y <= foot + 36.0
                 {
                     support_n += 1;
                     avg_vx += p.vel.x;
                     avg_vy += p.vel.y;
                 }
             }
-            if support_n >= 3 {
+            if support_n >= 4 {
                 let n = support_n as f32;
-                let target_vy = (avg_vy / n).clamp(-360.0, 40.0);
-                if self.benders[i].vel.y > target_vy {
-                    self.benders[i].vel.y = target_vy;
+                let w_vx = avg_vx / n;
+                let w_vy = avg_vy / n;
+                // Archimedes buoyancy counters gravity & damps sinking into liquid
+                let buoy_strength = (n / 6.0).clamp(0.65, 1.08);
+                self.benders[i].vel.y -= GRAVITY * buoy_strength * DT;
+                if self.benders[i].vel.y > 15.0 {
+                    self.benders[i].vel.y *= 0.86;
                 }
-                self.benders[i].vel.x += (avg_vx / n - self.benders[i].vel.x) * 4.5 * DT;
+                // If the water itself is magnetized/lifted upward, it physically carries the bender up!
+                if w_vy < -15.0 {
+                    let lift_target = w_vy.clamp(-340.0, 0.0);
+                    self.benders[i].vel.y += (lift_target - self.benders[i].vel.y) * (8.5 * DT).min(1.0);
+                }
+                self.benders[i].vel.x += (w_vx - self.benders[i].vel.x) * (4.0 * DT);
                 self.benders[i].riding_element = true;
+                // Explicitly DO NOT set `on_ground = true` so benders cannot bunny-hop off water!
             }
 
-            // 2. Earth-block riding!
+            // 2. Solid Earth-block standing & riding! (Solid rock DOES allow jumping!)
             for blk in &self.blocks {
                 let top = blk.pos.y - blk.h * 0.5;
                 if (bx - blk.pos.x).abs() < (blk.w + BENDER_W) * 0.48
@@ -1848,12 +2200,33 @@ impl Arena {
                 }
             }
 
-            // 3. Stage terrain collision
-            if let Some(surf_y) = self.terrain_surface_at(self.benders[i].pos.x) {
-                if self.benders[i].foot_y() >= surf_y && prev_foot <= surf_y + 24.0 {
-                    self.benders[i].pos.y = surf_y - BENDER_H * 0.5;
-                    self.benders[i].vel.y = 0.0;
-                    self.benders[i].on_ground = true;
+            // 3. Rock-solid stage terrain collision (prevents high-speed tunneling & pit-wall clipping!)
+            let cur_x = self.benders[i].pos.x;
+            let foot_samples = [cur_x, cur_x - 9.0, cur_x + 9.0];
+            let mut best_surf: Option<f32> = None;
+            for sx in foot_samples {
+                if let Some(sy) = self.terrain_surface_at(sx) {
+                    best_surf = Some(match best_surf {
+                        Some(prev) => prev.min(sy),
+                        None => sy,
+                    });
+                }
+            }
+            if let Some(surf_y) = best_surf {
+                if self.benders[i].foot_y() >= surf_y {
+                    // Always catch landings from above or minor steps (up to 72px) without tunneling!
+                    if prev_foot <= surf_y + 72.0 {
+                        self.benders[i].pos.y = surf_y - BENDER_H * 0.5;
+                        self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
+                        self.benders[i].on_ground = true;
+                    } else if let Some(center_surf) = self.terrain_surface_at(cur_x) {
+                        // Deep inside solid dirt column (e.g. pushed sideways from a deep pit) -> eject upward safely!
+                        if self.benders[i].foot_y() >= center_surf {
+                            self.benders[i].pos.y = center_surf - BENDER_H * 0.5;
+                            self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
+                            self.benders[i].on_ground = true;
+                        }
+                    }
                 }
             }
 
@@ -1872,6 +2245,31 @@ impl Arena {
                 rewards[i] -= 1.2;
                 rewards[1 - i] += 1.2;
             }
+        }
+    }
+
+    fn spawn_vfx_burst(&mut self, origin: Vec2, color: [u8; 3], count: usize, speed: f32) {
+        if !self.visual_fx {
+            return;
+        }
+        let mut rng = rand::thread_rng();
+        for _ in 0..count {
+            let ang = rng.gen_range(0.0..std::f32::consts::TAU);
+            let spd = rng.gen_range(speed * 0.35..speed);
+            let life = rng.gen_range(0.22..0.52);
+            self.vfx.push(VfxSpark {
+                pos: origin,
+                vel: Vec2::new(ang.cos() * spd, ang.sin() * spd - 45.0),
+                color,
+                size: rng.gen_range(2.5..5.5),
+                life,
+                max_life: life,
+                gravity_scale: 0.45,
+            });
+        }
+        if self.vfx.len() > MAX_VFX_SPARKS {
+            let excess = self.vfx.len() - MAX_VFX_SPARKS;
+            self.vfx.drain(0..excess);
         }
     }
 

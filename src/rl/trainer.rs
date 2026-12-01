@@ -99,6 +99,8 @@ pub struct BrainPool {
     /// Pairwise win-rate tracking `matchup_wins[a][b]` for PFSP opponent prioritization.
     matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
     matchup_games: [[u64; Element::COUNT]; Element::COUNT],
+    pub best_elo: [f32; Element::COUNT],
+    pub adaptive_lr: f32,
     pub train_iters: u64,
     pub ppo_cfg: PpoConfig,
     pub total_env_steps: u64,
@@ -157,6 +159,8 @@ impl BrainPool {
             history_pool,
             matchup_wins: [[0; Element::COUNT]; Element::COUNT],
             matchup_games: [[0; Element::COUNT]; Element::COUNT],
+            best_elo: [1000.0; Element::COUNT],
+            adaptive_lr: ppo_cfg.lr,
             train_iters: 0,
             ppo_cfg,
             total_env_steps: 0,
@@ -176,12 +180,11 @@ impl BrainPool {
         self.total_env_steps as f32 / 216_000.0
     }
 
-    /// Smoothly annealed learning rate & entropy coefficient based on total simulated steps.
+    /// Adaptive KL learning rate + healthy entropy floor (never freezes at 100M+ steps or collapses to Rest!).
     fn current_schedules(&self) -> (f32, f32) {
-        let progress = (self.total_env_steps as f32 / 8_000_000.0).clamp(0.0, 1.0);
-        let lr = self.ppo_cfg.lr * (1.0 - 0.65 * progress); // 3e-4 -> ~1.05e-4
-        let ent = (self.ppo_cfg.ent_coef * (1.0 - 0.62 * progress)).max(0.007);
-        (lr, ent)
+        let progress = (self.total_env_steps as f32 / 12_000_000.0).clamp(0.0, 1.0);
+        let ent = (self.ppo_cfg.ent_coef * (1.0 - 0.32 * progress)).max(0.014);
+        (self.adaptive_lr, ent)
     }
 
     /// Pick a PFSP opponent element (prioritizes harder / closer matchups across all 5 elements).
@@ -218,12 +221,17 @@ impl BrainPool {
     pub fn train_iteration(&mut self, num_envs: usize, steps_per_env: usize) -> UpdateMetrics {
         self.train_iters += 1;
 
-        // Snapshot into Hall-of-Fame every 25 iterations (keep rolling 6 per element)
-        if self.train_iters % 25 == 0 {
-            for e in 0..Element::COUNT {
+        // Snapshot into Hall-of-Fame every 20 iterations OR on new Peak Elo (keep up to 10 diverse snapshots per element!)
+        for e in 0..Element::COUNT {
+            let new_peak = self.stats[e].elo > self.best_elo[e] + 25.0;
+            if new_peak {
+                self.best_elo[e] = self.stats[e].elo;
+            }
+            if self.train_iters % 20 == 0 || new_peak {
                 self.history_pool[e].push(self.nets[e].clone());
-                if self.history_pool[e].len() > 6 {
-                    self.history_pool[e].remove(0);
+                if self.history_pool[e].len() > 10 {
+                    // Keep the very first (earliest) + most recent 9 for maximum diversity!
+                    self.history_pool[e].remove(1);
                 }
             }
         }
@@ -526,6 +534,15 @@ impl BrainPool {
             agg.mean_reward /= active;
             agg.approx_kl /= active;
         }
+        // Adaptive KL learning-rate controller: brakes on KL spikes to stop catastrophic forgetting!
+        if self.ppo_cfg.target_kl > 0.0 && agg.approx_kl.is_finite() {
+            if agg.approx_kl > self.ppo_cfg.target_kl * 1.4 {
+                self.adaptive_lr = (self.adaptive_lr * 0.88).max(5e-5);
+            } else if agg.approx_kl < self.ppo_cfg.target_kl * 0.45 {
+                self.adaptive_lr = (self.adaptive_lr * 1.04).min(3.5e-4);
+            }
+        }
+
         self.last_metrics = agg.clone();
         agg
     }
@@ -543,6 +560,18 @@ impl BrainPool {
             let json = serde_json::to_string(&payload)
                 .map_err(|e| format!("Serialize error for {}: {}", elem, e))?;
             fs::write(&path, json).map_err(|e| format!("Write error {:?}: {}", path, e))?;
+        }
+        // Persist Hall-of-Fame historical league snapshots to disk (fixes catastrophic forgetting across restarts!)
+        let hof_dir = dir.join("hof");
+        if fs::create_dir_all(&hof_dir).is_ok() {
+            for elem in Element::ALL {
+                let idx = elem.index();
+                for (k, snap) in self.history_pool[idx].iter().enumerate() {
+                    if let Ok(json) = serde_json::to_string(snap) {
+                        let _ = fs::write(hof_dir.join(format!("{}_{}.json", elem.slug(), k)), json);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -574,6 +603,27 @@ impl BrainPool {
                 "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.4.0); starting fresh v0.4.0 56->192->192 brains.",
                 skipped_legacy
             ));
+        }
+        // Reload persistent Hall-of-Fame historical snapshots if present
+        let hof_dir = dir.join("hof");
+        if hof_dir.exists() {
+            for elem in Element::ALL {
+                let idx = elem.index();
+                self.history_pool[idx].clear();
+                for k in 0..10 {
+                    let hp = hof_dir.join(format!("{}_{}.json", elem.slug(), k));
+                    if let Ok(text) = fs::read_to_string(&hp) {
+                        if let Ok(net) = serde_json::from_str::<ActorCriticNet>(&text) {
+                            if net.matches_current_arch() {
+                                self.history_pool[idx].push(net);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for e in 0..Element::COUNT {
+            self.best_elo[e] = self.stats[e].elo.max(1000.0);
         }
         self.total_env_steps = self.stats.iter().map(|s| s.total_steps).sum::<u64>() / 2;
         Ok(loaded)

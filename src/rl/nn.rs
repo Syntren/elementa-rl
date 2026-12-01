@@ -351,13 +351,15 @@ fn apply_adam(
     bc1: f32,
     bc2: f32,
 ) {
+    let weight_decay = 1e-4_f32;
     for i in 0..layer.w.len() {
         let g = grad.dw[i] * scale;
         state.mw[i] = beta1 * state.mw[i] + (1.0 - beta1) * g;
         state.vw[i] = beta2 * state.vw[i] + (1.0 - beta2) * g * g;
         let m_hat = state.mw[i] / bc1;
         let v_hat = state.vw[i] / bc2;
-        layer.w[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+        // AdamW decoupled weight decay keeps tanh neurons plastic over 100M+ steps
+        layer.w[i] -= lr * (m_hat / (v_hat.sqrt() + eps) + weight_decay * layer.w[i]);
     }
     for i in 0..layer.b.len() {
         let g = grad.db[i] * scale;

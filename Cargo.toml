@@ -1,9 +1,9 @@
 [package]
 name = "elementa-rl"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Syntren"]
-description = "1-to-1 physics-based elemental bending Deep RL (PPO) simulation in pure Rust with pixel-art metaball fluid water, physical crescent air gas, rotated rigid earth, League PPO, and wgpu GPU compute shaders."
+description = "Physical elemental bending Deep RL (PPO) simulation in pure Rust with cursor-magnetized matter, physical elemental shields, SPH fluid water, fire-jet flight, 240x135 metaball VFX, League PPO, and wgpu GPU compute shaders."
 license = "MIT"
 readme = "README.md"
 keywords = ["reinforcement-learning", "ppo", "wgpu", "gpu", "physics", "sph"]
