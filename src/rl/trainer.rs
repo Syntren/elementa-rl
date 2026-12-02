@@ -1155,7 +1155,7 @@ impl BrainPool {
             let net = if saved.net.matches_current_arch() {
                 saved.net
             } else if let Some(migrated) = saved.net.try_migrate_legacy() {
-                eprintln!("[Weight Surgery: migrated {} -> v0.13 Dual-Cursor (100-in GRU -> 57 logits)]", elem.display_title());
+                eprintln!("[Weight Surgery: migrated {} -> v0.16 Dual-Cursor (100-in GRU -> 60 logits)]", elem.display_title());
                 migrated
             } else {
                 skipped_legacy += 1;

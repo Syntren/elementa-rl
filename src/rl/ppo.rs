@@ -155,6 +155,7 @@ pub fn ppo_update(
                     tr.action.left_range,
                     tr.action.left_power,
                     tr.action.left_mode,
+                    tr.action.shape_mode,
                 ];
 
                 let mut probs = [0.0f32; TOTAL_LOGITS];
@@ -393,6 +394,7 @@ pub fn bc_supervised_update(
                     s.action.left_range,
                     s.action.left_power,
                     s.action.left_mode,
+                    s.action.shape_mode,
                 ];
                 let mut d_logits = [0.0f32; TOTAL_LOGITS];
                 let mut off = 0usize;

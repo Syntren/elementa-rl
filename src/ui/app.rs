@@ -509,7 +509,7 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Avatar => {
-                        // Avatar State removed in v0.15.0
+                        // Avatar State removed in v0.16.0
                         let kinds = [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave];
                         let k = kinds[(self.timer * 30.0) as usize % kinds.len()];
                         self.fx_arena.particles.push(ElemParticle::new(
@@ -523,7 +523,7 @@ impl PodiumCeremony {
                     }
                 }
             } else if idx == 0 && b.element == Element::Avatar {
-                // Avatar State removed in v0.15.0
+                // Avatar State removed in v0.16.0
             }
         }
 
@@ -627,10 +627,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.15 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.16 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.15 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.16 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -871,6 +871,7 @@ impl ElementaApp {
             left_range: 1,
             left_power: 1,
             left_mode: 0,
+            shape_mode: 0,
         };
 
         ctx.input(|i| {
@@ -941,6 +942,11 @@ impl ElementaApp {
                 act.left_mode = 6;
             } else if i.pointer.secondary_down() {
                 act.left_mode = if act.bend_mode > 0 { act.bend_mode } else { 4 };
+            }
+            if i.key_down(egui::Key::G) {
+                act.shape_mode = 1;
+            } else if i.key_down(egui::Key::H) {
+                act.shape_mode = 2;
             }
         });
         act
@@ -1562,7 +1568,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.15", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.16", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -2546,7 +2552,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.15 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.16 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

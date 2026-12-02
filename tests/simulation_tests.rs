@@ -554,6 +554,7 @@ fn v013_dual_cursor_weight_surgery_wet_status_and_muon_work() {
         left_range: 1,
         left_power: 1,
         left_mode: 1,
+        shape_mode: 0,
     };
     arena.step([dual_act, Action::default()]);
     assert_eq!(arena.benders[0].cursor2_dir, CursorDir::Push);
@@ -673,4 +674,53 @@ fn v015_mud_wet_block_obsidian_storm_cloud_meteor_and_batch4_work() {
     let batch = net.forward_batch_4([&obs, &obs, &obs, &obs]);
     assert!((single.value - batch[0].value).abs() < 1e-4);
     assert!((single.logits[0] - batch[3].logits[0]).abs() < 1e-4);
+}
+
+
+#[test]
+fn v016_flick_dual_synergy_counter_bend_shape_and_tilt_work() {
+    use elementa_rl::rl::nn::{ActorCriticNet, LinearLayer, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
+    use elementa_rl::sim::{Action, Arena, EarthBlock, Element, Vec2, NET_IN};
+
+    // 1. Lossless Weight Surgery from v0.15 (57 logits) -> v0.16 (60 logits)
+    let mut rng = rand::thread_rng();
+    let legacy_57 = ActorCriticNet {
+        fc1: LinearLayer::new_xavier(NET_IN, HIDDEN_1, 1.414, &mut rng),
+        fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, &mut rng),
+        actor: LinearLayer::new_xavier(HIDDEN_2, 57, 0.05, &mut rng),
+        critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, &mut rng),
+    };
+    let mig = legacy_57.try_migrate_legacy().expect("Should migrate 57 -> 60 logits");
+    assert_eq!(mig.actor.out_dim, TOTAL_LOGITS);
+    assert_eq!(&mig.actor.b[0..57], &legacy_57.actor.b[0..57]);
+
+    // 2. Dual-Hand Synergy Compression: converging R & L cursors triggers Monolith for Earth!
+    let mut arena = Arena::new(Element::Earth, Element::Water, false);
+    let converge = Action {
+        move_dir: 1, jump: 0,
+        cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2,
+        left_angle: 0, left_range: 1, left_power: 1, left_mode: 2,
+        shape_mode: 1,
+    };
+    let blks_before = arena.blocks.len();
+    arena.step([converge, Action::default()]);
+    assert!(arena.blocks.len() > blks_before, "Converging Earth cursors must compress a Monolith!");
+    assert!(arena.benders[0].synergy_cd > 0.5);
+
+    // 3. Tilted EarthBlock + Counter-Bend Hijack by Earthbender!
+    let mut t_arena = Arena::new(Element::Earth, Element::Earth, false);
+    let target_pt = t_arena.benders[0].pos + Vec2::new(68.0, -68.0);
+    t_arena.blocks.push(EarthBlock {
+        owner: 1, pos: target_pt, vel: Vec2::ZERO,
+        w: 44.0, h: 44.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
+        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false,
+    });
+    let hijack_tilt = Action {
+        move_dir: 1, jump: 0,
+        cursor_angle: 1, cursor_range: 1, cursor_power: 1, bend_mode: 2,
+        ..Default::default()
+    };
+    t_arena.step([hijack_tilt, Action::default()]);
+    assert_eq!(t_arena.blocks[0].owner, 0, "Earthbender must hijack enemy EarthBlock!");
+    assert!(t_arena.blocks[0].angle.abs() > 0.005, "EarthBlock must tilt toward cursor angle!");
 }

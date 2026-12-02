@@ -52,6 +52,9 @@ pub struct Action {
     /// 0..7 left-hand full element-specific bend mode (identical 7 modes as right hand!)
     #[serde(default)]
     pub left_mode: usize,
+    /// 0..3 Flow Shape Modifier (0=Lance narrow/fast, 1=Wall wide shield/ramp, 2=Ring spinning orbit)
+    #[serde(default)]
+    pub shape_mode: usize,
 }
 
 impl Action {
@@ -73,6 +76,7 @@ impl Action {
             left_range: self.left_range,
             left_power: self.left_power,
             left_mode: self.left_mode,
+            shape_mode: self.shape_mode,
         }
     }
 }
@@ -376,6 +380,15 @@ pub struct Bender {
     pub cursor2_dir: CursorDir,
     pub cursor2_power: f32,
     pub left_mode_active: usize,
+    /// Cursor Flick / Gesture velocity (v0.16.0)
+    pub prev_cursor_pos: Vec2,
+    pub cursor_vel: Vec2,
+    pub prev_cursor2_pos: Vec2,
+    pub cursor2_vel: Vec2,
+    /// Flow Shape Modifier (0=Lance, 1=Wall, 2=Ring)
+    pub shape_mode: usize,
+    /// Cooldown between Dual-Hand Compressed Synergy casts
+    pub synergy_cd: f32,
     /// Wet status timer (1.5x Lightning damage, 0.6x regular Fire damage)
     pub wet_timer: f32,
     pub on_ground: bool,
@@ -421,6 +434,12 @@ impl Bender {
             cursor2_dir: CursorDir::None,
             cursor2_power: 1.0,
             left_mode_active: 0,
+            prev_cursor_pos: pos + Vec2::new(facing * 90.0, 0.0),
+            cursor_vel: Vec2::ZERO,
+            prev_cursor2_pos: pos + Vec2::new(-facing * 64.0, -14.0),
+            cursor2_vel: Vec2::ZERO,
+            shape_mode: 0,
+            synergy_cd: 0.0,
             wet_timer: 0.0,
             on_ground: false,
             riding_element: false,
@@ -1082,7 +1101,7 @@ impl Arena {
         let opp = &self.benders[opp_idx];
         let delta = opp.pos - me.pos;
         let dist = delta.len().max(1.0);
-        let toward_center = if me.pos.x < WORLD_W * 0.5 { 2usize } else { 0usize };
+        let toward_center = if me.pos.x < WORLD_W * 0.5 { 2usize  } else { 0usize };
         let offstage = me.pos.x < STAGE_LEFT + 35.0 || me.pos.x > STAGE_RIGHT - 35.0;
 
         // Movement & ledge safety
@@ -1130,7 +1149,7 @@ impl Arena {
             } else {
                 1
             };
-            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 2) % 12, left_range: 0, left_power: 1, left_mode: 0 };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 2) % 12, left_range: 0, left_power: 1, left_mode: 0 , shape_mode: 0 };
         }
 
         // --- LV.2+ OFFSTAGE RECOVERY (Blue Jet / Air Step / Water Lift!) ---
@@ -1140,7 +1159,7 @@ impl Arena {
                     return Action {
                         move_dir: toward_center,
                         jump: 0,
-                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 8 } else { 10 },
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 8  } else { 10 },
                         cursor_range: 2,
                         cursor_power: 2,
                         bend_mode: 3,
@@ -1148,13 +1167,14 @@ impl Arena {
                         left_range: 0,
                         left_power: 1,
                         left_mode: 0,
+                        shape_mode: 0,
                     };
                 }
                 Element::Air => {
                     return Action {
                         move_dir: toward_center,
                         jump: 1,
-                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1 } else { 5 },
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1  } else { 5 },
                         cursor_range: 2,
                         cursor_power: 0,
                         bend_mode: 6,
@@ -1162,6 +1182,7 @@ impl Arena {
                         left_range: 0,
                         left_power: 1,
                         left_mode: 2,
+                        shape_mode: 0,
                     };
                 }
                 Element::Water => {
@@ -1176,13 +1197,13 @@ impl Arena {
                         left_range: 0,
                         left_power: 1,
                         left_mode: 2,
-                    };
+                     shape_mode: 0 };
                 }
                 Element::Avatar => {
                     return Action {
                         move_dir: toward_center,
                         jump: 1,
-                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1 } else { 5 },
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1  } else { 5 },
                         cursor_range: 2,
                         cursor_power: 0,
                         bend_mode: 4,
@@ -1190,6 +1211,7 @@ impl Arena {
                         left_range: 0,
                         left_power: 1,
                         left_mode: 2,
+                        shape_mode: 0,
                     };
                 }
                 Element::Earth => {}
@@ -1209,7 +1231,7 @@ impl Arena {
         // --- LV.2 TACTICIAN: active defense + solid fundamentals ---
         if level == TeacherLevel::Tactician {
             if me.chi < 10.0 {
-                return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
             }
             if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
                 let (m, r, pwr) = match me.element {
@@ -1219,7 +1241,7 @@ impl Arena {
                     Element::Air => (4, 0, 1),
                     Element::Avatar => (4, 0, 1),
                 };
-                return Action { move_dir, jump, cursor_angle, cursor_range: r, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                return Action { move_dir, jump, cursor_angle, cursor_range: r, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
             }
             let bend_mode = match me.element {
                 Element::Water => if rng.gen_bool(0.30) { 6 } else if dist < 260.0 && rng.gen_bool(0.35) { 3 } else { 1 },
@@ -1228,135 +1250,135 @@ impl Arena {
                 Element::Air => if dist < 240.0 { 3 } else if rng.gen_bool(0.30) { 6 } else { 1 },
                 Element::Avatar => if me.chi > 28.0 && rng.gen_bool(0.20) { 5 } else { rng.gen_range(1..=6) },
             };
-            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
         }
 
         // --- LV.3 GRANDMASTER: full v0.10/v0.11 combos, counters & mobility! ---
         if me.chi < 7.0 {
-            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
         }
 
         // Fire / Avatar burning on self -> instantly ABSORB & fire back!
         if me.burn_timer > 0.1 && matches!(me.element, Element::Fire | Element::Avatar) {
-            return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 1, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+            return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 1, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
         }
 
         match me.element {
             Element::Water => {
                 if incoming_blk {
                     // Ice Prism Wall against boulders!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if incoming_proj && me.shield_timer <= 0.0 {
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 1, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 1, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp_near_cliff && dist < 220.0 {
                     // Water Whip ring-out!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp.on_ground && dist < 260.0 && rng.gen_bool(0.42) {
                     // Ice Spikes from floor!
-                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist > 260.0 && rng.gen_bool(0.18) {
                     // Mist Veil to blur enemy sensors!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 1, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 1, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 let (m, pwr) = if rng.gen_bool(0.40) { (6, 2) } else if rng.gen_bool(0.35) { (3, 1) } else { (1, 2) };
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } }
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Earth => {
                 if incoming_proj && me.crystal_armor <= 0.0 {
                     // Crystal Armor + Rock Shield!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist > 220.0 && dist < 420.0 && me.on_ground && rng.gen_bool(0.20) {
                     // Earth Burrow ambush!
-                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp.on_ground && dist < 340.0 && rng.gen_bool(0.28) {
                     // Rock Trap Cage!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp.on_ground && dist < 380.0 && rng.gen_bool(0.18) {
                     // Seismic Ripple!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 let has_blk = self.blocks.iter().any(|b| !b.is_ice && (b.pos - me.pos).len() < 260.0);
                 let (m, pwr) = if has_blk && rng.gen_bool(0.45) { (5, 2) } else if rng.gen_bool(0.35) { (1, 2) } else { (3, 2) };
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } }
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Fire => {
                 if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
                     // Blue Fire Shield (Overdrive Mode 2 near)!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if enemy_shield && me.chi > 20.0 && dist < 520.0 {
                     // Solar Beam pierces shields!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist < 240.0 && me.chi > 14.0 && rng.gen_bool(0.32) {
                     // Combustion Blast!
-                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 6, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 6, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist < 170.0 && rng.gen_bool(0.24) {
                     // Ring of Fire!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist > 300.0 && rng.gen_bool(0.20) {
                     // Fire Dash closing!
-                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if rng.gen_bool(0.15) {
                     // Fire Mine trap!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 6, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 6, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 let (m, pwr) = if rng.gen_bool(0.45) { (1, 2) } else { (3, 2) };
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } }
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Air => {
                 if incoming_blk {
                     // Air Scythe slices EarthBlocks in half!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 1, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if incoming_proj && me.shield_timer <= 0.0 {
                     // Air Scooter / Air Ring Shield!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp_near_cliff && dist < 240.0 && rng.gen_bool(0.38) {
                     // Vacuum Implosion!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if dist < 230.0 && rng.gen_bool(0.35) {
                     // Air Gust!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 let (m, pwr) = if rng.gen_bool(0.40) { (6, 2) } else if rng.gen_bool(0.35) { (1, 2) } else { (5, 1) };
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } }
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Avatar => {
                 if incoming_blk {
                     // Air Scythe!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if incoming_proj && me.crystal_armor <= 0.0 {
                     // Crystal Armor!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if enemy_shield && me.chi > 20.0 && dist < 520.0 {
                     // Solar Beam!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp.on_ground && dist < 260.0 && rng.gen_bool(0.32) {
                     // Ice Spikes!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if opp.on_ground && dist < 340.0 && rng.gen_bool(0.25) {
                     // Rock Trap Cage!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } };
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 let m = rng.gen_range(1..=6);
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 } }
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
         }
     }
@@ -1445,15 +1467,26 @@ impl Arena {
                 let dir = angle_index_to_dir(act.cursor_angle);
                 let dist = range_index_to_dist(act.cursor_range);
                 let pwr = power_index_to_scale(act.cursor_power);
+                b.prev_cursor_pos = b.cursor_pos;
                 b.cursor_pos = b.pos + dir * dist;
+                let raw_cv = (b.cursor_pos - b.prev_cursor_pos) * (1.0 / DT);
+                let cv_len = raw_cv.len();
+                b.cursor_vel = if cv_len > 900.0 { raw_cv * (900.0 / cv_len) } else { raw_cv };
                 b.cursor_power = pwr;
+
                 let dir2 = angle_index_to_dir(act.left_angle);
                 let dist2 = range_index_to_dist(act.left_range);
                 let pwr2 = power_index_to_scale(act.left_power);
+                b.prev_cursor2_pos = b.cursor2_pos;
                 b.cursor2_pos = b.pos + dir2 * dist2;
+                let raw_cv2 = (b.cursor2_pos - b.prev_cursor2_pos) * (1.0 / DT);
+                let cv2_len = raw_cv2.len();
+                b.cursor2_vel = if cv2_len > 900.0 { raw_cv2 * (900.0 / cv2_len) } else { raw_cv2 };
                 b.cursor2_dir = CursorDir::None;
                 b.cursor2_power = pwr2;
                 b.left_mode_active = act.left_mode % 7;
+                b.shape_mode = act.shape_mode % 3;
+                b.synergy_cd = (b.synergy_cd - DT).max(0.0);
                 if dir.x.abs() > 0.12 {
                     b.facing = dir.x.signum();
                 } else {
@@ -1506,6 +1539,16 @@ impl Arena {
                 }
                 if mode > 0 && act.cursor_angle != act.left_angle && i < 2 {
                     rewards[i] += 0.0020;
+                }
+                if mode > 0
+                    && self.benders[i].synergy_cd <= 0.0
+                    && (self.benders[i].cursor_pos - self.benders[i].cursor2_pos).len() < 62.0
+                {
+                    let syn_dmg = self.execute_dual_hand_synergy(i);
+                    if i < 2 {
+                        rewards[i] += 0.04 + syn_dmg * 0.10;
+                        rewards[1 - i] -= syn_dmg * 0.07;
+                    }
                 }
             }
 
@@ -1844,16 +1887,117 @@ impl Arena {
         }
     }
 
+    /// Dual-Hand Synergy Compression (v0.16.0): when R & L cursors converge (<62px) while both active!
+    fn execute_dual_hand_synergy(&mut self, caster: usize) -> f32 {
+        if !self.spend_chi(caster, 10.0) {
+            return 0.0;
+        }
+        self.benders[caster].synergy_cd = 1.1;
+        let elem = self.benders[caster].element;
+        let pos = self.benders[caster].pos;
+        let mid = (self.benders[caster].cursor_pos + self.benders[caster].cursor2_pos) * 0.5;
+        let dir = (mid - pos).normalized();
+
+        match elem {
+            Element::Water => {
+                for k in 0..5 {
+                    self.particles.push(ElemParticle::new(
+                        caster,
+                        if k % 2 == 0 { ParticleKind::Water } else { ParticleKind::Ice },
+                        mid + dir * (k as f32 * 10.0),
+                        dir * 920.0,
+                        8.5,
+                        4.0,
+                    ));
+                }
+                self.trim_particles();
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "HYDRO LANCE!".to_string(), color: [72, 224, 255], life: 0.85 });
+                }
+                self.push_sfx(SfxEvent::Water);
+            }
+            Element::Fire => {
+                for k in 0..6 {
+                    let ang = k as f32 * (std::f32::consts::TAU / 6.0);
+                    self.particles.push(ElemParticle::new(
+                        caster,
+                        ParticleKind::BlueFire,
+                        mid + Vec2::new(ang.cos() * 12.0, ang.sin() * 12.0),
+                        dir * 780.0,
+                        13.5,
+                        2.6,
+                    ));
+                }
+                self.trim_particles();
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "SOLAR SPHERE!".to_string(), color: [96, 228, 255], life: 0.85 });
+                    self.screen_shake = (self.screen_shake + 4.5).min(11.0);
+                }
+                self.push_sfx(SfxEvent::Explosion);
+            }
+            Element::Air => {
+                self.vortices.push(AirVortex { owner: caster, pos: mid, pull: true, radius: 155.0, ttl: 2.8, on_fire: false });
+                if self.vortices.len() > 4 { self.vortices.remove(0); }
+                self.wind.add_impulse(mid, dir * 420.0, 180.0);
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "GRAV ORB!".to_string(), color: [224, 248, 255], life: 0.85 });
+                }
+                self.push_sfx(SfxEvent::Air);
+            }
+            Element::Earth => {
+                let tilt = dir.y.atan2(dir.x).clamp(-0.85, 0.85);
+                self.blocks.push(EarthBlock {
+                    owner: caster,
+                    pos: mid,
+                    vel: dir * 610.0 + Vec2::new(0.0, -80.0),
+                    w: 66.0,
+                    h: 66.0,
+                    angle: tilt,
+                    ang_vel: dir.x * 2.5,
+                    hp: 145.0,
+                    max_hp: 145.0,
+                    heat: 0.0,
+                    ttl: 12.0,
+                    is_ice: false,
+                    wet: 0.0,
+                    is_obsidian: false,
+                });
+                if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -34.0), text: "MONOLITH!".to_string(), color: [168, 224, 120], life: 0.85 });
+                    self.screen_shake = (self.screen_shake + 5.0).min(11.0);
+                }
+                self.push_sfx(SfxEvent::Earth);
+            }
+            Element::Avatar => {
+                for (k, kind) in [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave, ParticleKind::Ice].iter().enumerate() {
+                    let ang = k as f32 * (std::f32::consts::TAU / 4.0);
+                    let d_k = (dir + Vec2::new(ang.cos() * 0.25, ang.sin() * 0.25)).normalized();
+                    self.particles.push(ElemParticle::new(caster, *kind, mid, d_k * 820.0, 10.5, 3.0));
+                }
+                self.trim_particles();
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -32.0), text: "ELEMENTAL NOVA!".to_string(), color: [128, 240, 255], life: 0.90 });
+                    self.screen_shake = (self.screen_shake + 5.5).min(12.0);
+                }
+                self.push_sfx(SfxEvent::Explosion);
+            }
+        }
+        0.0
+    }
+
     /// Full symmetrical Left-Hand bending: executes the exact same 7-mode elemental arsenal
     /// as the right hand at `cursor2_pos` with `cursor2_power` (sharing the bender's Chi pool)!
     fn execute_left_hand_full(&mut self, caster: usize, lmode: usize, lrange: usize, lpower: f32) -> f32 {
         let saved_pos = self.benders[caster].cursor_pos;
         let saved_dir = self.benders[caster].cursor_dir;
         let saved_pwr = self.benders[caster].cursor_power;
+        let saved_vel = self.benders[caster].cursor_vel;
 
         self.benders[caster].cursor_pos = self.benders[caster].cursor2_pos;
         self.benders[caster].cursor_dir = CursorDir::None;
         self.benders[caster].cursor_power = lpower;
+        self.benders[caster].cursor_vel = self.benders[caster].cursor2_vel;
 
         let dmg = self.execute_bending(caster, lmode, lrange, lpower);
 
@@ -1862,6 +2006,7 @@ impl Arena {
         self.benders[caster].cursor_pos = saved_pos;
         self.benders[caster].cursor_dir = saved_dir;
         self.benders[caster].cursor_power = saved_pwr;
+        self.benders[caster].cursor_vel = saved_vel;
         dmg
     }
 
@@ -2088,12 +2233,41 @@ impl Arena {
                     self.carve_earth_block(caster, carve_x, 52.0, 40.0, 44.0, Vec2::new(0.0, -200.0));
                 }
                 let mag_r = 300.0 * power.clamp(0.8, 1.35);
+                let my_cvel = self.benders[caster].cursor_vel;
+                let target_tilt = dir.y.atan2(dir.x).clamp(-0.85, 0.85);
+                let opp_idx = self.nearest_enemy(caster);
+                let opp_cur = self.benders[opp_idx].cursor_pos;
+                let opp_pwr = self.benders[opp_idx].cursor_power;
+                let opp_active = self.benders[opp_idx].cursor_dir != CursorDir::None;
+                let mut hijacked_pos: Option<Vec2> = None;
                 for b in &mut self.blocks {
-                    if (b.pos - cursor).len() < mag_r {
+                    let d = (b.pos - cursor).len();
+                    if d < mag_r {
+                        if b.owner != caster && opp_active {
+                            let my_dom = power / (d + 40.0);
+                            let opp_dom = opp_pwr / ((b.pos - opp_cur).len() + 40.0);
+                            if my_dom < opp_dom {
+                                continue;
+                            }
+                            hijacked_pos = Some(b.pos);
+                        }
                         let to_c = cursor - b.pos;
-                        b.vel += (to_c * (15.5 * power) - b.vel * 5.2) * DT;
+                        b.vel += (to_c * (15.5 * power) - b.vel * 4.8 + my_cvel * 2.8) * DT;
                         b.vel.y -= GRAVITY * DT * 0.96;
                         b.owner = caster;
+                        let ang_err = target_tilt - b.angle;
+                        b.ang_vel = (b.ang_vel * 0.82 + ang_err * 9.0 * DT).clamp(-4.5, 4.5);
+                        b.angle = (b.angle + ang_err * 4.5 * DT).clamp(-0.85, 0.85);
+                    }
+                }
+                if let Some(hp) = hijacked_pos {
+                    if self.visual_fx {
+                        self.floating_texts.push(FloatingText {
+                            pos: hp + Vec2::new(0.0, -36.0),
+                            text: "HIJACK!".to_string(),
+                            color: [255, 224, 96],
+                            life: 0.72,
+                        });
                     }
                 }
                 self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 23.0 * power, false);
@@ -2997,17 +3171,27 @@ impl Arena {
         ttl: f32,
     ) {
         let mut rng = rand::thread_rng();
-        for _ in 0..count {
-            let jitter = Vec2::new(rng.gen_range(-10.0..10.0), rng.gen_range(-10.0..10.0));
-            let v_jit = Vec2::new(rng.gen_range(-42.0..42.0), rng.gen_range(-42.0..42.0));
-            self.particles.push(ElemParticle::new(
-                owner,
-                kind,
-                origin + jitter,
-                base_vel + v_jit,
-                radius,
-                ttl,
-            ));
+        let shape = self.benders.get(owner).map(|b| b.shape_mode).unwrap_or(0);
+        let dir = if base_vel.len_sq() > 1.0 { base_vel.normalized() } else { Vec2::new(1.0, 0.0) };
+        let perp = Vec2::new(-dir.y, dir.x);
+        for k in 0..count {
+            let (p_off, p_vel) = match shape {
+                0 => (
+                    dir * (k as f32 * 5.0) + Vec2::new(rng.gen_range(-4.0..4.0), rng.gen_range(-4.0..4.0)),
+                    base_vel * 1.18 + Vec2::new(rng.gen_range(-18.0..18.0), rng.gen_range(-18.0..18.0)),
+                ),
+                1 => {
+                    let frac = if count > 1 { (k as f32 / (count - 1) as f32) - 0.5 } else { 0.0 };
+                    (perp * (frac * 84.0), base_vel * 0.65 + Vec2::new(rng.gen_range(-16.0..16.0), rng.gen_range(-16.0..16.0)))
+                }
+                _ => {
+                    let ang = (k as f32 / count.max(1) as f32) * std::f32::consts::TAU;
+                    let r_vec = Vec2::new(ang.cos(), ang.sin());
+                    let tang = Vec2::new(-r_vec.y, r_vec.x);
+                    (r_vec * 28.0, base_vel * 0.72 + tang * 260.0)
+                }
+            };
+            self.particles.push(ElemParticle::new(owner, kind, origin + p_off, p_vel, radius, ttl));
         }
         self.trim_particles();
     }
@@ -3034,15 +3218,30 @@ impl Arena {
         swirl: bool,
     ) {
         let r2 = radius * radius;
+        let my_pwr = self.benders[caster].cursor_power;
+        let my_cvel = self.benders[caster].cursor_vel;
+        let my_shape = self.benders[caster].shape_mode;
+        let opp_idx = self.nearest_enemy(caster);
+        let opp_cur = self.benders[opp_idx].cursor_pos;
+        let opp_pwr = self.benders[opp_idx].cursor_power;
+        let opp_active = self.benders[opp_idx].cursor_dir != CursorDir::None;
+
         for p in &mut self.particles {
-            if kinds.contains(&p.kind) && (p.pos - target).len_sq() <= r2 {
+            let d2 = (p.pos - target).len_sq();
+            if kinds.contains(&p.kind) && d2 <= r2 {
+                if p.owner != caster && opp_active {
+                    let my_dom = my_pwr / (d2.sqrt() + 40.0);
+                    let opp_dom = opp_pwr / ((p.pos - opp_cur).len() + 40.0);
+                    if my_dom < opp_dom {
+                        continue;
+                    }
+                }
                 p.owner = caster;
                 p.shield_orbit = 0.0;
                 let to_t = target - p.pos;
-                let mut acc = to_t * strength - p.vel * 5.6;
-                // Counter gravity while magnetized to the cursor!
+                let mut acc = to_t * strength - p.vel * 5.2 + my_cvel * 3.4;
                 acc.y -= GRAVITY * 0.92;
-                if swirl {
+                if swirl || my_shape == 2 {
                     let tang = Vec2::new(-to_t.y, to_t.x).normalized() * 340.0;
                     acc += tang;
                 }

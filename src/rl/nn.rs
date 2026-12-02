@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const HIDDEN_1: usize = 192;
 pub const HIDDEN_2: usize = 192;
 /// move(3), jump(2), right[angle(12), range(4), power(3), mode(7)],
-/// left[angle(12), range(4), power(3), mode(7)]  [v0.13.0 Full Symmetrical Dual Cursors!]
-pub const ACTION_HEADS: [usize; 10] = [3, 2, 12, 4, 3, 7, 12, 4, 3, 7];
-pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 4 + 3 + 7 + 12 + 4 + 3 + 7; // 57
+/// left[angle(12), range(4), power(3), mode(7)], shape(3)  [v0.16.0 Dual Cursors + Flow Shape!]
+pub const ACTION_HEADS: [usize; 11] = [3, 2, 12, 4, 3, 7, 12, 4, 3, 7, 3];
+pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 4 + 3 + 7 + 12 + 4 + 3 + 7 + 3; // 60
 
 #[derive(Debug, Clone, Default)]
 pub struct PolicyProbs {
@@ -21,6 +21,7 @@ pub struct PolicyProbs {
     pub left_range_probs: [f32; 4],
     pub left_power_probs: [f32; 3],
     pub left_mode_probs: [f32; 7],
+    pub shape_probs: [f32; 3],
     pub value: f32,
 }
 
@@ -215,7 +216,7 @@ impl ActorCriticNet {
             || self.fc2.in_dim != HIDDEN_1
             || self.fc2.out_dim != HIDDEN_2
             || self.actor.in_dim != HIDDEN_2
-            || (self.actor.out_dim != 25 && self.actor.out_dim != 31 && self.actor.out_dim != 51 && self.actor.out_dim != TOTAL_LOGITS)
+            || (self.actor.out_dim != 25 && self.actor.out_dim != 31 && self.actor.out_dim != 51 && self.actor.out_dim != 57 && self.actor.out_dim != TOTAL_LOGITS)
             || self.critic.in_dim != HIDDEN_2
             || self.critic.out_dim != 1
         {
@@ -249,7 +250,11 @@ impl ActorCriticNet {
                 dst_w[dst_off..dst_off + HIDDEN_2].copy_from_slice(&self.actor.w[src_off..src_off + HIDDEN_2]);
                 dst_b[new_row] = self.actor.b[old_row];
             };
-            if self.actor.out_dim == 31 || self.actor.out_dim == 51 {
+            if self.actor.out_dim == 57 {
+                for r in 0..57 {
+                    copy_row(r, r, &mut new_w, &mut new_b);
+                }
+            } else if self.actor.out_dim == 31 || self.actor.out_dim == 51 {
                 for r in 0..31 {
                     copy_row(r, r, &mut new_w, &mut new_b);
                 }
@@ -268,14 +273,16 @@ impl ActorCriticNet {
                 let off = 30 * HIDDEN_2;
                 for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
             }
-            // Small-init new Left-Hand rows (31..57) with mild bias toward Rest (row 50) so old models keep 100% skill immediately
-            for r in 31..TOTAL_LOGITS {
+            let init_start = if self.actor.out_dim == 57 { 57 } else { 31 };
+            for r in init_start..TOTAL_LOGITS {
                 let off = r * HIDDEN_2;
                 for i in 0..HIDDEN_2 {
                     new_w[off + i] = rng.gen_range(-0.012..0.012);
                 }
             }
-            new_b[50] = -0.05;
+            if init_start <= 50 {
+                new_b[50] = -0.05;
+            }
             LinearLayer { in_dim: HIDDEN_2, out_dim: TOTAL_LOGITS, w: new_w, b: new_b }
         };
 
@@ -317,6 +324,7 @@ impl ActorCriticNet {
         let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
         let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
         let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
+        let (shp, lp10) = sample_categorical(&cache.logits[57..60], rng);
         let next_mem = Self::update_memory(prev_mem, &cache.h2);
         (
             Action {
@@ -330,8 +338,9 @@ impl ActorCriticNet {
                 left_range: lrng,
                 left_power: lpwr,
                 left_mode: lmode,
+                shape_mode: shp,
             },
-            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9 + lp10,
             cache.value,
             next_mem,
         )
@@ -424,6 +433,7 @@ impl ActorCriticNet {
             let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
             let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
             let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
+            let (shp, lp10) = sample_categorical(&cache.logits[57..60], rng);
             let next_mem = Self::update_memory(prev_mems[k], &cache.h2);
             (
                 Action {
@@ -437,8 +447,9 @@ impl ActorCriticNet {
                     left_range: lrng,
                     left_power: lpwr,
                     left_mode: lmode,
+                    shape_mode: shp,
                 },
-                lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
+                lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9 + lp10,
                 cache.value,
                 next_mem,
             )
@@ -484,6 +495,7 @@ impl ActorCriticNet {
         let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
         let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
         let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
+        let (shp, lp10) = sample_categorical(&cache.logits[57..60], rng);
 
         (
             Action {
@@ -497,8 +509,9 @@ impl ActorCriticNet {
                 left_range: lrng,
                 left_power: lpwr,
                 left_mode: lmode,
+                shape_mode: shp,
             },
-            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9 + lp10,
             cache.value,
         )
     }
@@ -517,6 +530,7 @@ impl ActorCriticNet {
             left_range: argmax(&cache.logits[43..47]),
             left_power: argmax(&cache.logits[47..50]),
             left_mode: argmax(&cache.logits[50..57]),
+            shape_mode: argmax(&cache.logits[57..60]),
         }
     }
 
@@ -536,6 +550,7 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[43..47], &mut probs.left_range_probs);
         softmax_into(&cache.logits[47..50], &mut probs.left_power_probs);
         softmax_into(&cache.logits[50..57], &mut probs.left_mode_probs);
+        softmax_into(&cache.logits[57..60], &mut probs.shape_probs);
         ForwardTrace {
             obs: *obs,
             h1: cache.h1,
@@ -560,6 +575,7 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[43..47], &mut p.left_range_probs);
         softmax_into(&cache.logits[47..50], &mut p.left_power_probs);
         softmax_into(&cache.logits[50..57], &mut p.left_mode_probs);
+        softmax_into(&cache.logits[57..60], &mut p.shape_probs);
         p
     }
 
