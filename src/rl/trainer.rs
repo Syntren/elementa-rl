@@ -46,6 +46,8 @@ pub struct ElementStats {
     pub mode_uses: [u64; 7],
     pub reward_history: Vec<f32>,
     pub winrate_history: Vec<f32>,
+    #[serde(default)]
+    pub elo_history: Vec<f32>,
 }
 
 impl Default for ElementStats {
@@ -59,6 +61,7 @@ impl Default for ElementStats {
             mode_uses: [0; 7],
             reward_history: Vec::with_capacity(256),
             winrate_history: Vec::with_capacity(256),
+            elo_history: Vec::with_capacity(256),
         }
     }
 }
@@ -76,13 +79,32 @@ impl ElementStats {
     fn push_history(&mut self, mean_reward: f32) {
         self.reward_history.push(mean_reward);
         self.winrate_history.push(self.win_rate());
+        self.elo_history.push(self.elo);
         if self.reward_history.len() > 240 {
             self.reward_history.remove(0);
         }
         if self.winrate_history.len() > 240 {
             self.winrate_history.remove(0);
         }
+        if self.elo_history.len() > 240 {
+            self.elo_history.remove(0);
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeagueMeta {
+    matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
+    matchup_games: [[u64; Element::COUNT]; Element::COUNT],
+}
+
+#[derive(Debug, Clone)]
+pub struct BalanceBenchmark {
+    pub wins: [[u64; Element::COUNT]; Element::COUNT],
+    pub games: [[u64; Element::COUNT]; Element::COUNT],
+    pub total_dmg: [f32; Element::COUNT],
+    pub bouts_played: [u64; Element::COUNT],
+    pub mode_uses: [[u64; 7]; Element::COUNT],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,7 +667,88 @@ impl BrainPool {
                 }
             }
         }
+        let meta = LeagueMeta {
+            matchup_wins: self.matchup_wins,
+            matchup_games: self.matchup_games,
+        };
+        if let Ok(mj) = serde_json::to_string(&meta) {
+            let _ = fs::write(dir.join("league_meta.json"), mj);
+        }
         Ok(())
+    }
+
+    /// Runs a fast parallel round-robin Balance Benchmark across all 10 element pairs!
+    pub fn benchmark_balance(&self, games_per_pair: usize) -> BalanceBenchmark {
+        let mut pairs = Vec::with_capacity(10);
+        for a in 0..Element::COUNT {
+            for b in (a + 1)..Element::COUNT {
+                pairs.push((a, b));
+            }
+        }
+        let pair_results: Vec<_> = pairs
+            .par_iter()
+            .map(|&(a, b)| {
+                let mut rng = rand::thread_rng();
+                let mut wa = 0u64;
+                let mut wb = 0u64;
+                let mut da = 0.0f32;
+                let mut db = 0.0f32;
+                let mut ma = [0u64; 7];
+                let mut mb = [0u64; 7];
+                for g in 0..games_per_pair.max(2) {
+                    let swapped = g % 2 == 1;
+                    let (i0, i1) = if swapped { (b, a) } else { (a, b) };
+                    let mut arena = Arena::new(Element::from_index(i0), Element::from_index(i1), false);
+                    loop {
+                        let obs0 = arena.observe_with_memory(0);
+                        let obs1 = arena.observe_with_memory(1);
+                        let (ca0, _, _, nm0) = self.nets[i0].sample_action_mem(&obs0, &arena.benders[0].mem, &mut rng);
+                        let (ca1, _, _, nm1) = self.nets[i1].sample_action_mem(&obs1, &arena.benders[1].mem, &mut rng);
+                        arena.benders[0].mem = nm0;
+                        arena.benders[1].mem = nm1;
+                        let out = arena.step_repeated([arena.unmirror_action(0, ca0), arena.unmirror_action(1, ca1)]);
+                        if out.done {
+                            if swapped {
+                                db += arena.benders[0].damage_dealt;
+                                da += arena.benders[1].damage_dealt;
+                                for s in 0..7 { mb[s] += arena.benders[0].mode_uses[s]; ma[s] += arena.benders[1].mode_uses[s]; }
+                                if out.winner == Some(0) { wb += 1; } else if out.winner == Some(1) { wa += 1; }
+                            } else {
+                                da += arena.benders[0].damage_dealt;
+                                db += arena.benders[1].damage_dealt;
+                                for s in 0..7 { ma[s] += arena.benders[0].mode_uses[s]; mb[s] += arena.benders[1].mode_uses[s]; }
+                                if out.winner == Some(0) { wa += 1; } else if out.winner == Some(1) { wb += 1; }
+                            }
+                            break;
+                        }
+                    }
+                }
+                (a, b, wa, wb, games_per_pair.max(2) as u64, da, db, ma, mb)
+            })
+            .collect();
+
+        let mut res = BalanceBenchmark {
+            wins: [[0; Element::COUNT]; Element::COUNT],
+            games: [[0; Element::COUNT]; Element::COUNT],
+            total_dmg: [0.0; Element::COUNT],
+            bouts_played: [0; Element::COUNT],
+            mode_uses: [[0; 7]; Element::COUNT],
+        };
+        for (a, b, wa, wb, gp, da, db, ma, mb) in pair_results {
+            res.wins[a][b] += wa;
+            res.wins[b][a] += wb;
+            res.games[a][b] += gp;
+            res.games[b][a] += gp;
+            res.total_dmg[a] += da;
+            res.total_dmg[b] += db;
+            res.bouts_played[a] += gp;
+            res.bouts_played[b] += gp;
+            for s in 0..7 {
+                res.mode_uses[a][s] += ma[s];
+                res.mode_uses[b][s] += mb[s];
+            }
+        }
+        res
     }
 
     pub fn load_dir(&mut self, dir: &Path) -> Result<usize, String> {
@@ -663,7 +766,7 @@ impl BrainPool {
             let net = if saved.net.matches_current_arch() {
                 saved.net
             } else if let Some(migrated) = saved.net.try_migrate_legacy() {
-                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.11 (100-in Recurrent -> 31 logits)]", elem.display_title());
+                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.12 (100-in Recurrent -> 31 logits)]", elem.display_title());
                 migrated
             } else {
                 skipped_legacy += 1;
@@ -677,7 +780,7 @@ impl BrainPool {
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.11.0); starting fresh v0.11.0 84->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.12.0); starting fresh v0.12.0 84->192->192 brains.",
                 skipped_legacy
             ));
         }
@@ -703,6 +806,12 @@ impl BrainPool {
         }
         for e in 0..Element::COUNT {
             self.best_elo[e] = self.stats[e].elo.max(1000.0);
+        }
+        if let Ok(text) = fs::read_to_string(dir.join("league_meta.json")) {
+            if let Ok(meta) = serde_json::from_str::<LeagueMeta>(&text) {
+                self.matchup_wins = meta.matchup_wins;
+                self.matchup_games = meta.matchup_games;
+            }
         }
         self.total_env_steps = self.stats.iter().map(|s| s.total_steps).sum::<u64>() / 2;
         Ok(loaded)

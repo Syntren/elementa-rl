@@ -135,15 +135,28 @@ pub enum BattleMode {
     Duel1v1,
     Team2v2,
     FreeForAll4,
+    Boss3v1,
+    KingOfTheHill,
+    Sandbox,
 }
 
 impl BattleMode {
-    pub const ALL: [BattleMode; 3] = [BattleMode::Duel1v1, BattleMode::Team2v2, BattleMode::FreeForAll4];
+    pub const ALL: [BattleMode; 6] = [
+        BattleMode::Duel1v1,
+        BattleMode::Team2v2,
+        BattleMode::FreeForAll4,
+        BattleMode::Boss3v1,
+        BattleMode::KingOfTheHill,
+        BattleMode::Sandbox,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             BattleMode::Duel1v1 => "1v1",
             BattleMode::Team2v2 => "2v2",
             BattleMode::FreeForAll4 => "FFA 4",
+            BattleMode::Boss3v1 => "Boss 3v1",
+            BattleMode::KingOfTheHill => "KotH",
+            BattleMode::Sandbox => "Sandbox",
         }
     }
 }
@@ -544,6 +557,9 @@ pub struct Arena {
     pub screen_shake: f32,
     pub step_count: u32,
     pub visual_fx: bool,
+    /// Zero-allocation flat spatial hash grid buffers (34x20 cells = 680 cells)!
+    grid_head: Vec<i32>,
+    grid_next: Vec<i32>,
 }
 
 impl Arena {
@@ -571,6 +587,8 @@ impl Arena {
             screen_shake: 0.0,
             step_count: 0,
             visual_fx,
+            grid_head: vec![-1; 34 * 20],
+            grid_next: vec![-1; MAX_PARTICLES + 32],
         };
         a.reset(e0, e1);
         a
@@ -645,12 +663,18 @@ impl Arena {
         let xs = [380.0f32, 740.0, 1180.0, 1540.0];
         let teams = match mode {
             BattleMode::Team2v2 => [0usize, 0, 1, 1],
+            BattleMode::Boss3v1 => [0usize, 0, 0, 1],
             _ => [0usize, 1, 2, 3],
         };
         self.benders.clear();
         for i in 0..4 {
             let mut b = Bender::new(elems[i], Vec2::new(xs[i], FLOOR_Y - BENDER_H * 0.5), if i < 2 { 1.0 } else { -1.0 });
             b.team = teams[i];
+            if mode == BattleMode::Boss3v1 && i == 3 {
+                // Raid Boss Aaizen: 240 HP!
+                b.max_hp = 240.0;
+                b.hp = 240.0;
+            }
             self.benders.push(b);
         }
         self.wind.clear();
@@ -1281,8 +1305,20 @@ impl Arena {
 
                 // Avatar State removed in v0.11.0 — Aaizen simply masters all 4 elements on equal footing!
                 b.avatar_state = 0.0;
+                let koth_bonus = if self.battle_mode == BattleMode::KingOfTheHill
+                    && b.pos.x >= 780.0
+                    && b.pos.x <= 1140.0
+                {
+                    22.0
+                } else {
+                    0.0
+                };
                 let base_regen = if act.bend_mode == 0 { 32.0 } else { 15.0 };
-                b.chi = (b.chi + base_regen * DT).min(100.0);
+                b.chi = (b.chi + (base_regen + koth_bonus) * DT).min(100.0);
+                if self.battle_mode == BattleMode::Sandbox {
+                    b.hp = (b.hp + 18.0 * DT).min(b.max_hp);
+                    b.chi = (b.chi + 35.0 * DT).min(100.0);
+                }
 
                 let dir = angle_index_to_dir(act.cursor_angle);
                 let dist = range_index_to_dist(act.cursor_range);
@@ -1728,6 +1764,38 @@ impl Arena {
                     }
                 }
                 self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 23.0 * power, false);
+                if power > 1.3 {
+                    // Merge >=6 clustered EarthShards near cursor back into a solid EarthBlock boulder!
+                    let mut cluster: Vec<usize> = Vec::new();
+                    for (pi, p) in self.particles.iter().enumerate() {
+                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - cursor).len() < 78.0 {
+                            cluster.push(pi);
+                            if cluster.len() == 6 { break; }
+                        }
+                    }
+                    if cluster.len() >= 6 {
+                        for &pi in cluster.iter().rev() {
+                            self.particles.remove(pi);
+                        }
+                        self.blocks.push(EarthBlock {
+                            owner: caster,
+                            pos: cursor,
+                            vel: Vec2::new(0.0, -40.0),
+                            w: 48.0,
+                            h: 44.0,
+                            angle: 0.0,
+                            ang_vel: 0.0,
+                            hp: 52.0,
+                            max_hp: 52.0,
+                            heat: 0.0,
+                            ttl: 14.0,
+                            is_ice: false,
+                        });
+                        if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
+                        self.spawn_vfx_burst(cursor, [146, 112, 78], 7, 150.0);
+                        self.push_sfx(SfxEvent::Earth);
+                    }
+                }
             }
             // 3: Shatter Earth into persistent Rock Shards! (ONLY from shattering an EarthBlock, pulling existing shards, or carving real soil!)
             (Element::Earth, 3) => {
@@ -2433,15 +2501,12 @@ impl Arena {
         instant_dmg
     }
 
-    /// Evict oldest particles when exceeding MAX_PARTICLES, preserving persistent EarthShards unless >110 shards exist.
+    /// Evict oldest transient particles first, preserving persistent Water & EarthShards unless over soft cap!
     fn trim_particles(&mut self) {
         while self.particles.len() > MAX_PARTICLES {
-            let shard_cnt = self.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
-            if shard_cnt <= 110 {
-                if let Some(pos) = self.particles.iter().position(|p| p.kind != ParticleKind::EarthShard) {
-                    self.particles.remove(pos);
-                    continue;
-                }
+            if let Some(pos) = self.particles.iter().position(|p| !matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard)) {
+                self.particles.remove(pos);
+                continue;
             }
             self.particles.remove(0);
         }
@@ -2734,7 +2799,19 @@ impl Arena {
                 }
                 return 0.0;
             }
-            let dmg = if hit_water { 32.0 } else { 21.0 };
+            let armor_shock = self.benders[opp].crystal_armor > 0.0;
+            let mut dmg = if hit_water { 32.0 } else { 21.0 };
+            if armor_shock {
+                dmg *= 1.65; // Metal/Crystal armor conducts lightning!
+                if self.visual_fx {
+                    self.floating_texts.push(FloatingText {
+                        pos: opp_pos + Vec2::new(0.0, -46.0),
+                        text: "CONDUCTED!".to_string(),
+                        color: [255, 240, 88],
+                        life: 0.85,
+                    });
+                }
+            }
             self.deal_damage(caster, opp, dmg, dir * 210.0 + Vec2::new(0.0, -110.0), [255, 235, 59]);
             dmg
         } else {
@@ -2860,23 +2937,28 @@ impl Arena {
         let len = self.particles.len();
         let mut alive = vec![true; len];
 
-        // --- PASS A (Spatial Hash Grid O(N)): SPH Water + Cohesive Gas Air + Solid EarthShards ---
-        // Cell size 60px covers Water h=30, Air h=58, and EarthShard collisions in O(N) time!
+        // --- PASS A (Zero-Allocation Flat Spatial Hash Grid O(N)): SPH Water + Cohesive Air + Solid EarthShards ---
         const GRID_CELL: f32 = 60.0;
-        const GW: usize = 34; // 34 * 60 = 2040 > WORLD_W (1920)
-        const GH: usize = 20; // 20 * 60 = 1200 > WORLD_H (1080)
-        let mut grid: Vec<Vec<usize>> = vec![Vec::new(); GW * GH];
+        const GW: usize = 34;
+        const GH: usize = 20;
+        self.grid_head.fill(-1);
+        if self.grid_next.len() < len {
+            self.grid_next.resize(len, -1);
+        }
         let mut water_indices: Vec<usize> = Vec::with_capacity(96);
         let mut air_indices: Vec<usize> = Vec::with_capacity(64);
         let mut shard_indices: Vec<usize> = Vec::with_capacity(96);
 
-        for (i, p) in self.particles.iter().enumerate() {
+        for i in 0..len {
+            let p = &self.particles[i];
             if p.shield_orbit > 0.0 {
                 continue;
             }
             let cx = ((p.pos.x / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize) as usize;
             let cy = ((p.pos.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize) as usize;
-            grid[cy * GW + cx].push(i);
+            let cell = cy * GW + cx;
+            self.grid_next[i] = self.grid_head[cell];
+            self.grid_head[cell] = i as i32;
             match p.kind {
                 ParticleKind::Water => water_indices.push(i),
                 ParticleKind::AirWave => air_indices.push(i),
@@ -2885,7 +2967,7 @@ impl Arena {
             }
         }
 
-        // A1: SPH Water via Spatial Hash Grid
+        // A1: SPH Water via Zero-Alloc Flat Spatial Hash Grid
         if water_indices.len() >= 2 {
             let h = 32.0f32;
             let h2 = h * h;
@@ -2896,7 +2978,10 @@ impl Arena {
                 let mut dens = 1.0f32;
                 for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
                     for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        for &ib in &grid[ny as usize * GW + nx as usize] {
+                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
+                        while cur >= 0 {
+                            let ib = cur as usize;
+                            cur = self.grid_next[ib];
                             if ib != ia && self.particles[ib].kind == ParticleKind::Water {
                                 let d2 = (pa - self.particles[ib].pos).len_sq();
                                 if d2 < h2 {
@@ -2924,7 +3009,10 @@ impl Arena {
 
                 for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
                     for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        for &ib in &grid[ny as usize * GW + nx as usize] {
+                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
+                        while cur >= 0 {
+                            let ib = cur as usize;
+                            cur = self.grid_next[ib];
                             if ib > ia && self.particles[ib].kind == ParticleKind::Water {
                                 let diff = pa - self.particles[ib].pos;
                                 let d2 = diff.len_sq();
@@ -2949,7 +3037,7 @@ impl Arena {
             }
         }
 
-        // A2: Cohesive Gas / Air SPH (h = 58px — Air gathers into dense swirling clouds & streams like water!)
+        // A2: Cohesive Gas / Air SPH (h = 58px) via Zero-Alloc Flat Grid
         if air_indices.len() >= 2 {
             let h = 58.0f32;
             let h2 = h * h;
@@ -2961,7 +3049,10 @@ impl Arena {
 
                 for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
                     for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        for &ib in &grid[ny as usize * GW + nx as usize] {
+                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
+                        while cur >= 0 {
+                            let ib = cur as usize;
+                            cur = self.grid_next[ib];
                             if ib > ia && self.particles[ib].kind == ParticleKind::AirWave {
                                 let diff = pa - self.particles[ib].pos;
                                 let d2 = diff.len_sq();
@@ -2984,7 +3075,7 @@ impl Arena {
             }
         }
 
-        // A3: Solid Rigid EarthShard <-> EarthShard Collisions via Spatial Hash Grid
+        // A3: Solid Rigid EarthShard <-> EarthShard Collisions via Zero-Alloc Flat Grid
         if shard_indices.len() >= 2 {
             for &ia in &shard_indices {
                 let pa = self.particles[ia].pos;
@@ -2992,7 +3083,10 @@ impl Arena {
                 let cy = ((pa.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize);
                 for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
                     for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        for &ib in &grid[ny as usize * GW + nx as usize] {
+                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
+                        while cur >= 0 {
+                            let ib = cur as usize;
+                            cur = self.grid_next[ib];
                             if ib > ia && self.particles[ib].kind == ParticleKind::EarthShard {
                                 let diff = self.particles[ib].pos - self.particles[ia].pos;
                                 let min_d = self.particles[ia].radius + self.particles[ib].radius;
@@ -3023,7 +3117,8 @@ impl Arena {
             let wind_v = self.wind.sample(self.particles[i].pos);
             let owner_pos = self.benders[self.particles[i].owner].pos;
             let p = &mut self.particles[i];
-            if !(p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0) {
+            // Both Water AND EarthShard persist indefinitely until evaporated / shattered / offstage!
+            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard) && p.shield_orbit <= 0.0) {
                 p.ttl -= DT;
             }
             p.electrified = (p.electrified - DT).max(0.0);
@@ -3218,6 +3313,12 @@ impl Arena {
                                     + tang * (splash_side * (35.0 + rel_n * 0.25));
                                 // 3. Hydrodynamic drag & cooling on the earth block
                                 blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
+                                if blk.heat > 0.55 {
+                                    // Superheated rock boils touching water straight into Steam!
+                                    self.particles[i].kind = ParticleKind::Steam;
+                                    self.particles[i].vel = Vec2::new(0.0, -90.0);
+                                    self.particles[i].ttl = 0.75;
+                                }
                                 blk.heat = (blk.heat - 0.06).max(0.0);
                                 if self.visual_fx && rel_v.len() > 160.0 && (i % 3 == 0) {
                                     let sp_pos = self.particles[i].pos;
@@ -3542,6 +3643,8 @@ impl Arena {
                 let bpos = b.pos;
                 let bw = b.w;
                 let bowner = b.owner;
+                let b_is_ice = b.is_ice;
+                let b_heat = b.heat;
                 if bw > 30.0 {
                     for s in [-1.0f32, 1.0] {
                         debris_to_spawn.push(EarthBlock {
@@ -3560,7 +3663,7 @@ impl Arena {
                         });
                     }
                 }
-                if b.is_ice {
+                if b_is_ice {
                     // ICE PRISM WALL shatters into 8 sharp flying Ice shards!
                     for k in 0..8 {
                         let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
@@ -3576,7 +3679,7 @@ impl Arena {
                     self.spawn_vfx_burst(bpos, [170, 238, 255], 10, 220.0);
                     continue;
                 }
-                if b.heat >= 0.85 {
+                if b_heat >= 0.85 {
                     // Superheated EarthBlock erupts into molten Lava shards & fire!
                     for k in 0..4 {
                         let ang = (k as f32) * 1.57 + 0.4;
@@ -3592,6 +3695,21 @@ impl Arena {
                         self.particles.push(lava_s);
                     }
                     self.spawn_particle_cluster(bowner, ParticleKind::Fire, bpos, Vec2::new(0.0, -110.0), 4, 9.0, 1.4);
+                }
+                if !b_is_ice && bw > 26.0 {
+                    // Shattered EarthBlock also leaves 4 persistent EarthShards!
+                    for k in 0..4 {
+                        let ang = (k as f32) * 1.57 + 0.2;
+                        self.particles.push(ElemParticle::new(
+                            bowner,
+                            ParticleKind::EarthShard,
+                            bpos + Vec2::new(ang.cos() * 10.0, ang.sin() * 10.0),
+                            Vec2::new(ang.cos() * 145.0, ang.sin() * 145.0 - 80.0),
+                            7.6,
+                            9999.0,
+                        ));
+                    }
+                    self.trim_particles();
                 }
                 self.spawn_vfx_burst(bpos, [255, 130, 38], 10, 220.0);
                 continue;
@@ -3704,6 +3822,9 @@ impl Arena {
                         self.blocks[j].ang_vel -= n.y * 1.5;
                         self.blocks[i].hp -= 3.5;
                         self.blocks[j].hp -= 3.5;
+                        let avg_h = (self.blocks[i].heat + self.blocks[j].heat) * 0.5;
+                        self.blocks[i].heat = avg_h;
+                        self.blocks[j].heat = avg_h;
                     }
                 }
             }
@@ -3930,6 +4051,28 @@ impl Arena {
                 if i < 2 && self.benders.len() == 2 {
                     rewards[i] -= 1.2;
                     rewards[1 - i] += 1.2;
+                }
+            }
+        }
+
+        // 5. Physical Bender <-> Bender body collision & dash/scooter momentum transfer!
+        for i in 0..nb {
+            if !self.benders[i].is_alive() { continue; }
+            for j in (i + 1)..nb {
+                if !self.benders[j].is_alive() { continue; }
+                let dx = self.benders[j].pos.x - self.benders[i].pos.x;
+                let dy = self.benders[j].pos.y - self.benders[i].pos.y;
+                if dx.abs() < BENDER_W && dy.abs() < BENDER_H * 0.85 {
+                    let s = if dx >= 0.0 { 1.0 } else { -1.0 };
+                    let pen = (BENDER_W - dx.abs()) * 0.5;
+                    self.benders[i].pos.x -= s * pen;
+                    self.benders[j].pos.x += s * pen;
+                    let rel_vx = self.benders[i].vel.x - self.benders[j].vel.x;
+                    if rel_vx * s > 40.0 {
+                        let imp = (rel_vx * 0.45).clamp(-320.0, 320.0);
+                        self.benders[j].vel.x += imp;
+                        self.benders[i].vel.x -= imp * 0.5;
+                    }
                 }
             }
         }

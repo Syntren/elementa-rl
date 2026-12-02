@@ -555,7 +555,35 @@ pub fn draw_arena(
                 140.0 * scale,
                 Color32::from_rgba_unmultiplied(255, 108, 24, 34),
             );
+            // Rising glowing volcanic lava embers!
+            for e_i in 0..5usize {
+                let ex = lx + ((e_i as f32 * 43.0 + time_sec as f32 * 18.0) % lw.max(10.0));
+                let ey = lava_y - ((time_sec as f32 * (38.0 + e_i as f32 * 9.0) + e_i as f32 * 27.0) % 130.0);
+                painter.rect_filled(rect_s(ex, ey, 4.0, 4.0), Rounding::ZERO, Color32::from_rgb(255, 210, 68));
+            }
         }
+    }
+
+    // 3d. Air Temple drifting under-island sky clouds + King of the Hill golden capture zone!
+    if arena.biome == MapBiome::AirTemple {
+        for c_i in 0..4usize {
+            let cx = ((c_i as f32 * 480.0 + time_sec as f32 * 26.0) % (WORLD_W + 200.0)) - 100.0;
+            let cy = 945.0 + (c_i % 2) as f32 * 48.0;
+            painter.rect_filled(rect_s(cx, cy, 210.0, 20.0), Rounding::same(6.0), Color32::from_rgba_unmultiplied(232, 242, 255, 72));
+        }
+    }
+    if arena.battle_mode == BattleMode::KingOfTheHill {
+        let pulse = (time_sec as f32 * 3.5).sin() * 0.5 + 0.5;
+        let kz = rect_s(780.0, FLOOR_Y - 190.0, 360.0, 190.0);
+        painter.rect_filled(kz, Rounding::ZERO, Color32::from_rgba_unmultiplied(250, 204, 21, (14.0 + pulse * 14.0) as u8));
+        painter.rect_filled(rect_s(780.0, FLOOR_Y - 5.0, 360.0, 5.0), Rounding::ZERO, Color32::from_rgb(250, 204, 21));
+        painter.text(
+            to_s(Vec2::new(960.0, FLOOR_Y - 198.0)),
+            egui::Align2::CENTER_BOTTOM,
+            "KING OF THE HILL (+CHI)",
+            FontId::proportional((13.0 * scale).clamp(10.0, 16.0)),
+            Color32::from_rgba_unmultiplied(255, 224, 96, 195),
+        );
     }
 
     // 4. High-Res 240x135 4-Tier Pixel-Art Metaball Rasterization
@@ -948,6 +976,9 @@ pub fn draw_arena(
     let score_text = match arena.battle_mode {
         BattleMode::Team2v2 => format!("2v2 TEAM BATTLE  |  {}  |  {:.1}h", arena.biome.label(), sim_hours),
         BattleMode::FreeForAll4 => format!("4-ELEMENT FREE-FOR-ALL  |  {}  |  {:.1}h", arena.biome.label(), sim_hours),
+        BattleMode::Boss3v1 => format!("BOSS FIGHT 3v1 (vs 240 HP Aaizen)  |  {}", arena.biome.label()),
+        BattleMode::KingOfTheHill => format!("KING OF THE HILL  |  {} vs {}  {} - {}", arena.benders[0].element.bender_name(), arena.benders[1].element.bender_name(), score_p1, score_p2),
+        BattleMode::Sandbox => format!("SANDBOX TRAINING ROOM  |  {}", arena.biome.label()),
         BattleMode::Duel1v1 => format!(
             "{} vs {}   {} - {}   |   {:.1}h Training",
             arena.benders[0].element.bender_name(),

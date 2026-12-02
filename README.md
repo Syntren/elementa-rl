@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.11.0</h1>
+<h1 align="center">ElementaRL v0.12.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,14 @@
 </p>
 
 ---
+
+## What's New in v0.12.0
+
+- **Zero-Allocation Flat Spatial Hash Grid**: Replaced per-tick `Vec<Vec<usize>>` heap allocations with reusable flat linked-list buffers (`grid_head` / `grid_next`) for faster SPH Water, Cohesive Air, and `EarthShard` simulation.
+- **Persistent Water (Never Despawns!)**: Water droplets now persist indefinitely in puddles & lakes until evaporated by Fire/Lava or pushed offstage.
+- **EarthBlock Splitting & Shard-to-Boulder Merging + Thermal Conduction**: Shattered `EarthBlock`s break into smaller blocks + persistent `EarthShard`s; Everest can fuse `>=6` clustered `EarthShard`s back into a solid boulder (`Mode 2` Overdrive); superheated boulders conduct heat & boil water; Lightning deals `1.65×` conductive damage vs `Crystal Armor` (`CONDUCTED!`).
+- **Physical Bender ↔ Bender Collisions**: Benders physically collide and transfer momentum during dashes & scooter charges.
+- **New Modes & Live Controls**: **Boss Fight `3v1`** (vs 240 HP Aaizen), **King of the Hill** (`+22 Chi/s` center capture zone), **Sandbox Training Room** (`+Water / +Earth / +Fire` spawners), **P2 Sensei Lv.1 / Lv.2 / Lv.3** live sparring selector, **`0.25x` Slow-Mo & Instant Replay (`⏪ Replay 0.25x`)**, **Elo Curves**, persisted **5×5 Matchup Heatmap** (`league_meta.json`), and the **`benchmark`** Balance Analyzer CLI!
 
 ## What's New in v0.11.0
 

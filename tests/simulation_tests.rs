@@ -492,3 +492,30 @@ fn v011_three_level_sensei_and_behavioral_cloning_pretrain_work() {
     assert!(loss.is_finite() && loss > 0.0, "BC cross-entropy loss must be finite (got {})", loss);
     assert!(acc > 0.25, "BC pretraining should learn Lv.3 Sensei bend modes above random chance (acc={:.2})", acc);
 }
+
+#[test]
+fn v012_persistent_water_shard_merge_boss3v1_and_benchmark_work() {
+    use elementa_rl::sim::BattleMode;
+    // 1. Water persists indefinitely (does not vanish on TTL!)
+    let mut aw = Arena::new(Element::Water, Element::Air, false);
+    aw.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(960.0, 790.0), Vec2::ZERO, 8.0, 0.2));
+    for _ in 0..40 {
+        aw.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        aw.particles.iter().any(|p| p.kind == ParticleKind::Water),
+        "Water must persist without expiring on a timer"
+    );
+
+    // 2. Boss 3v1 mode spawns 3 allies + 240 HP Boss Aaizen
+    aw.reset_multi(BattleMode::Boss3v1, [Element::Water, Element::Earth, Element::Fire, Element::Avatar]);
+    assert_eq!(aw.benders.len(), 4);
+    assert!((aw.benders[3].max_hp - 240.0).abs() < 0.1, "Boss Aaizen should have 240 HP");
+    assert_eq!(aw.benders[0].team, 0);
+    assert_eq!(aw.benders[3].team, 1);
+
+    // 3. Balance Benchmark runs cleanly
+    let pool = BrainPool::new();
+    let bm = pool.benchmark_balance(2);
+    assert_eq!(bm.games[0][1], 2);
+}

@@ -103,6 +103,13 @@ enum Commands {
         fresh: bool,
     },
 
+    /// Fast parallel Balance Analyzer: runs round-robin bouts across all 10 pairs and prints 5x5 Win-Rate Matrix & Mode Usage %
+    Benchmark {
+        /// Games per element pair (10 pairs total)
+        #[arg(long, default_value_t = 10)]
+        games: usize,
+    },
+
     /// Run the exact video tournament (Bo3 Groups -> Bo5 Grand Final -> Bo7 Grand Grand Final vs Aaizen)
     Tournament,
 }
@@ -148,20 +155,20 @@ fn main() {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
                 match pool.load_dir(&load_src) {
                     Ok(n) if n > 0 => println!(
-                        "Auto-resumed {} existing v0.11 brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        "Auto-resumed {} existing v0.12 brains from {} (starting at {} total steps / {:.2}h eq.)",
                         n,
                         load_src.display(),
                         pool.total_env_steps,
                         pool.simulated_hours()
                     ),
                     Ok(_) => println!(
-                        "No existing checkpoints in {} — starting fresh v0.11 neural networks (100(84+16mem)->192->192).",
+                        "No existing checkpoints in {} — starting fresh v0.12 neural networks (100(84+16mem)->192->192).",
                         load_src.display()
                     ),
                     Err(e) => eprintln!("Note loading checkpoints from {}: {}", load_src.display(), e),
                 }
             } else {
-                println!("--fresh flag set: starting from newly initialized v0.11 neural networks (100(84+16mem)->192->192).");
+                println!("--fresh flag set: starting from newly initialized v0.12 neural networks (100(84+16mem)->192->192).");
             }
 
             let start_steps = pool.total_env_steps;
@@ -274,6 +281,43 @@ fn main() {
                 eprintln!("Failed to save models: {}", e);
             } else {
                 println!("Saved Sensei-pretrained brains to {}/", save.display());
+            }
+        }
+        Commands::Benchmark { games } => {
+            let mut pool = BrainPool::new_with_device(ComputeDevice::Cpu, 256).expect("CPU init");
+            let load_dir = cli.load.unwrap_or_else(|| PathBuf::from("models"));
+            if let Ok(n) = pool.load_dir(&load_dir) {
+                println!("Loaded {} brains from {}/ for Balance Benchmark...", n, load_dir.display());
+            }
+            let t0 = Instant::now();
+            let bm = pool.benchmark_balance(games);
+            println!("\n=== ElementaRL v0.12 Balance Benchmark ({} games/pair, {:.2}s) ===", games, t0.elapsed().as_secs_f32());
+            println!("\n5x5 Win-Rate Matrix (Row vs Col):");
+            print!("{:<10}", "Element");
+            for e in Element::ALL { print!("{:>8}", e.bender_name()); }
+            println!("{:>10}", "Avg Dmg");
+            for a in 0..Element::COUNT {
+                print!("{:<10}", Element::from_index(a).bender_name());
+                for b in 0..Element::COUNT {
+                    if a == b {
+                        print!("{:>8}", "—");
+                    } else {
+                        let g = bm.games[a][b].max(1);
+                        let wr = bm.wins[a][b] as f32 * 100.0 / g as f32;
+                        print!("{:>7.0}%", wr);
+                    }
+                }
+                let avg_d = bm.total_dmg[a] / bm.bouts_played[a].max(1) as f32;
+                println!("{:>10.1}", avg_d);
+            }
+            println!("\nMode Usage Distribution (Rest, M1..M6):");
+            for a in 0..Element::COUNT {
+                let tot: u64 = bm.mode_uses[a].iter().sum::<u64>().max(1);
+                print!("  {:<9}:", Element::from_index(a).bender_name());
+                for s in 0..7 {
+                    print!(" M{}:{:4.1}%", s, bm.mode_uses[a][s] as f32 * 100.0 / tot as f32);
+                }
+                println!();
             }
         }
         Commands::Tournament => {
