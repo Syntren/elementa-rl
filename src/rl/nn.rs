@@ -68,10 +68,22 @@ impl LinearLayer {
 
     #[inline]
     pub fn forward(&self, x: &[f32], out: &mut [f32]) {
+        let in_dim = self.in_dim;
+        let chunks = in_dim / 4;
+        let rem_start = chunks * 4;
         for o in 0..self.out_dim {
-            let row = &self.w[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut sum = self.b[o];
-            for i in 0..self.in_dim {
+            let row = &self.w[o * in_dim..(o + 1) * in_dim];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut idx = 0;
+            for _ in 0..chunks {
+                s0 += row[idx] * x[idx];
+                s1 += row[idx + 1] * x[idx + 1];
+                s2 += row[idx + 2] * x[idx + 2];
+                s3 += row[idx + 3] * x[idx + 3];
+                idx += 4;
+            }
+            let mut sum = self.b[o] + (s0 + s1) + (s2 + s3);
+            for i in rem_start..in_dim {
                 sum += row[i] * x[i];
             }
             out[o] = sum;
@@ -241,7 +253,7 @@ impl ActorCriticNet {
                     new_w[off + i] = rng.gen_range(-0.012..0.012);
                 }
             }
-            new_b[50] = 0.25;
+            new_b[50] = -0.05;
             LinearLayer { in_dim: HIDDEN_2, out_dim: TOTAL_LOGITS, w: new_w, b: new_b }
         };
 
@@ -617,7 +629,7 @@ fn apply_muon_2d(
         // 2-step Newton-Schulz orthogonalization: X <- 1.5*X - 0.5*X*(X^T X)
         let mut gram = vec![0.0f32; cols * cols];
         let mut x_next = vec![0.0f32; n];
-        for _ in 0..2 {
+        for _ in 0..1 {
             gram.fill(0.0);
             for r in 0..rows {
                 let row = &state.vw[r * cols..(r + 1) * cols];

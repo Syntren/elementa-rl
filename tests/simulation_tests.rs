@@ -566,3 +566,59 @@ fn v013_dual_cursor_weight_surgery_wet_status_and_muon_work() {
     let m = pool.apply_rollout_and_update(pkg);
     assert!(m.policy_loss.is_finite() && m.value_loss.is_finite());
 }
+
+
+#[test]
+fn v014_steam_persistence_condense_wet_ground_melt_and_heat_drain_work() {
+    use elementa_rl::sim::{Action, Arena, EarthBlock, ElemParticle, Element, ParticleKind, Vec2, FLOOR_Y, STAGE_LEFT, TERRAIN_COL_W};
+
+    // 1. Steam persists inside screen bounds (does NOT vanish from ttl!)
+    let mut arena = Arena::new(Element::Water, Element::Fire, false);
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Steam, Vec2::new(960.0, 500.0), Vec2::ZERO, 12.0, 0.05));
+    for _ in 0..20 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::Steam),
+        "Steam must persist until off-screen!"
+    );
+
+    // 2. Waterbender condenses Steam -> Water and extracts Water from wet ground!
+    let wx = arena.benders[0].pos.x;
+    let col = (((wx - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(38);
+    arena.surface_wet[col] = 1.0;
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Steam, arena.benders[0].pos + Vec2::new(48.0, 0.0), Vec2::ZERO, 12.0, 5.0));
+    let pull_act = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 2, ..Default::default() };
+    arena.step([pull_act, Action::default()]);
+    assert!(arena.surface_wet[col] < 1.0, "Waterbender should extract water from wet terrain!");
+    assert!(arena.particles.iter().any(|p| p.kind == ParticleKind::Water), "Condensed/extracted Water must exist!");
+
+    // 3. Bidirectional Ice -> Water melt (Mode 3 Precise power=0)
+    arena.particles.clear();
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Ice, arena.benders[0].pos + Vec2::new(48.0, 0.0), Vec2::ZERO, 8.5, 5.0));
+    let melt_act = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 0, bend_mode: 3, ..Default::default() };
+    arena.step([melt_act, Action::default()]);
+    assert!(arena.particles.iter().any(|p| p.kind == ParticleKind::Water), "Ice should melt back into Water!");
+
+    // 4. Firebender drains thermal energy from hot EarthBlock -> restores Chi & cools block!
+    let mut f_arena = Arena::new(Element::Fire, Element::Earth, false);
+    f_arena.benders[0].chi = 40.0;
+    f_arena.blocks.push(EarthBlock {
+        owner: 1,
+        pos: f_arena.benders[0].pos + Vec2::new(60.0, 0.0),
+        vel: Vec2::ZERO,
+        w: 44.0,
+        h: 44.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 60.0,
+        max_hp: 60.0,
+        heat: 0.9,
+        ttl: 8.0,
+        is_ice: false,
+    });
+    let drain_act = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
+    f_arena.step([drain_act, Action::default()]);
+    assert!(f_arena.blocks[0].heat < 0.85, "Hot block should cool down when Firebender drains heat!");
+    assert!(f_arena.benders[0].chi > 40.0, "Firebender should gain Chi from draining hot block!");
+}

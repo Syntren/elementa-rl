@@ -491,6 +491,7 @@ pub fn draw_arena(
         if depth < 5.0 {
             let sc = arena.surface_scorch[col].clamp(0.0, 1.0);
             let fr = arena.surface_frost[col].clamp(0.0, 1.0);
+            let wt = arena.surface_wet[col].clamp(0.0, 1.0);
             let g_col = if fr > 0.25 {
                 Color32::from_rgb(
                     lerp_u8(grass_hi.r(), 210, fr),
@@ -502,6 +503,12 @@ pub fn draw_arena(
                     lerp_u8(grass_hi.r(), 46, sc),
                     lerp_u8(grass_hi.g(), 32, sc),
                     lerp_u8(grass_hi.b(), 28, sc),
+                )
+            } else if wt > 0.20 {
+                Color32::from_rgb(
+                    lerp_u8(grass_hi.r(), 42, wt * 0.78),
+                    lerp_u8(grass_hi.g(), 124, wt * 0.78),
+                    lerp_u8(grass_hi.b(), 196, wt * 0.78),
                 )
             } else {
                 grass_hi
@@ -1291,27 +1298,49 @@ fn draw_bender(
     let hand_tip = hand_base + arm_dir * 13.0;
     painter.line_segment([to_s(hand_base), to_s(hand_tip)], Stroke::new(3.5_f32, skin_col));
 
-    // Left-Hand arm & full symmetrical second cursor rendering (Push/Pull chevrons + Overdrive ring!)
+    // ALWAYS draw Left-Hand arm + distinct Diamond Left Cursor ('L') + Dual-Cast resonance ring!
     let left_base = Vec2::new(b.pos.x - b.facing * (BENDER_W * 0.42), b.pos.y + 3.0);
     let left_dir = (b.cursor2_pos - left_base).normalized();
-    let left_tip = left_base + left_dir * 12.0;
+    let left_tip = left_base + left_dir * 12.5;
+    painter.line_segment([to_s(left_base), to_s(left_tip)], Stroke::new(3.2_f32, skin_col));
+    if b.cursor_dir != CursorDir::None && b.cursor2_dir != CursorDir::None {
+        let pulse = 1.0 + (time_sec as f32 * 10.0).sin() * 0.08;
+        painter.circle_stroke(
+            to_s(b.pos),
+            33.0 * scale * pulse,
+            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(180, 240, 255, 110)),
+        );
+    }
     if b.cursor2_dir != CursorDir::None {
-        painter.line_segment([to_s(left_base), to_s(left_tip)], Stroke::new(3.2_f32, skin_col));
         let cur2_s = to_s(b.cursor2_pos);
         let pwr2 = b.cursor2_power.clamp(0.6, 1.8);
         let is_od2 = pwr2 > 1.3;
-        let l_col = Color32::from_rgba_unmultiplied(120, 236, 255, 235);
+        let l_col = Color32::from_rgba_unmultiplied(216, 132, 255, 240); // Distinct vivid magenta-cyan for Left Hand!
         if b.cursor2_dir == CursorDir::Pull || is_od2 {
             let pulse = 1.0 + (time_sec as f32 * 9.0).sin() * 0.15;
             let ring_col = if is_od2 {
-                Color32::from_rgba_unmultiplied(255, 220, 86, 165)
+                Color32::from_rgba_unmultiplied(255, 220, 86, 175)
             } else {
-                Color32::from_rgba_unmultiplied(120, 236, 255, 130)
+                Color32::from_rgba_unmultiplied(216, 132, 255, 145)
             };
-            painter.circle_stroke(cur2_s, (12.0 * pwr2) * scale * pulse, Stroke::new(1.6_f32, ring_col));
+            painter.circle_stroke(cur2_s, (12.5 * pwr2) * scale * pulse, Stroke::new(1.7_f32, ring_col));
         }
-        painter.circle_stroke(cur2_s, (6.0 * pwr2.sqrt()) * scale, Stroke::new(2.0_f32, Color32::from_rgb(18, 28, 42)));
-        painter.circle_stroke(cur2_s, (5.0 * pwr2.sqrt()) * scale, Stroke::new(1.7_f32, l_col));
+        // Diamond crosshair for Left Cursor so it never visually blends into the circular Right Cursor!
+        let dr = (7.2 * pwr2.sqrt()) * scale;
+        let diamond = vec![
+            Pos2::new(cur2_s.x, cur2_s.y - dr),
+            Pos2::new(cur2_s.x + dr, cur2_s.y),
+            Pos2::new(cur2_s.x, cur2_s.y + dr),
+            Pos2::new(cur2_s.x - dr, cur2_s.y),
+        ];
+        painter.add(Shape::closed_line(diamond, Stroke::new(2.0_f32, l_col)));
+        painter.text(
+            Pos2::new(cur2_s.x, cur2_s.y - dr - 7.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            "L",
+            FontId::proportional((9.5 * scale).max(8.0)),
+            l_col,
+        );
         let delta2 = b.cursor2_pos - left_tip;
         if delta2.len() > 26.0 {
             let d2 = delta2.normalized();
@@ -1321,11 +1350,11 @@ fn draw_bender(
             for k in 0..3 {
                 let frac = ((k as f32 + phase2 * sign2).rem_euclid(3.0) + 0.45) / 3.6;
                 let c = left_tip + delta2 * frac;
-                let tip = c + d2 * (5.0 * sign2);
-                let w1 = c - d2 * (3.6 * sign2) + perp2 * 4.5;
-                let w2 = c - d2 * (3.6 * sign2) - perp2 * 4.5;
-                painter.line_segment([to_s(w1), to_s(tip)], Stroke::new(1.6_f32, l_col));
-                painter.line_segment([to_s(w2), to_s(tip)], Stroke::new(1.6_f32, l_col));
+                let tip = c + d2 * (5.2 * sign2);
+                let w1 = c - d2 * (3.8 * sign2) + perp2 * 4.8;
+                let w2 = c - d2 * (3.8 * sign2) - perp2 * 4.8;
+                painter.line_segment([to_s(w1), to_s(tip)], Stroke::new(1.8_f32, l_col));
+                painter.line_segment([to_s(w2), to_s(tip)], Stroke::new(1.8_f32, l_col));
             }
         }
     }
@@ -1391,6 +1420,13 @@ fn draw_bender(
         }
         painter.circle_stroke(cur_s, (6.5 * pwr.sqrt()) * scale, Stroke::new(2.2_f32, Color32::from_rgb(22, 26, 34)));
         painter.circle_stroke(cur_s, (5.4 * pwr.sqrt()) * scale, Stroke::new(1.8_f32, col));
+        painter.text(
+            Pos2::new(cur_s.x, cur_s.y - (8.5 * pwr.sqrt()) * scale - 5.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            "R",
+            FontId::proportional((9.5 * scale).max(8.0)),
+            col,
+        );
 
         let delta = b.cursor_pos - hand_tip;
         let dist = delta.len();

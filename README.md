@@ -1,3 +1,9 @@
+## What's New in v0.14.0
+- **Water Phase Mastery & Persistent Steam**: Steam persists indefinitely until floating off-screen; Waterbenders & Avatar can **condense Steam → Water**, **extract Water from wet terrain (`surface_wet`) & Mud**, and **bidirectionally freeze Water → Ice OR melt Ice/Ice-blocks → Water** (`Mode 3 Precise` or `Mode 2 Overdrive`).
+- **Fire Thermal Extraction (`HEAT DRAIN!`)**: Firebenders & Avatar can drain thermal energy from superheated `EarthBlock`s and molten `EarthShard`s (`Mode 2`), cooling the rock to restore Chi and pull Fire/BlueFire!
+- **Unmistakable Dual-Hand Visuals**: Always draws both arms, distinct **`R`** (circular) and **`L`** (magenta diamond crosshair) cursors, and a glowing dual-cast resonance ring when both hands act together.
+- **Zero-Alloc Rollouts & 4-Wide SIMD MLP**: Eliminated per-step heap allocations in `observe()` (stack top-2/top-3 selection) and `update_particles()` (reused scratch buffers), added 4-wide FMA-friendly unrolled `LinearLayer::forward()`, faster 1-step Muon, and bumped default `TURBO TRAIN` to `12 envs × 768 horizon`.
+
 ## What's New in v0.13.0
 - **Dual Cursors ("Two Hands") + Automatic Weight Surgery**: Full symmetrical 10-head Dual-Hand policy (`left_angle [12]`, `left_range [4]`, `left_power [3]`, `left_mode [7]`): every bender can attack, defend, magnetize, fly, or cast any of their 7 element modes with BOTH hands independently! Legacy v0.7–v0.12 checkpoints auto-migrate losslessly into the 57-logit architecture with zero lost training hours.
 - **High-Throughput Optimizations**: Double-Buffered Async Rollout + GPU/CPU Learner pipeline, contiguous Structure-of-Arrays (SoA) particle neighbor buffers, 4-wide FMA-unrolled WGSL compute shaders, **Muon 2D Newton-Schulz orthogonalized momentum** + Cosine LR Annealing, trained 16-dim GRU recurrent memory during PPO rollouts, `lto = "fat"` + `panic = "abort"`, and `scripts/build_pgo.sh`.

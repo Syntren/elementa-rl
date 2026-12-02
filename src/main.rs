@@ -155,20 +155,20 @@ fn main() {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
                 match pool.load_dir(&load_src) {
                     Ok(n) if n > 0 => println!(
-                        "Auto-resumed {} existing v0.13 brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        "Auto-resumed {} existing v0.14 brains from {} (starting at {} total steps / {:.2}h eq.)",
                         n,
                         load_src.display(),
                         pool.total_env_steps,
                         pool.simulated_hours()
                     ),
                     Ok(_) => println!(
-                        "No existing checkpoints in {} — starting fresh v0.13 neural networks (100(84+16mem)->192->192).",
+                        "No existing checkpoints in {} — starting fresh v0.14 neural networks (100(84+16mem)->192->192).",
                         load_src.display()
                     ),
                     Err(e) => eprintln!("Note loading checkpoints from {}: {}", load_src.display(), e),
                 }
             } else {
-                println!("--fresh flag set: starting from newly initialized v0.13 neural networks (100(84+16mem)->192->192).");
+                println!("--fresh flag set: starting from newly initialized v0.14 neural networks (100(84+16mem)->192->192).");
             }
 
             let start_steps = pool.total_env_steps;
@@ -291,7 +291,7 @@ fn main() {
             }
             let t0 = Instant::now();
             let bm = pool.benchmark_balance(games);
-            println!("\n=== ElementaRL v0.13 Balance Benchmark ({} games/pair, {:.2}s) ===", games, t0.elapsed().as_secs_f32());
+            println!("\n=== ElementaRL v0.14 Balance Benchmark ({} games/pair, {:.2}s) ===", games, t0.elapsed().as_secs_f32());
             println!("\n5x5 Win-Rate Matrix (Row vs Col):");
             print!("{:<10}", "Element");
             for e in Element::ALL { print!("{:>8}", e.bender_name()); }

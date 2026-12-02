@@ -567,6 +567,8 @@ pub struct Arena {
     pub terrain_depth: [f32; TERRAIN_COLS],
     pub surface_scorch: [f32; TERRAIN_COLS],
     pub surface_frost: [f32; TERRAIN_COLS],
+    /// Wetness of each terrain column (0..1); Waterbenders can extract Water straight out of wet ground!
+    pub surface_wet: [f32; TERRAIN_COLS],
     pub biome: MapBiome,
     pub weather: Weather,
     pub battle_mode: BattleMode,
@@ -594,6 +596,11 @@ pub struct Arena {
     soa_vx: Vec<f32>,
     soa_vy: Vec<f32>,
     soa_dens: Vec<f32>,
+    /// Zero-allocation scratch buffers reused every tick in update_particles()
+    part_alive: Vec<bool>,
+    water_idx_buf: Vec<usize>,
+    air_idx_buf: Vec<usize>,
+    shard_idx_buf: Vec<usize>,
 }
 
 impl Arena {
@@ -603,6 +610,7 @@ impl Arena {
             terrain_depth: [0.0; TERRAIN_COLS],
             surface_scorch: [0.0; TERRAIN_COLS],
             surface_frost: [0.0; TERRAIN_COLS],
+            surface_wet: [0.0; TERRAIN_COLS],
             biome: MapBiome::MountainIsland,
             weather: Weather::Clear,
             battle_mode: BattleMode::Duel1v1,
@@ -628,6 +636,10 @@ impl Arena {
             soa_vx: Vec::with_capacity(MAX_PARTICLES + 64),
             soa_vy: Vec::with_capacity(MAX_PARTICLES + 64),
             soa_dens: Vec::with_capacity(MAX_PARTICLES + 64),
+            part_alive: Vec::with_capacity(MAX_PARTICLES + 64),
+            water_idx_buf: Vec::with_capacity(128),
+            air_idx_buf: Vec::with_capacity(96),
+            shard_idx_buf: Vec::with_capacity(128),
         };
         a.reset(e0, e1);
         a
@@ -637,6 +649,7 @@ impl Arena {
         self.terrain_depth = [0.0; TERRAIN_COLS];
         self.surface_scorch = [0.0; TERRAIN_COLS];
         self.surface_frost = [0.0; TERRAIN_COLS];
+        self.surface_wet = [0.0; TERRAIN_COLS];
         self.platforms.clear();
 
         match self.biome {
@@ -907,15 +920,20 @@ impl Arena {
         }
         k += 4;
 
-        // 5. Nearest 2 EarthBlocks with FULL 2D velocity + ownership (10)
-        let mut near_blocks: Vec<(f32, &EarthBlock)> = self
-            .blocks
-            .iter()
-            .map(|b| ((b.pos - me.pos).len_sq(), b))
-            .collect();
-        near_blocks.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for i in 0..2 {
-            if let Some((_, b)) = near_blocks.get(i) {
+        // 5. Nearest 2 EarthBlocks — ZERO-ALLOC stack selection (no Vec/sort!)
+        let mut top_blk: [(f32, usize); 2] = [(f32::INFINITY, usize::MAX); 2];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let d2 = (b.pos - me.pos).len_sq();
+            if d2 < top_blk[0].0 {
+                top_blk[1] = top_blk[0];
+                top_blk[0] = (d2, bi);
+            } else if d2 < top_blk[1].0 {
+                top_blk[1] = (d2, bi);
+            }
+        }
+        for &(_, bi) in &top_blk {
+            if bi != usize::MAX {
+                let b = &self.blocks[bi];
                 obs[k] = (((b.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
                 obs[k + 1] = ((b.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
                 obs[k + 2] = (b.vel.x * sx / 600.0).clamp(-1.5, 1.5);
@@ -925,16 +943,27 @@ impl Arena {
             k += 5;
         }
 
-        // 6. Nearest 3 hostile particles with FULL 2D velocity, element type & orbit-shield flag (18)
-        let mut hostile: Vec<(f32, &ElemParticle)> = self
-            .particles
-            .iter()
-            .filter(|p| p.owner != agent_idx && p.kind != ParticleKind::Steam)
-            .map(|p| ((p.pos - me.pos).len_sq(), p))
-            .collect();
-        hostile.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for i in 0..3 {
-            if let Some((_, p)) = hostile.get(i) {
+        // 6. Nearest 3 hostile particles — ZERO-ALLOC stack selection (no Vec/sort!)
+        let mut top_p: [(f32, usize); 3] = [(f32::INFINITY, usize::MAX); 3];
+        for (pi, p) in self.particles.iter().enumerate() {
+            if p.owner == agent_idx || p.kind == ParticleKind::Steam {
+                continue;
+            }
+            let d2 = (p.pos - me.pos).len_sq();
+            if d2 < top_p[0].0 {
+                top_p[2] = top_p[1];
+                top_p[1] = top_p[0];
+                top_p[0] = (d2, pi);
+            } else if d2 < top_p[1].0 {
+                top_p[2] = top_p[1];
+                top_p[1] = (d2, pi);
+            } else if d2 < top_p[2].0 {
+                top_p[2] = (d2, pi);
+            }
+        }
+        for &(_, pi) in &top_p {
+            if pi != usize::MAX {
+                let p = &self.particles[pi];
                 obs[k] = (((p.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
                 obs[k + 1] = ((p.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
                 obs[k + 2] = (p.vel.x * sx / 700.0).clamp(-1.5, 1.5);
@@ -1323,9 +1352,11 @@ impl Arena {
         let nb = self.benders.len();
 
         // Decay scorched grass & frosted ground gradually
+        let rain_wet = if self.weather == Weather::Rain { 0.045 * DT } else { 0.0 };
         for col in 0..TERRAIN_COLS {
             self.surface_scorch[col] = (self.surface_scorch[col] - 0.045 * DT).max(0.0);
             self.surface_frost[col] = (self.surface_frost[col] - 0.030 * DT).max(0.0);
+            self.surface_wet[col] = (self.surface_wet[col] - 0.008 * DT + rain_wet).clamp(0.0, 1.0);
         }
 
         // Dynamic Weather effects (Rain drops, Snow frost, Storm wind gusts!)
@@ -1452,6 +1483,9 @@ impl Arena {
                 if l_dmg > 0.0 && i < 2 {
                     rewards[i] += l_dmg * 0.10;
                     rewards[1 - i] -= l_dmg * 0.07;
+                }
+                if mode > 0 && act.cursor_angle != act.left_angle && i < 2 {
+                    rewards[i] += 0.0020;
                 }
             }
 
@@ -1628,6 +1662,148 @@ impl Arena {
         }
     }
 
+    /// Waterbender Phase Mastery (v0.14.0):
+    /// 1) Condenses Steam -> Water, 2) Extracts Water from Wet Ground & Mud, 3) Optionally melts Ice -> Water!
+    fn water_phase_extract_and_condense(&mut self, caster: usize, cursor: Vec2, melt_ice: bool) {
+        let mut condensed = 0u32;
+        let mut melted = 0u32;
+        let mut extracted_mud = 0u32;
+        let mut new_water: Vec<ElemParticle> = Vec::new();
+
+        for p in &mut self.particles {
+            let d = (p.pos - cursor).len();
+            if p.kind == ParticleKind::Steam && d < 260.0 {
+                p.kind = ParticleKind::Water;
+                p.temp = 20.0;
+                p.owner = caster;
+                p.ttl = 12.0;
+                p.radius = 8.2;
+                p.vel = (cursor - p.pos).normalized() * 190.0;
+                condensed += 1;
+            } else if p.kind == ParticleKind::Mud && d < 230.0 {
+                // Separate Mud back into EarthShard + extracted Water droplet!
+                p.kind = ParticleKind::EarthShard;
+                p.temp = 22.0;
+                new_water.push(ElemParticle::new(
+                    caster,
+                    ParticleKind::Water,
+                    p.pos + Vec2::new(0.0, -8.0),
+                    (cursor - p.pos).normalized() * 210.0,
+                    8.0,
+                    10.0,
+                ));
+                extracted_mud += 1;
+            } else if melt_ice && p.kind == ParticleKind::Ice && d < 220.0 {
+                p.kind = ParticleKind::Water;
+                p.temp = 18.0;
+                p.owner = caster;
+                p.ttl = 12.0;
+                p.vel = (cursor - p.pos).normalized() * 165.0;
+                melted += 1;
+            }
+        }
+
+        // Melt Ice blocks back into liquid Water when melting!
+        if melt_ice {
+            let mut blk_i = 0;
+            while blk_i < self.blocks.len() {
+                if self.blocks[blk_i].is_ice && (self.blocks[blk_i].pos - cursor).len() < 220.0 {
+                    let bpos = self.blocks[blk_i].pos;
+                    self.blocks.remove(blk_i);
+                    for k in 0..6 {
+                        let ang = k as f32 * (std::f32::consts::TAU / 6.0);
+                        new_water.push(ElemParticle::new(
+                            caster,
+                            ParticleKind::Water,
+                            bpos + Vec2::new(ang.cos() * 14.0, ang.sin() * 14.0),
+                            (cursor - bpos).normalized() * 180.0,
+                            8.5,
+                            10.0,
+                        ));
+                    }
+                    melted += 1;
+                } else {
+                    blk_i += 1;
+                }
+            }
+        }
+
+        // Extract Water from wet terrain columns near cursor!
+        let mut ground_extracted = 0u32;
+        if cursor.y > FLOOR_Y - 190.0 {
+            for col in 0..TERRAIN_COLS {
+                let wx = STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W;
+                if (wx - cursor.x).abs() < 145.0 && self.surface_wet[col] > 0.25 && ground_extracted < 4 {
+                    self.surface_wet[col] = (self.surface_wet[col] - 0.35).max(0.0);
+                    let sy = FLOOR_Y + self.terrain_depth[col].min(MAX_DIG_DEPTH) - 8.0;
+                    let origin = Vec2::new(wx, sy);
+                    new_water.push(ElemParticle::new(
+                        caster,
+                        ParticleKind::Water,
+                        origin,
+                        (cursor - origin).normalized() * 240.0 + Vec2::new(0.0, -90.0),
+                        8.2,
+                        10.0,
+                    ));
+                    ground_extracted += 1;
+                }
+            }
+        }
+
+        if !new_water.is_empty() {
+            self.particles.extend(new_water);
+            self.trim_particles();
+        }
+        if self.visual_fx {
+            if condensed >= 2 {
+                self.floating_texts.push(FloatingText { pos: cursor + Vec2::new(0.0, -24.0), text: "CONDENSE!".to_string(), color: [96, 210, 255], life: 0.65 });
+            } else if melted >= 2 {
+                self.floating_texts.push(FloatingText { pos: cursor + Vec2::new(0.0, -24.0), text: "MELT!".to_string(), color: [110, 224, 255], life: 0.65 });
+            } else if ground_extracted + extracted_mud >= 1 {
+                self.floating_texts.push(FloatingText { pos: cursor + Vec2::new(0.0, -24.0), text: "EXTRACT!".to_string(), color: [72, 188, 255], life: 0.65 });
+            }
+        }
+    }
+
+    /// Firebender Thermal Extraction (v0.14.0): drains heat from superheated EarthBlocks / molten shards -> Chi + Fire!
+    fn fire_drain_heat_from_blocks(&mut self, caster: usize, cursor: Vec2) {
+        let mut drained = 0u32;
+        let mut spawn_pts: Vec<(Vec2, bool)> = Vec::new();
+        for blk in &mut self.blocks {
+            if !blk.is_ice && blk.heat > 0.15 && (blk.pos - cursor).len() < 260.0 {
+                let hot = blk.heat > 0.55;
+                blk.heat = (blk.heat - 0.28).max(0.0);
+                spawn_pts.push((blk.pos, hot));
+                drained += 1;
+            }
+        }
+        for p in &mut self.particles {
+            if p.kind == ParticleKind::EarthShard && p.temp > 120.0 && (p.pos - cursor).len() < 240.0 {
+                p.temp = (p.temp - 110.0).max(25.0);
+                spawn_pts.push((p.pos, false));
+                drained += 1;
+            }
+        }
+        if drained > 0 {
+            self.benders[caster].chi = (self.benders[caster].chi + (drained as f32 * 6.5).min(24.0)).min(100.0);
+            for (pt, is_blue) in spawn_pts.into_iter().take(4) {
+                let kind = if is_blue { ParticleKind::BlueFire } else { ParticleKind::Fire };
+                let dir_c = (cursor - pt).normalized();
+                // Spawn just outside the block surface so drained flame flies toward the Firebender instead of re-heating the block!
+                self.particles.push(ElemParticle::new(caster, kind, pt + dir_c * 38.0, dir_c * 290.0, 8.8, 2.2));
+            }
+            self.trim_particles();
+            if self.visual_fx {
+                self.floating_texts.push(FloatingText {
+                    pos: cursor + Vec2::new(0.0, -26.0),
+                    text: "HEAT DRAIN!".to_string(),
+                    color: [255, 168, 56],
+                    life: 0.72,
+                });
+            }
+        }
+    }
+
     /// Full symmetrical Left-Hand bending: executes the exact same 7-mode elemental arsenal
     /// as the right hand at `cursor2_pos` with `cursor2_power` (sharing the bender's Chi pool)!
     fn execute_left_hand_full(&mut self, caster: usize, lmode: usize, lrange: usize, lpower: f32) -> f32 {
@@ -1706,18 +1882,26 @@ impl Arena {
                     self.push_particles(caster, &[ParticleKind::Water], pos, dir, 210.0 * power.clamp(0.85, 1.3), 560.0 * power.clamp(0.85, 1.25));
                 }
             }
-            // 2: Low-cost Magnetize & Lift water around cursor `O` (< < < O)
+            // 2: Low-cost Magnetize & Lift + Condense Steam / Extract Wet Ground / Melt Ice (Overdrive)!
             (Element::Water, 2) => {
                 if !self.spend_chi(caster, 1.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
+                self.water_phase_extract_and_condense(caster, cursor, power > 1.3);
                 let water_count = self.count_nearby_particles(&[ParticleKind::Water], pos, 240.0);
                 if water_count < 18 && self.spend_chi(caster, 0.8) {
                     self.spawn_particle_cluster(caster, ParticleKind::Water, cursor, Vec2::ZERO, 4, 8.5, 9.5);
                 }
                 self.magnetize_particles(caster, &[ParticleKind::Water, ParticleKind::Ice], cursor, 310.0 * power.clamp(0.8, 1.35), 26.0 * power, false);
             }
-            // 3: Flash-Freeze fluid water near cursor into solid Ice shards
+            // 3: Bidirectional Phase Shift — Precise (<0.8) melts Ice -> Water; Normal/Overdrive freezes Water -> Ice!
             (Element::Water, 3) => {
+                if power < 0.8 {
+                    if !self.spend_chi(caster, 1.6) { return 0.0; }
+                    self.benders[caster].cursor_dir = CursorDir::Pull;
+                    self.water_phase_extract_and_condense(caster, cursor, true);
+                    self.push_sfx(SfxEvent::Water);
+                    return 0.0;
+                }
                 if !self.spend_chi(caster, 4.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 if power > 1.3 {
@@ -2056,6 +2240,7 @@ impl Arena {
                 let cost = if use_blue_shield { 2.6 } else { 1.2 };
                 if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
+                self.fire_drain_heat_from_blocks(caster, cursor);
                 if is_near {
                     if use_blue_shield {
                         self.spawn_orbit_shield(caster, ParticleKind::BlueFire, 5, 12, 9.2, 2.3);
@@ -2399,6 +2584,7 @@ impl Arena {
                 } else if is_near {
                     if !self.spend_chi(caster, 1.2) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Pull;
+                    self.water_phase_extract_and_condense(caster, cursor, true);
                     if self.count_nearby_particles(&[ParticleKind::Water], pos, 210.0) < 14 {
                         self.spawn_particle_cluster(caster, ParticleKind::Water, cursor, Vec2::ZERO, 4, 8.0, 8.5);
                     }
@@ -3060,7 +3246,9 @@ impl Arena {
 
     fn update_particles(&mut self, rewards: &mut [f32; 2]) {
         let len = self.particles.len();
-        let mut alive = vec![true; len];
+        self.part_alive.clear();
+        self.part_alive.resize(len, true);
+        let mut alive = std::mem::take(&mut self.part_alive);
 
         // --- PASS A (Zero-Allocation Flat Spatial Hash Grid O(N)): SPH Water + Cohesive Air + Solid EarthShards ---
         const GRID_CELL: f32 = 60.0;
@@ -3083,9 +3271,12 @@ impl Arena {
             self.soa_vy.push(p.vel.y);
             self.soa_dens.push(1.0);
         }
-        let mut water_indices: Vec<usize> = Vec::with_capacity(96);
-        let mut air_indices: Vec<usize> = Vec::with_capacity(64);
-        let mut shard_indices: Vec<usize> = Vec::with_capacity(96);
+        let mut water_indices = std::mem::take(&mut self.water_idx_buf);
+        let mut air_indices = std::mem::take(&mut self.air_idx_buf);
+        let mut shard_indices = std::mem::take(&mut self.shard_idx_buf);
+        water_indices.clear();
+        air_indices.clear();
+        shard_indices.clear();
 
         for i in 0..len {
             let p = &self.particles[i];
@@ -3259,8 +3450,8 @@ impl Arena {
             let wind_v = self.wind.sample(self.particles[i].pos);
             let owner_pos = self.benders[self.particles[i].owner].pos;
             let p = &mut self.particles[i];
-            // Both Water AND EarthShard persist indefinitely until evaporated / shattered / offstage!
-            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard) && p.shield_orbit <= 0.0) {
+            // Water, EarthShard, AND Steam persist indefinitely until condensed / evaporated / off-screen!
+            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
                 p.ttl -= DT;
             }
             p.electrified = (p.electrified - DT).max(0.0);
@@ -3325,9 +3516,9 @@ impl Arena {
                     p.vel = p.vel * 0.962;
                 }
                 ParticleKind::Steam => {
-                    p.vel.y -= 170.0 * DT;
-                    p.vel += wind_v * (2.0 * DT);
-                    p.vel.x *= 0.96;
+                    p.vel.y = (p.vel.y - 42.0 * DT).max(-95.0);
+                    p.vel += wind_v * (1.8 * DT);
+                    p.vel.x *= 0.97;
                 }
                 ParticleKind::Mud => {
                     p.vel.y += GRAVITY * 1.05 * DT;
@@ -3358,6 +3549,8 @@ impl Arena {
                     p.pos.y = surf_y - p.radius;
                     match p.kind {
                         ParticleKind::Water => {
+                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            self.surface_wet[col] = (self.surface_wet[col] + 0.18).min(1.0);
                             if p.vel.y > 140.0 {
                                 let splash = p.vel.y * 0.24;
                                 p.vel.x += if i % 2 == 0 { splash } else { -splash };
@@ -3764,6 +3957,10 @@ impl Arena {
             idx += 1;
             keep
         });
+        self.part_alive = alive;
+        self.water_idx_buf = water_indices;
+        self.air_idx_buf = air_indices;
+        self.shard_idx_buf = shard_indices;
     }
 
     fn update_blocks(&mut self, rewards: &mut [f32; 2]) {
