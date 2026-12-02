@@ -4,7 +4,7 @@ use crate::rl::nn::{ActorCriticNet, AdamState};
 #[cfg(feature = "gpu")]
 use crate::rl::ppo::ppo_update_gpu;
 use crate::rl::ppo::{bc_supervised_update, finalize_trajectory_gae, ppo_update, BcSample, PpoConfig, Transition, UpdateMetrics};
-use crate::sim::{Arena, Element, TeacherLevel, ACTION_REPEAT};
+use crate::sim::{Arena, BattleMode, Element, TeacherLevel, ACTION_REPEAT};
 use rand::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -332,11 +332,62 @@ impl BrainPool {
                 let mut e1 = match opp_kind {
                     OpponentKind::Live(e) | OpponentKind::Historical(e, _) | OpponentKind::CurriculumBot(e) => e,
                 };
+                let mut is_boss_rush = e0 == Element::Avatar && rng.gen_bool(0.14);
                 let mut arena = Arena::new(e0, e1, false);
+                if is_boss_rush {
+                    arena.reset_multi(BattleMode::Boss3v1, [Element::Water, Element::Earth, Element::Fire, Element::Avatar]);
+                }
                 let mut traj0: Vec<Transition> = Vec::with_capacity(decision_steps);
                 let mut traj1: Vec<Transition> = Vec::with_capacity(decision_steps);
 
                 for _ in 0..decision_steps {
+                    if is_boss_rush {
+                        let obs_a = arena.observe_with_memory(3);
+                        let (ca_a, lp_a, v_a, nm_a) = frozen_nets[Element::Avatar.index()].sample_action_mem(&obs_a, &arena.benders[3].mem, &mut rng);
+                        arena.benders[3].mem = nm_a;
+                        let mut acts = [crate::sim::Action::default(); 4];
+                        for bi in 0..3 {
+                            if arena.benders[bi].is_alive() {
+                                let ob = arena.observe_with_memory(bi);
+                                let el = arena.benders[bi].element.index();
+                                let (ca, _, _, nm) = frozen_nets[el].sample_action_mem(&ob, &arena.benders[bi].mem, &mut rng);
+                                arena.benders[bi].mem = nm;
+                                acts[bi] = arena.unmirror_action(bi, ca);
+                            }
+                        }
+                        acts[3] = arena.unmirror_action(3, ca_a);
+                        let prev_step = arena.step_count;
+                        let mut total_r = 0.0f32;
+                        let mut done_b = false;
+                        for _ in 0..ACTION_REPEAT {
+                            let o = arena.step_multi(&acts);
+                            total_r += o.rewards[1];
+                            done_b = o.done;
+                            if done_b { break; }
+                        }
+                        physics_steps += (arena.step_count - prev_step) as u64;
+                        traj0.push(Transition {
+                            obs: obs_a,
+                            action: ca_a,
+                            old_log_prob: lp_a,
+                            value: v_a,
+                            reward: total_r,
+                            done: done_b,
+                            advantage: 0.0,
+                            ret_target: 0.0,
+                        });
+                        if done_b {
+                            episodes += 1;
+                            finalize_trajectory_gae(&mut traj0, 0.0, gamma, lambda);
+                            per_elem[Element::Avatar.index()].append(&mut traj0);
+                            is_boss_rush = false;
+                            e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
+                            e1 = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, e0, &mut rng);
+                            opp_kind = OpponentKind::Live(e1);
+                            arena.reset(e0, e1);
+                        }
+                        continue;
+                    }
                     let obs0 = arena.observe_with_memory(0);
                     let obs1 = arena.observe_with_memory(1);
                     let (can_act0, lp0, v0, nm0) = frozen_nets[e0.index()].sample_action_mem(&obs0, &arena.benders[0].mem, &mut rng);
@@ -448,9 +499,11 @@ impl BrainPool {
                 }
 
                 if !traj0.is_empty() {
-                    let next_v0 = frozen_nets[e0.index()].forward(&arena.observe_with_memory(0)).value;
+                    let bi0 = if is_boss_rush { 3 } else { 0 };
+                    let el0 = if is_boss_rush { Element::Avatar.index() } else { e0.index() };
+                    let next_v0 = frozen_nets[el0].forward(&arena.observe_with_memory(bi0)).value;
                     finalize_trajectory_gae(&mut traj0, next_v0, gamma, lambda);
-                    per_elem[e0.index()].append(&mut traj0);
+                    per_elem[el0].append(&mut traj0);
                 }
                 if !traj1.is_empty() {
                     let next_v1 = frozen_nets[e1.index()].forward(&arena.observe_with_memory(1)).value;

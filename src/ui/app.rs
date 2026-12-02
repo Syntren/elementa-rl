@@ -481,7 +481,7 @@ impl PodiumCeremony {
                             max_hp: 100.0,
                             heat: 0.0,
                             ttl: 1.0,
-                                                    is_ice: false,
+                                                    is_ice: false, wet: 0.0, is_obsidian: false,
                         });
                     }
                     Element::Fire => {
@@ -509,7 +509,7 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Avatar => {
-                        // Avatar State removed in v0.14.0
+                        // Avatar State removed in v0.15.0
                         let kinds = [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave];
                         let k = kinds[(self.timer * 30.0) as usize % kinds.len()];
                         self.fx_arena.particles.push(ElemParticle::new(
@@ -523,7 +523,7 @@ impl PodiumCeremony {
                     }
                 }
             } else if idx == 0 && b.element == Element::Avatar {
-                // Avatar State removed in v0.14.0
+                // Avatar State removed in v0.15.0
             }
         }
 
@@ -627,10 +627,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.14 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.15 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.14 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.15 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -686,7 +686,7 @@ impl ElementaApp {
             replay_accum: 0.0,
             highlights: VecDeque::with_capacity(6),
             active_highlight: None,
-            live_hparams: Arc::new(Mutex::new((3e-4, 0.020, 1.5, true))),
+            live_hparams: Arc::new(Mutex::new((3e-4, 0.020, 1.5, false))),
             hold_ticks_left: 0,
             tournament: None,
             live_tournament: None,
@@ -791,46 +791,63 @@ impl ElementaApp {
             let horizon = self.turbo_horizon;
             let repaint_ctx = ctx.clone();
             self.status_msg = format!(
-                "TURBO Double-Buffered APPO active ({} arenas × {} horizon, Muon+PFSP)!",
+                "TURBO Decoupled Async PPO active ({} arenas × {} horizon, GPU-Resident Adam + Boss Rush)!",
                 envs, horizon
             );
 
             thread::spawn(move || {
                 let mut version = snap.lock().map(|g| g.version).unwrap_or(1);
-                let init_snap = pool.lock().ok().map(|g| g.snapshot_for_rollout());
-                let mut pending_rollout = init_snap.map(|rs| {
-                    thread::spawn(move || BrainPool::collect_rollout_from_snapshot(&rs, envs, horizon))
-                });
+                let init_rs = match pool.lock() {
+                    Ok(g) => g.snapshot_for_rollout(),
+                    Err(_) => return,
+                };
+                let shared_rs = Arc::new(std::sync::RwLock::new(init_rs));
+                let (tx, rx) = std::sync::mpsc::sync_channel(3);
+
+                let per_prod_envs = (envs / 2).max(4);
+                for _ in 0..2 {
+                    let f_p = Arc::clone(&flag);
+                    let rs_p = Arc::clone(&shared_rs);
+                    let tx_p = tx.clone();
+                    thread::spawn(move || {
+                        while f_p.load(Ordering::Relaxed) {
+                            let cur_rs = match rs_p.read() {
+                                Ok(r) => r.clone(),
+                                Err(_) => break,
+                            };
+                            let pkg = BrainPool::collect_rollout_from_snapshot(&cur_rs, per_prod_envs, horizon);
+                            if tx_p.send(pkg).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx);
+
                 while flag.load(Ordering::Relaxed) {
                     let t0 = Instant::now();
-                    let Some(handle) = pending_rollout.take() else { break; };
-                    let Ok(pkg) = handle.join() else { break; };
-
-                    if flag.load(Ordering::Relaxed) {
-                        if let Ok(mut guard) = pool.lock() {
-                            if let Ok(hp) = hparams.lock() {
-                                guard.adaptive_lr = hp.0;
-                                guard.ppo_cfg.ent_coef = hp.1;
-                                guard.pfsp_strength = hp.2;
-                                guard.ppo_cfg.use_muon = hp.3;
-                            }
-                            let next_rs = guard.snapshot_for_rollout();
-                            pending_rollout = Some(thread::spawn(move || {
-                                BrainPool::collect_rollout_from_snapshot(&next_rs, envs, horizon)
-                            }));
-                            let steps_before = guard.total_env_steps;
-                            guard.apply_rollout_and_update(pkg);
-                            let dt = t0.elapsed().as_secs_f32().max(0.001);
-                            let delta = guard.total_env_steps.saturating_sub(steps_before);
-                            version += 1;
-                            let s = UiBrainSnapshot::from_pool(&guard, delta as f32 / dt, version);
-                            if let Ok(mut sg) = snap.lock() {
-                                *sg = s;
-                            }
-                            repaint_ctx.request_repaint();
+                    let Ok(pkg) = rx.recv_timeout(Duration::from_millis(250)) else { continue; };
+                    if let Ok(mut guard) = pool.lock() {
+                        if let Ok(hp) = hparams.lock() {
+                            guard.adaptive_lr = hp.0;
+                            guard.ppo_cfg.ent_coef = hp.1;
+                            guard.pfsp_strength = hp.2;
+                            guard.ppo_cfg.use_muon = hp.3;
                         }
+                        let steps_before = guard.total_env_steps;
+                        guard.apply_rollout_and_update(pkg);
+                        if let Ok(mut w) = shared_rs.write() {
+                            *w = guard.snapshot_for_rollout();
+                        }
+                        let dt = t0.elapsed().as_secs_f32().max(0.001);
+                        let delta = guard.total_env_steps.saturating_sub(steps_before);
+                        version += 1;
+                        let s = UiBrainSnapshot::from_pool(&guard, delta as f32 / dt, version);
+                        if let Ok(mut sg) = snap.lock() {
+                            *sg = s;
+                        }
+                        repaint_ctx.request_repaint();
                     }
-                    thread::sleep(Duration::from_millis(1));
                 }
                 // Reset steps_per_sec to 0 when paused
                 if let Ok(mut sg) = snap.lock() {
@@ -1545,7 +1562,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.14", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.15", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -1947,7 +1964,7 @@ impl eframe::App for ElementaApp {
                                 if ui.small_button("+Earth").clicked() {
                                     self.arena.blocks.push(EarthBlock {
                                         owner: 0, pos: Vec2::new(960.0, 720.0), vel: Vec2::ZERO, w: 54.0, h: 52.0,
-                                        angle: 0.0, ang_vel: 0.0, hp: 55.0, max_hp: 55.0, heat: 0.0, ttl: 30.0, is_ice: false,
+                                        angle: 0.0, ang_vel: 0.0, hp: 55.0, max_hp: 55.0, heat: 0.0, ttl: 30.0, is_ice: false, wet: 0.0, is_obsidian: false,
                                     });
                                 }
                                 if ui.small_button("+Fire").clicked() {
@@ -2529,7 +2546,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.14 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.15 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

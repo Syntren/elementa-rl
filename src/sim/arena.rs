@@ -277,6 +277,10 @@ pub struct EarthBlock {
     pub heat: f32,
     pub ttl: f32,
     pub is_ice: bool,
+    /// Water moisture soaked into this EarthBlock (Waterbenders can extract Water from wet blocks!)
+    pub wet: f32,
+    /// Quenched molten rock (Water + heat > 0.70): 2x HP, immune to regular Fire melting!
+    pub is_obsidian: bool,
 }
 
 impl EarthBlock {
@@ -314,6 +318,16 @@ pub struct MistCloud {
     pub pos: Vec2,
     pub radius: f32,
     pub ttl: f32,
+}
+
+/// Electrified Steam Cloud formed when Lightning strikes dense Steam (v0.15.0)!
+#[derive(Debug, Clone)]
+pub struct StormCloud {
+    pub owner: usize,
+    pub pos: Vec2,
+    pub radius: f32,
+    pub ttl: f32,
+    pub strike_cd: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +385,7 @@ pub struct Bender {
     pub on_ice: bool,
     pub stuck_mud: f32,
     pub crystal_armor: f32,
+    pub meteor_slam: bool,
     pub burrow_timer: f32,
     pub dash_iframes: f32,
     pub scooter_timer: f32,
@@ -414,6 +429,7 @@ impl Bender {
             on_ice: false,
             stuck_mud: 0.0,
             crystal_armor: 0.0,
+            meteor_slam: false,
             burrow_timer: 0.0,
             dash_iframes: 0.0,
             scooter_timer: 0.0,
@@ -580,6 +596,7 @@ pub struct Arena {
     pub vortices: Vec<AirVortex>,
     pub fire_mines: Vec<FireMine>,
     pub mist_clouds: Vec<MistCloud>,
+    pub storm_clouds: Vec<StormCloud>,
     pub solar_beams: Vec<SolarBeam>,
     pub floating_texts: Vec<FloatingText>,
     pub vfx: Vec<VfxSpark>,
@@ -622,6 +639,7 @@ impl Arena {
             vortices: Vec::with_capacity(4),
             fire_mines: Vec::with_capacity(6),
             mist_clouds: Vec::with_capacity(4),
+            storm_clouds: Vec::with_capacity(4),
             solar_beams: Vec::with_capacity(4),
             floating_texts: Vec::with_capacity(32),
             vfx: Vec::with_capacity(if visual_fx { MAX_VFX_SPARKS } else { 0 }),
@@ -700,6 +718,7 @@ impl Arena {
         self.vortices.clear();
         self.fire_mines.clear();
         self.mist_clouds.clear();
+        self.storm_clouds.clear();
         self.solar_beams.clear();
         self.floating_texts.clear();
         self.vfx.clear();
@@ -736,6 +755,7 @@ impl Arena {
         self.vortices.clear();
         self.fire_mines.clear();
         self.mist_clouds.clear();
+        self.storm_clouds.clear();
         self.solar_beams.clear();
         self.floating_texts.clear();
         self.vfx.clear();
@@ -1680,17 +1700,18 @@ impl Arena {
                 p.radius = 8.2;
                 p.vel = (cursor - p.pos).normalized() * 190.0;
                 condensed += 1;
-            } else if p.kind == ParticleKind::Mud && d < 230.0 {
-                // Separate Mud back into EarthShard + extracted Water droplet!
+            } else if p.kind == ParticleKind::Mud && d < 320.0 {
+                // Separate dark-brown Mud blobs cleanly into dry EarthShard + extracted Water droplet!
                 p.kind = ParticleKind::EarthShard;
                 p.temp = 22.0;
+                p.vel = Vec2::new(p.vel.x * 0.4, -45.0);
                 new_water.push(ElemParticle::new(
                     caster,
                     ParticleKind::Water,
-                    p.pos + Vec2::new(0.0, -8.0),
-                    (cursor - p.pos).normalized() * 210.0,
-                    8.0,
-                    10.0,
+                    p.pos + Vec2::new(0.0, -10.0),
+                    (cursor - p.pos).normalized() * 260.0 + Vec2::new(0.0, -60.0),
+                    8.2,
+                    12.0,
                 ));
                 extracted_mud += 1;
             } else if melt_ice && p.kind == ParticleKind::Ice && d < 220.0 {
@@ -1725,6 +1746,25 @@ impl Arena {
                 } else {
                     blk_i += 1;
                 }
+            }
+        }
+
+        // Extract Water from soaked EarthBlocks near cursor!
+        for blk in &mut self.blocks {
+            if !blk.is_ice && blk.wet > 0.20 && (blk.pos - cursor).len() < 260.0 {
+                blk.wet = (blk.wet - 0.45).max(0.0);
+                let origin = blk.pos + Vec2::new(0.0, -blk.h * 0.5 - 18.0);
+                for _ in 0..2 {
+                    new_water.push(ElemParticle::new(
+                        caster,
+                        ParticleKind::Water,
+                        origin,
+                        (cursor - origin).normalized() * 250.0 + Vec2::new(0.0, -70.0),
+                        8.2,
+                        12.0,
+                    ));
+                }
+                extracted_mud += 1;
             }
         }
 
@@ -1973,7 +2013,7 @@ impl Arena {
                         max_hp: 46.0,
                         heat: 0.0,
                         ttl: 8.5,
-                        is_ice: true,
+                        is_ice: true, wet: 0.0, is_obsidian: false,
                     });
                     if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
                     self.push_sfx(SfxEvent::Water);
@@ -2082,7 +2122,7 @@ impl Arena {
                             max_hp: 52.0,
                             heat: 0.0,
                             ttl: 14.0,
-                            is_ice: false,
+                            is_ice: false, wet: 0.0, is_obsidian: false,
                         });
                         if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
                         self.spawn_vfx_burst(cursor, [146, 112, 78], 7, 150.0);
@@ -2141,8 +2181,16 @@ impl Arena {
                     }
                 }
             }
-            // 4: Seismic Ripple (Precise) | Rock Trap Cage (Overdrive+Far) | Massive Earth Pillar
+            // 4: Meteor Slam (Airborne+Crystal Armor) | Seismic Ripple (Precise) | Rock Trap | Earth Pillar
             (Element::Earth, 4) => {
+                if self.benders[caster].crystal_armor > 0.0 && !self.benders[caster].on_ground {
+                    if !self.spend_chi(caster, 6.0) { return 0.0; }
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    self.benders[caster].vel.y = 780.0;
+                    self.benders[caster].meteor_slam = true;
+                    self.push_sfx(SfxEvent::Earth);
+                    return 0.0;
+                }
                 if !self.spend_chi(caster, 8.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.push_sfx(SfxEvent::Earth);
@@ -2174,10 +2222,32 @@ impl Arena {
                     self.carve_earth_block(caster, spawn_x, 54.0, 92.0, 92.0, Vec2::new(dir.x * 165.0, -360.0));
                 }
             }
-            // 5: Hurl ALL nearby EarthBlocks AND EarthShards violently toward cursor!
+            // 5: Hurl EarthBlocks & Shards + Metalbending Magnetic Repulse while Crystal Armor is active!
             (Element::Earth, 5) => {
                 if !self.spend_chi(caster, 3.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
+                if self.benders[caster].crystal_armor > 0.0 {
+                    let mut repelled = 0u32;
+                    for p in &mut self.particles {
+                        if p.owner != caster && matches!(p.kind, ParticleKind::Ice | ParticleKind::EarthShard) {
+                            let d = p.pos - pos;
+                            if d.len() < 230.0 {
+                                p.owner = caster;
+                                p.vel = d.normalized() * 680.0;
+                                p.shield_orbit = 0.0;
+                                repelled += 1;
+                            }
+                        }
+                    }
+                    if repelled > 0 && self.visual_fx {
+                        self.floating_texts.push(FloatingText {
+                            pos: pos + Vec2::new(0.0, -44.0),
+                            text: "MAGNET PULSE!".to_string(),
+                            color: [138, 255, 206],
+                            life: 0.72,
+                        });
+                    }
+                }
                 let r = 310.0 * power.clamp(0.85, 1.3);
                 self.hurl_blocks(caster, pos, dir, r, 730.0 * power.clamp(0.85, 1.25));
                 self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, r, 770.0 * power.clamp(0.85, 1.25));
@@ -2554,7 +2624,7 @@ impl Arena {
                     let wall_pos = pos + Vec2::new(self.benders[caster].facing * 62.0, -12.0);
                     self.blocks.push(EarthBlock {
                         owner: caster, pos: wall_pos, vel: Vec2::ZERO, w: 28.0, h: 88.0,
-                        angle: 0.0, ang_vel: 0.0, hp: 46.0, max_hp: 46.0, heat: 0.0, ttl: 8.5, is_ice: true,
+                        angle: 0.0, ang_vel: 0.0, hp: 46.0, max_hp: 46.0, heat: 0.0, ttl: 8.5, is_ice: true, wet: 0.0, is_obsidian: false,
                     });
                     if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
                     self.push_sfx(SfxEvent::Water);
@@ -3004,7 +3074,7 @@ impl Arena {
             max_hp,
             heat: 0.0,
             ttl: 14.0,
-            is_ice: false,
+            is_ice: false, wet: 0.0, is_obsidian: false,
         });
         if self.blocks.len() > MAX_EARTH_BLOCKS {
             self.blocks.remove(0);
@@ -3035,6 +3105,8 @@ impl Arena {
         let opp_pos = self.benders[opp].pos;
         let mut hit_opp = false;
         let mut hit_water = false;
+        let mut steam_hits = 0u32;
+        let mut steam_sum = Vec2::ZERO;
 
         for step in 1..=8 {
             let perp = Vec2::new(-dir.y, dir.x);
@@ -3049,7 +3121,32 @@ impl Arena {
                 if p.kind == ParticleKind::Water && (p.pos - cur).len() < 54.0 {
                     p.electrified = 0.7;
                     hit_water = true;
+                } else if p.kind == ParticleKind::Steam && p.electrified <= 0.0 && (p.pos - cur).len() < 95.0 {
+                    p.electrified = 3.0;
+                    steam_hits += 1;
+                    steam_sum += p.pos;
                 }
+            }
+        }
+        if steam_hits >= 3 {
+            let center = steam_sum * (1.0 / steam_hits as f32);
+            self.storm_clouds.push(StormCloud {
+                owner: caster,
+                pos: center,
+                radius: 135.0,
+                ttl: 7.5,
+                strike_cd: 1.1,
+            });
+            if self.storm_clouds.len() > 3 {
+                self.storm_clouds.remove(0);
+            }
+            if self.visual_fx {
+                self.floating_texts.push(FloatingText {
+                    pos: center + Vec2::new(0.0, -36.0),
+                    text: "STORM CLOUD!".to_string(),
+                    color: [168, 224, 255],
+                    life: 0.9,
+                });
             }
         }
 
@@ -3157,6 +3254,50 @@ impl Arena {
         // Decay mist clouds & solar beams
         for m in &mut self.mist_clouds { m.ttl -= DT; }
         self.mist_clouds.retain(|m| m.ttl > 0.0);
+
+        let mut strikes: Vec<(usize, Vec2, usize)> = Vec::new();
+        for sc in &mut self.storm_clouds {
+            sc.ttl -= DT;
+            sc.strike_cd -= DT;
+            sc.pos += self.wind.sample(sc.pos) * (0.25 * DT);
+            if sc.strike_cd <= 0.0 {
+                sc.strike_cd = 1.65;
+                let mut best: Option<(f32, usize)> = None;
+                for (bi, b) in self.benders.iter().enumerate() {
+                    if !b.is_alive() { continue; }
+                    let dx = (b.pos.x - sc.pos.x).abs();
+                    if dx < sc.radius * 1.65 && b.pos.y > sc.pos.y - 40.0 {
+                        let priority = dx - if b.wet_timer > 0.0 || b.crystal_armor > 0.0 { 110.0 } else { 0.0 };
+                        if best.map(|(bd, _)| priority < bd).unwrap_or(true) {
+                            best = Some((priority, bi));
+                        }
+                    }
+                }
+                if let Some((_, target)) = best {
+                    strikes.push((sc.owner, sc.pos, target));
+                }
+            }
+        }
+        for (owner, sc_pos, target) in strikes {
+            let tpos = self.benders[target].pos;
+            let mult = if self.benders[target].wet_timer > 0.0 || self.benders[target].crystal_armor > 0.0 { 1.45 } else { 1.0 };
+            let dmg = 14.0 * mult;
+            self.deal_damage(owner, target, dmg, Vec2::new(0.0, 140.0), [255, 240, 96]);
+            if owner < 2 && target != owner { rewards[owner] += dmg * 0.08; }
+            if target < 2 { rewards[target] -= dmg * 0.06; }
+            if self.visual_fx {
+                let mid = (sc_pos + tpos) * 0.5 + Vec2::new(18.0, 0.0);
+                self.bolts.push(LightningBolt { points: vec![sc_pos, mid, tpos], life: 0.28 });
+                self.floating_texts.push(FloatingText {
+                    pos: tpos + Vec2::new(0.0, -48.0),
+                    text: "STORM STRIKE!".to_string(),
+                    color: [255, 244, 110],
+                    life: 0.8,
+                });
+                self.push_sfx(SfxEvent::Lightning);
+            }
+        }
+        self.storm_clouds.retain(|s| s.ttl > 0.0);
         for sb in &mut self.solar_beams { sb.life -= DT; }
         self.solar_beams.retain(|sb| sb.life > 0.0);
 
@@ -3450,8 +3591,8 @@ impl Arena {
             let wind_v = self.wind.sample(self.particles[i].pos);
             let owner_pos = self.benders[self.particles[i].owner].pos;
             let p = &mut self.particles[i];
-            // Water, EarthShard, AND Steam persist indefinitely until condensed / evaporated / off-screen!
-            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
+            // Water, EarthShard, Mud, AND Steam persist indefinitely until extracted / condensed / off-screen!
+            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
                 p.ttl -= DT;
             }
             p.electrified = (p.electrified - DT).max(0.0);
@@ -3607,8 +3748,12 @@ impl Arena {
                 if dx.abs() < bound && dy.abs() < bound {
                     match p_kind {
                         ParticleKind::Fire | ParticleKind::BlueFire => {
-                            blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
-                            blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
+                            if !blk.is_obsidian {
+                                blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
+                                blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
+                            } else if p_kind == ParticleKind::BlueFire {
+                                blk.hp -= 5.0;
+                            }
                             if blk.heat >= 1.0 || blk.hp <= 0.0 {
                                 if p_owner < 2 { rewards[p_owner] += 0.15; }
                             }
@@ -3648,13 +3793,32 @@ impl Arena {
                                     + tang * (splash_side * (35.0 + rel_n * 0.25));
                                 // 3. Hydrodynamic drag & cooling on the earth block
                                 blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
-                                if blk.heat > 0.55 {
-                                    // Superheated rock boils touching water straight into Steam!
+                                if blk.heat > 0.70 && !blk.is_obsidian {
+                                    // LAVA QUENCHING -> OBSIDIAN! Instant 2x HP, fireproof dark obsidian + steam burst!
+                                    blk.is_obsidian = true;
+                                    blk.heat = 0.0;
+                                    blk.max_hp = (blk.max_hp * 2.0).min(240.0);
+                                    blk.hp = blk.max_hp;
+                                    self.particles[i].kind = ParticleKind::Steam;
+                                    self.particles[i].vel = Vec2::new(0.0, -95.0);
+                                    self.particles[i].ttl = 4.0;
+                                    if self.visual_fx {
+                                        self.floating_texts.push(FloatingText {
+                                            pos: blk.pos + Vec2::new(0.0, -34.0),
+                                            text: "OBSIDIAN!".to_string(),
+                                            color: [168, 118, 255],
+                                            life: 0.85,
+                                        });
+                                    }
+                                } else if blk.heat > 0.55 {
                                     self.particles[i].kind = ParticleKind::Steam;
                                     self.particles[i].vel = Vec2::new(0.0, -90.0);
-                                    self.particles[i].ttl = 0.75;
+                                    self.particles[i].ttl = 4.0;
+                                    blk.heat = (blk.heat - 0.08).max(0.0);
+                                } else {
+                                    blk.heat = (blk.heat - 0.06).max(0.0);
+                                    blk.wet = (blk.wet + 0.22).min(1.0);
                                 }
-                                blk.heat = (blk.heat - 0.06).max(0.0);
                                 if self.visual_fx && rel_v.len() > 160.0 && (i % 3 == 0) {
                                     let sp_pos = self.particles[i].pos;
                                     self.vfx.push(VfxSpark {
@@ -4006,7 +4170,7 @@ impl Arena {
                             max_hp: 16.0,
                             heat: 0.75,
                             ttl: 3.5,
-                            is_ice: false,
+                            is_ice: false, wet: 0.0, is_obsidian: false,
                         });
                     }
                 }
@@ -4367,6 +4531,29 @@ impl Arena {
                         let fcol = (((cur_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                         if self.surface_frost[fcol] > 0.35 {
                             self.benders[i].on_ice = true;
+                        }
+                        if self.benders[i].meteor_slam {
+                            self.benders[i].meteor_slam = false;
+                            let slam_pos = self.benders[i].pos;
+                            let opp = self.nearest_enemy(i);
+                            let d_opp = self.benders[opp].pos - slam_pos;
+                            if d_opp.len() < 260.0 {
+                                let dmg = 20.0 * (1.0 - d_opp.len() / 290.0).clamp(0.45, 1.0);
+                                self.deal_damage(i, opp, dmg, Vec2::new(d_opp.normalized().x * 320.0, -340.0), [138, 255, 206]);
+                                if i < 2 { rewards[i] += dmg * 0.10; }
+                                if opp < 2 { rewards[opp] -= dmg * 0.07; }
+                            }
+                            if self.visual_fx {
+                                self.screen_shake = (self.screen_shake + 7.5).min(12.0);
+                                self.spawn_vfx_burst(slam_pos + Vec2::new(0.0, 20.0), [138, 255, 206], 16, 320.0);
+                                self.floating_texts.push(FloatingText {
+                                    pos: slam_pos + Vec2::new(0.0, -48.0),
+                                    text: "METEOR SLAM!".to_string(),
+                                    color: [138, 255, 206],
+                                    life: 0.85,
+                                });
+                                self.push_sfx(SfxEvent::Explosion);
+                            }
                         }
                     } else if let Some(center_surf) = self.terrain_surface_at(cur_x) {
                         // Deep inside solid dirt column (e.g. pushed sideways from a deep pit) -> eject upward safely!

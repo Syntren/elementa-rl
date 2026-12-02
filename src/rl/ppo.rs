@@ -33,7 +33,7 @@ impl Default for PpoConfig {
             target_kl: 0.03,
             epochs: 4,
             minibatch_size: 256,
-            use_muon: true,
+            use_muon: false,
         }
     }
 }
@@ -289,6 +289,26 @@ pub fn ppo_update_gpu(
     let mut total_samples = 0usize;
 
     let mb_size = cfg.minibatch_size.min(gpu.max_batch());
+
+    // Ultra-fast GPU-Resident multi-epoch AdamW path: 1 CPU↔GPU sync instead of 16-32!
+    if !cfg.use_muon {
+        let mut all_chunks: Vec<Vec<usize>> = Vec::with_capacity(cfg.epochs * (n.div_ceil(mb_size)));
+        for _ in 0..cfg.epochs {
+            indices.shuffle(rng);
+            for chunk in indices.chunks(mb_size) {
+                all_chunks.push(chunk.to_vec());
+            }
+        }
+        let (pg, vf, ent, kl, denom_i) = gpu.run_ppo_resident(net, adam, transitions, &all_chunks, cfg, lr, ent_coef);
+        let denom = denom_i.max(1) as f32;
+        return UpdateMetrics {
+            policy_loss: pg / denom,
+            value_loss: vf / denom,
+            entropy: ent / denom,
+            mean_reward,
+            approx_kl: kl / denom,
+        };
+    }
 
     'outer: for _ in 0..cfg.epochs {
         indices.shuffle(rng);

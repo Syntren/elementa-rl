@@ -382,7 +382,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
         max_hp: 50.0,
         heat: 0.0,
         ttl: 10.0,
-        is_ice: false,
+        is_ice: false, wet: 0.0, is_obsidian: false,
     });
     let blk_left = arena.blocks.last().unwrap().pos.x - 22.0;
     for _ in 0..8 {
@@ -560,7 +560,7 @@ fn v013_dual_cursor_weight_surgery_wet_status_and_muon_work() {
 
     // 3. Double-Buffered rollout snapshot + Muon PPO update runs cleanly
     let mut pool = BrainPool::new_with_device(ComputeDevice::Cpu, 64).expect("CPU pool");
-    assert!(pool.ppo_cfg.use_muon);
+    pool.ppo_cfg.use_muon = true;
     let snap = pool.snapshot_for_rollout();
     let pkg = BrainPool::collect_rollout_from_snapshot(&snap, 2, 64);
     let m = pool.apply_rollout_and_update(pkg);
@@ -615,10 +615,62 @@ fn v014_steam_persistence_condense_wet_ground_melt_and_heat_drain_work() {
         max_hp: 60.0,
         heat: 0.9,
         ttl: 8.0,
-        is_ice: false,
+        is_ice: false, wet: 0.0, is_obsidian: false,
     });
     let drain_act = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
     f_arena.step([drain_act, Action::default()]);
     assert!(f_arena.blocks[0].heat < 0.85, "Hot block should cool down when Firebender drains heat!");
     assert!(f_arena.benders[0].chi > 40.0, "Firebender should gain Chi from draining hot block!");
+}
+
+
+#[test]
+fn v015_mud_wet_block_obsidian_storm_cloud_meteor_and_batch4_work() {
+    use elementa_rl::rl::nn::ActorCriticNet;
+    use elementa_rl::sim::{Action, Arena, EarthBlock, ElemParticle, Element, ParticleKind, Vec2};
+
+    // 1. Waterbender extracts Water from persistent Mud blobs AND wet EarthBlocks!
+    let mut arena = Arena::new(Element::Water, Element::Earth, false);
+    let cpos = arena.benders[0].pos + Vec2::new(60.0, 0.0);
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Mud, cpos, Vec2::ZERO, 8.5, 0.05));
+    arena.blocks.push(EarthBlock {
+        owner: 1, pos: cpos + Vec2::new(140.0, -40.0), vel: Vec2::ZERO,
+        w: 44.0, h: 44.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
+        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.85, is_obsidian: false,
+    });
+    let pull = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
+    arena.step([pull, Action::default()]);
+    assert!(arena.particles.iter().any(|p| p.kind == ParticleKind::Water), "Must extract Water from Mud & wet EarthBlock!");
+    assert!(arena.blocks[0].wet < 0.80, "Wet EarthBlock must dry as Water is extracted!");
+
+    // 2. Lava Quenching -> Obsidian (Water + hot EarthBlock heat > 0.70 -> 2x HP, is_obsidian = true)
+    let mut q_arena = Arena::new(Element::Water, Element::Earth, false);
+    q_arena.blocks.push(EarthBlock {
+        owner: 1, pos: Vec2::new(960.0, 740.0), vel: Vec2::ZERO,
+        w: 50.0, h: 50.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
+        heat: 0.90, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false,
+    });
+    q_arena.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(960.0, 740.0), Vec2::ZERO, 9.0, 5.0));
+    q_arena.step([Action::default(), Action::default()]);
+    assert!(q_arena.blocks[0].is_obsidian, "Molten EarthBlock hit by Water must quench into Obsidian!");
+    assert!(q_arena.blocks[0].max_hp >= 119.0, "Obsidian must have 2x max HP!");
+
+    // 3. Electrolysis: Lightning hitting >=3 Steam particles creates a StormCloud!
+    let mut s_arena = Arena::new(Element::Fire, Element::Water, false);
+    let base = s_arena.benders[0].pos + Vec2::new(110.0, 0.0);
+    for k in 0..4 {
+        s_arena.particles.push(ElemParticle::new(1, ParticleKind::Steam, base + Vec2::new(k as f32 * 10.0, 0.0), Vec2::ZERO, 12.0, 5.0));
+    }
+    let bolt = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 4, ..Default::default() };
+    s_arena.step([bolt, Action::default()]);
+    assert!(!s_arena.storm_clouds.is_empty(), "Lightning hitting dense Steam must form a StormCloud!");
+
+    // 4. 4-Way Batched SIMD inference matches single-sample forward() exactly!
+    let mut rng = rand::thread_rng();
+    let net = ActorCriticNet::new(&mut rng);
+    let obs = s_arena.observe_with_memory(0);
+    let single = net.forward(&obs);
+    let batch = net.forward_batch_4([&obs, &obs, &obs, &obs]);
+    assert!((single.value - batch[0].value).abs() < 1e-4);
+    assert!((single.logits[0] - batch[3].logits[0]).abs() < 1e-4);
 }

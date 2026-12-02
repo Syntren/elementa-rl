@@ -66,6 +66,28 @@ impl LinearLayer {
         }
     }
 
+    /// L1-cache-friendly 4-way batched matrix-vector product: loads each weight row ONCE for 4 observations!
+    #[inline]
+    pub fn forward_batch_4(&self, xs: [&[f32]; 4], outs: &mut [&mut [f32]; 4]) {
+        let in_dim = self.in_dim;
+        for o in 0..self.out_dim {
+            let row = &self.w[o * in_dim..(o + 1) * in_dim];
+            let b = self.b[o];
+            let (mut a0, mut a1, mut a2, mut a3) = (b, b, b, b);
+            for i in 0..in_dim {
+                let w = row[i];
+                a0 += w * xs[0][i];
+                a1 += w * xs[1][i];
+                a2 += w * xs[2][i];
+                a3 += w * xs[3][i];
+            }
+            outs[0][o] = a0;
+            outs[1][o] = a1;
+            outs[2][o] = a2;
+            outs[3][o] = a3;
+        }
+    }
+
     #[inline]
     pub fn forward(&self, x: &[f32], out: &mut [f32]) {
         let in_dim = self.in_dim;
@@ -332,6 +354,95 @@ impl ActorCriticNet {
             actor: AdamLayerState::zeros(&self.actor),
             critic: AdamLayerState::zeros(&self.critic),
         }
+    }
+
+    /// 4-way batched Actor-Critic forward pass (4x higher weight reuse in L1 cache during parallel rollouts!).
+    pub fn forward_batch_4(&self, obs: [&[f32; NET_IN]; 4]) -> [ForwardCache; 4] {
+        let mut h1 = [[0.0f32; HIDDEN_1]; 4];
+        {
+            let [h1_0, h1_1, h1_2, h1_3] = &mut h1;
+            self.fc1.forward_batch_4(
+                [&obs[0][..], &obs[1][..], &obs[2][..], &obs[3][..]],
+                &mut [&mut h1_0[..], &mut h1_1[..], &mut h1_2[..], &mut h1_3[..]],
+            );
+        }
+        for row in &mut h1 {
+            for v in row.iter_mut() { *v = v.tanh(); }
+        }
+        let mut h2 = [[0.0f32; HIDDEN_2]; 4];
+        {
+            let [h2_0, h2_1, h2_2, h2_3] = &mut h2;
+            self.fc2.forward_batch_4(
+                [&h1[0][..], &h1[1][..], &h1[2][..], &h1[3][..]],
+                &mut [&mut h2_0[..], &mut h2_1[..], &mut h2_2[..], &mut h2_3[..]],
+            );
+        }
+        for row in &mut h2 {
+            for v in row.iter_mut() { *v = v.tanh(); }
+        }
+        let mut logits = [[0.0f32; TOTAL_LOGITS]; 4];
+        {
+            let [l0, l1, l2, l3] = &mut logits;
+            self.actor.forward_batch_4(
+                [&h2[0][..], &h2[1][..], &h2[2][..], &h2[3][..]],
+                &mut [&mut l0[..], &mut l1[..], &mut l2[..], &mut l3[..]],
+            );
+        }
+        let mut vals = [[0.0f32; 1]; 4];
+        {
+            let [v0, v1, v2, v3] = &mut vals;
+            self.critic.forward_batch_4(
+                [&h2[0][..], &h2[1][..], &h2[2][..], &h2[3][..]],
+                &mut [&mut v0[..], &mut v1[..], &mut v2[..], &mut v3[..]],
+            );
+        }
+        std::array::from_fn(|k| ForwardCache {
+            h1: h1[k],
+            h2: h2[k],
+            logits: logits[k],
+            value: vals[k][0],
+        })
+    }
+
+    /// Sample actions & update GRU memory for a batch of 4 environments in one cache-friendly pass!
+    pub fn sample_action_mem_batch_4(
+        &self,
+        obs: [&[f32; NET_IN]; 4],
+        prev_mems: [&[f32; MEM_DIM]; 4],
+        rng: &mut impl Rng,
+    ) -> [(Action, f32, f32, [f32; MEM_DIM]); 4] {
+        let caches = self.forward_batch_4(obs);
+        std::array::from_fn(|k| {
+            let cache = &caches[k];
+            let (m, lp0) = sample_categorical(&cache.logits[0..3], rng);
+            let (j, lp1) = sample_categorical(&cache.logits[3..5], rng);
+            let (ang, lp2) = sample_categorical(&cache.logits[5..17], rng);
+            let (rng_i, lp3) = sample_categorical(&cache.logits[17..21], rng);
+            let (pwr_i, lp4) = sample_categorical(&cache.logits[21..24], rng);
+            let (mode, lp5) = sample_categorical(&cache.logits[24..31], rng);
+            let (lang, lp6) = sample_categorical(&cache.logits[31..43], rng);
+            let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
+            let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
+            let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
+            let next_mem = Self::update_memory(prev_mems[k], &cache.h2);
+            (
+                Action {
+                    move_dir: m,
+                    jump: j,
+                    cursor_angle: ang,
+                    cursor_range: rng_i,
+                    cursor_power: pwr_i,
+                    bend_mode: mode,
+                    left_angle: lang,
+                    left_range: lrng,
+                    left_power: lpwr,
+                    left_mode: lmode,
+                },
+                lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
+                cache.value,
+                next_mem,
+            )
+        })
     }
 
     pub fn forward(&self, obs: &[f32; NET_IN]) -> ForwardCache {

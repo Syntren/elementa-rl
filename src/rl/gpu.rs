@@ -3,7 +3,7 @@
 //! activation backprop, and parallel weight gradient reduction directly on the GPU.
 //! Architecture: 100 (84 vision + 16 recurrent memory) -> 192 -> 192 -> 31 + 1 (62,624 parameters).
 
-use crate::rl::nn::{ActorCriticNet, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
+use crate::rl::nn::{ActorCriticNet, AdamState, NetGrads, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
 use crate::rl::ppo::{PpoConfig, Transition};
 use crate::sim::NET_IN;
 use bytemuck::{Pod, Zeroable};
@@ -368,11 +368,71 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+
+/// Uniform parameters for GPU-resident AdamW weight update shader (eliminates per-minibatch CPU↔GPU stalls!).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AdamParams {
+    total_params: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1: f32,
+    bc2: f32,
+    weight_decay: f32,
+    grad_clip: f32,
+}
+
+const WGSL_ADAM_SHADER: &str = r#"
+struct AdamParams {
+    total_params: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1: f32,
+    bc2: f32,
+    weight_decay: f32,
+    grad_clip: f32,
+};
+
+@group(0) @binding(0) var<uniform> ap: AdamParams;
+@group(0) @binding(1) var<storage, read_write> weights: array<f32>;
+@group(0) @binding(2) var<storage, read> grads: array<f32>;
+@group(0) @binding(3) var<storage, read_write> adam_m: array<f32>;
+@group(0) @binding(4) var<storage, read_write> adam_v: array<f32>;
+
+@compute @workgroup_size(64)
+fn adam_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = gid.x;
+    if (p >= ap.total_params) {
+        return;
+    }
+    let g = clamp(grads[p], -ap.grad_clip, ap.grad_clip);
+    let m = ap.beta1 * adam_m[p] + (1.0 - ap.beta1) * g;
+    let v = ap.beta2 * adam_v[p] + (1.0 - ap.beta2) * g * g;
+    adam_m[p] = m;
+    adam_v[p] = v;
+    let m_hat = m / ap.bc1;
+    let v_hat = v / ap.bc2;
+    let w = weights[p];
+    weights[p] = w - ap.lr * (m_hat / (sqrt(v_hat) + ap.eps) + ap.weight_decay * w);
+}
+"#;
+
 pub struct GpuPpoEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
     fwd_pipeline: wgpu::ComputePipeline,
     red_pipeline: wgpu::ComputePipeline,
+    adam_pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
     pub adapter_name: String,
     pub backend_name: String,
@@ -398,7 +458,14 @@ pub struct GpuPpoEngine {
     grads_buf: wgpu::Buffer,
     grads_staging: wgpu::Buffer,
     metrics_staging: wgpu::Buffer,
+    adam_params_buf: wgpu::Buffer,
+    adam_m_buf: wgpu::Buffer,
+    adam_v_buf: wgpu::Buffer,
+    weights_staging: wgpu::Buffer,
+    adam_m_staging: wgpu::Buffer,
+    adam_v_staging: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    adam_bind_group: wgpu::BindGroup,
 }
 
 impl GpuPpoEngine {
@@ -501,6 +568,34 @@ impl GpuPpoEngine {
             cache: None,
         });
 
+        let adam_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GPU-Resident AdamW Shader"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_ADAM_SHADER.into()),
+        });
+        let adam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("AdamW BGL"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let adam_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("AdamW Layout"),
+            bind_group_layouts: &[&adam_bgl],
+            push_constant_ranges: &[],
+        });
+        let adam_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("GPU-Resident AdamW Pipeline"),
+            layout: Some(&adam_layout),
+            module: &adam_shader,
+            entry_point: "adam_update",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         let mk_buf = |label: &str, bytes: usize, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -516,7 +611,7 @@ impl GpuPpoEngine {
         let params_buf = mk_buf("params", std::mem::size_of::<PpoParams>(), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let obs_buf = mk_buf("obs", max_batch * NET_IN * 4, ro_stor);
         let meta_buf = mk_buf("meta", max_batch * std::mem::size_of::<GpuSampleMeta>(), ro_stor);
-        let weights_buf = mk_buf("weights", TOTAL_PARAMS * 4, ro_stor);
+        let weights_buf = mk_buf("weights", TOTAL_PARAMS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
         let h1_buf = mk_buf("h1", max_batch * HIDDEN_1 * 4, rw_stor);
         let h2_buf = mk_buf("h2", max_batch * HIDDEN_2 * 4, rw_stor);
         let dh1_buf = mk_buf("dh1", max_batch * HIDDEN_1 * 4, rw_stor);
@@ -528,6 +623,24 @@ impl GpuPpoEngine {
 
         let grads_staging = mk_buf("grads_staging", TOTAL_PARAMS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let metrics_staging = mk_buf("metrics_staging", max_batch * 4 * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let adam_params_buf = mk_buf("adam_params", std::mem::size_of::<AdamParams>(), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let adam_m_buf = mk_buf("adam_m", TOTAL_PARAMS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let adam_v_buf = mk_buf("adam_v", TOTAL_PARAMS * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let weights_staging = mk_buf("weights_staging", TOTAL_PARAMS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let adam_m_staging = mk_buf("adam_m_staging", TOTAL_PARAMS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let adam_v_staging = mk_buf("adam_v_staging", TOTAL_PARAMS * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+
+        let adam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("AdamW BindGroup"),
+            layout: &adam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: adam_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: weights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: grads_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: adam_m_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: adam_v_buf.as_entire_binding() },
+            ],
+        });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PPO BindGroup"),
@@ -553,6 +666,7 @@ impl GpuPpoEngine {
             queue,
             fwd_pipeline,
             red_pipeline,
+            adam_pipeline,
             bgl,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
@@ -571,7 +685,14 @@ impl GpuPpoEngine {
             grads_buf,
             grads_staging,
             metrics_staging,
+            adam_params_buf,
+            adam_m_buf,
+            adam_v_buf,
+            weights_staging,
+            adam_m_staging,
+            adam_v_staging,
             bind_group,
+            adam_bind_group,
         })
     }
 
@@ -581,6 +702,175 @@ impl GpuPpoEngine {
 
     /// Execute one PPO minibatch forward + loss + backprop + gradient reduction on the GPU.
     /// Returns `(sum_pg_loss, sum_vf_loss, sum_entropy, sum_approx_kl)` and writes exact gradients into `grads`.
+
+    /// GPU-RESIDENT MULTI-EPOCH PPO + ADAMW (v0.15.0):
+    /// Uploads weights & Adam state ONCE, executes ALL minibatches across ALL epochs directly in VRAM
+    /// via `forward_and_backprop -> reduce_gradients -> adam_update` with ZERO intermediate CPU↔GPU stalls,
+    /// and performs ONE single `map_async` readback at the end!
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ppo_resident(
+        &self,
+        net: &mut ActorCriticNet,
+        adam: &mut AdamState,
+        transitions: &[Transition],
+        minibatches: &[Vec<usize>],
+        cfg: &PpoConfig,
+        lr: f32,
+        ent_coef: f32,
+    ) -> (f32, f32, f32, f32, usize) {
+        if minibatches.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0, 0);
+        }
+        let weights_flat = pack_weights(net);
+        let (m_flat, v_flat) = pack_adam(adam);
+        self.queue.write_buffer(&self.weights_buf, 0, bytemuck::cast_slice(&weights_flat));
+        self.queue.write_buffer(&self.adam_m_buf, 0, bytemuck::cast_slice(&m_flat));
+        self.queue.write_buffer(&self.adam_v_buf, 0, bytemuck::cast_slice(&v_flat));
+
+        let mut last_b = 0usize;
+        let mut total_samples = 0usize;
+        let mut obs_flat = Vec::with_capacity(self.max_batch * NET_IN);
+        let mut metas = Vec::with_capacity(self.max_batch);
+
+        for chunk in minibatches {
+            let b = chunk.len().min(self.max_batch);
+            if b == 0 { continue; }
+            last_b = b;
+            total_samples += b;
+            obs_flat.clear();
+            metas.clear();
+            for &idx in &chunk[..b] {
+                let tr = &transitions[idx];
+                obs_flat.extend_from_slice(&tr.obs);
+                metas.push(GpuSampleMeta {
+                    act_move: tr.action.move_dir as u32,
+                    act_jump: tr.action.jump as u32,
+                    act_angle: tr.action.cursor_angle as u32,
+                    act_range: tr.action.cursor_range as u32,
+                    act_power: tr.action.cursor_power as u32,
+                    act_mode: tr.action.bend_mode as u32,
+                    act_left_angle: tr.action.left_angle as u32,
+                    act_left_range: tr.action.left_range as u32,
+                    act_left_power: tr.action.left_power as u32,
+                    act_left_mode: tr.action.left_mode as u32,
+                    old_log_prob: tr.old_log_prob,
+                    advantage: tr.advantage,
+                    ret_target: tr.ret_target,
+                    old_value: tr.value,
+                });
+            }
+            adam.step += 1;
+            let t = adam.step as f32;
+            let beta1 = 0.9f32;
+            let beta2 = 0.999f32;
+            let params = PpoParams {
+                batch_size: b as u32,
+                obs_dim: NET_IN as u32,
+                h1_dim: HIDDEN_1 as u32,
+                h2_dim: HIDDEN_2 as u32,
+                logits_dim: TOTAL_LOGITS as u32,
+                _pad0: 0, _pad1: 0, _pad2: 0,
+                clip_eps: cfg.clip_eps,
+                vf_coef: cfg.vf_coef,
+                ent_coef,
+                inv_batch: 1.0 / b as f32,
+            };
+            let ap = AdamParams {
+                total_params: TOTAL_PARAMS as u32,
+                _pad0: 0, _pad1: 0, _pad2: 0,
+                lr,
+                beta1,
+                beta2,
+                eps: 1e-5,
+                bc1: 1.0 - beta1.powf(t),
+                bc2: 1.0 - beta2.powf(t),
+                weight_decay: 1e-4,
+                grad_clip: cfg.max_grad_norm.max(0.5),
+            };
+            self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue.write_buffer(&self.adam_params_buf, 0, bytemuck::bytes_of(&ap));
+            self.queue.write_buffer(&self.obs_buf, 0, bytemuck::cast_slice(&obs_flat));
+            self.queue.write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(&metas));
+
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("GPU-Resident PPO Step"),
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("GPU-Resident PPO+Adam Pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_bind_group(0, &self.bind_group, &[]);
+                cpass.set_pipeline(&self.fwd_pipeline);
+                cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
+                cpass.set_pipeline(&self.red_pipeline);
+                cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+                cpass.set_bind_group(0, &self.adam_bind_group, &[]);
+                cpass.set_pipeline(&self.adam_pipeline);
+                cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+        }
+
+        // ONE single readback at the end of ALL PPO epochs!
+        let p_bytes = (TOTAL_PARAMS * 4) as u64;
+        let m_bytes = (last_b.max(1) * 4 * 4) as u64;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("GPU-Resident Readback"),
+        });
+        enc.copy_buffer_to_buffer(&self.weights_buf, 0, &self.weights_staging, 0, p_bytes);
+        enc.copy_buffer_to_buffer(&self.adam_m_buf, 0, &self.adam_m_staging, 0, p_bytes);
+        enc.copy_buffer_to_buffer(&self.adam_v_buf, 0, &self.adam_v_staging, 0, p_bytes);
+        enc.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, m_bytes);
+        self.queue.submit(Some(enc.finish()));
+
+        let ws = self.weights_staging.slice(0..p_bytes);
+        let ms = self.adam_m_staging.slice(0..p_bytes);
+        let vs = self.adam_v_staging.slice(0..p_bytes);
+        let mets = self.metrics_staging.slice(0..m_bytes);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let (tx4, rx4) = std::sync::mpsc::channel();
+        ws.map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
+        ms.map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
+        vs.map_async(wgpu::MapMode::Read, move |r| { let _ = tx3.send(r); });
+        mets.map_async(wgpu::MapMode::Read, move |r| { let _ = tx4.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        let _ = rx1.recv();
+        let _ = rx2.recv();
+        let _ = rx3.recv();
+        let _ = rx4.recv();
+
+        {
+            let wv = ws.get_mapped_range();
+            unpack_weights(bytemuck::cast_slice(&wv), net);
+        }
+        self.weights_staging.unmap();
+        {
+            let mv = ms.get_mapped_range();
+            let vv = vs.get_mapped_range();
+            unpack_adam(bytemuck::cast_slice(&mv), bytemuck::cast_slice(&vv), adam);
+        }
+        self.adam_m_staging.unmap();
+        self.adam_v_staging.unmap();
+
+        let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        {
+            let met_v = mets.get_mapped_range();
+            let mf: &[f32] = bytemuck::cast_slice(&met_v);
+            for s in 0..last_b {
+                sum_pg += mf[s * 4];
+                sum_vf += mf[s * 4 + 1];
+                sum_ent += mf[s * 4 + 2];
+                sum_kl += mf[s * 4 + 3];
+            }
+        }
+        self.metrics_staging.unmap();
+        let _ = total_samples;
+        (sum_pg, sum_vf, sum_ent, sum_kl, last_b.max(1))
+    }
+
     pub fn compute_minibatch_grads(
         &self,
         net: &ActorCriticNet,
@@ -738,4 +1028,50 @@ fn unpack_grads(flat: &[f32], grads: &mut NetGrads) {
     grads.actor.db.copy_from_slice(&flat[BA_OFFSET..BA_OFFSET + BA_LEN]);
     grads.critic.dw.copy_from_slice(&flat[WC_OFFSET..WC_OFFSET + WC_LEN]);
     grads.critic.db.copy_from_slice(&flat[BC_OFFSET..BC_OFFSET + BC_LEN]);
+}
+
+fn unpack_weights(flat: &[f32], net: &mut ActorCriticNet) {
+    net.fc1.w.copy_from_slice(&flat[W1_OFFSET..W1_OFFSET + W1_LEN]);
+    net.fc1.b.copy_from_slice(&flat[B1_OFFSET..B1_OFFSET + B1_LEN]);
+    net.fc2.w.copy_from_slice(&flat[W2_OFFSET..W2_OFFSET + W2_LEN]);
+    net.fc2.b.copy_from_slice(&flat[B2_OFFSET..B2_OFFSET + B2_LEN]);
+    net.actor.w.copy_from_slice(&flat[WA_OFFSET..WA_OFFSET + WA_LEN]);
+    net.actor.b.copy_from_slice(&flat[BA_OFFSET..BA_OFFSET + BA_LEN]);
+    net.critic.w.copy_from_slice(&flat[WC_OFFSET..WC_OFFSET + WC_LEN]);
+    net.critic.b.copy_from_slice(&flat[BC_OFFSET..BC_OFFSET + BC_LEN]);
+}
+
+fn pack_adam(adam: &AdamState) -> (Vec<f32>, Vec<f32>) {
+    let mut m = Vec::with_capacity(TOTAL_PARAMS);
+    let mut v = Vec::with_capacity(TOTAL_PARAMS);
+    for (lm, lv) in [
+        (&adam.fc1.mw, &adam.fc1.vw), (&adam.fc1.mb, &adam.fc1.vb),
+        (&adam.fc2.mw, &adam.fc2.vw), (&adam.fc2.mb, &adam.fc2.vb),
+        (&adam.actor.mw, &adam.actor.vw), (&adam.actor.mb, &adam.actor.vb),
+        (&adam.critic.mw, &adam.critic.vw), (&adam.critic.mb, &adam.critic.vb),
+    ] {
+        m.extend_from_slice(lm);
+        v.extend_from_slice(lv);
+    }
+    (m, v)
+}
+
+fn unpack_adam(m: &[f32], v: &[f32], adam: &mut AdamState) {
+    adam.fc1.mw.copy_from_slice(&m[W1_OFFSET..W1_OFFSET + W1_LEN]);
+    adam.fc1.mb.copy_from_slice(&m[B1_OFFSET..B1_OFFSET + B1_LEN]);
+    adam.fc2.mw.copy_from_slice(&m[W2_OFFSET..W2_OFFSET + W2_LEN]);
+    adam.fc2.mb.copy_from_slice(&m[B2_OFFSET..B2_OFFSET + B2_LEN]);
+    adam.actor.mw.copy_from_slice(&m[WA_OFFSET..WA_OFFSET + WA_LEN]);
+    adam.actor.mb.copy_from_slice(&m[BA_OFFSET..BA_OFFSET + BA_LEN]);
+    adam.critic.mw.copy_from_slice(&m[WC_OFFSET..WC_OFFSET + WC_LEN]);
+    adam.critic.mb.copy_from_slice(&m[BC_OFFSET..BC_OFFSET + BC_LEN]);
+
+    adam.fc1.vw.copy_from_slice(&v[W1_OFFSET..W1_OFFSET + W1_LEN]);
+    adam.fc1.vb.copy_from_slice(&v[B1_OFFSET..B1_OFFSET + B1_LEN]);
+    adam.fc2.vw.copy_from_slice(&v[W2_OFFSET..W2_OFFSET + W2_LEN]);
+    adam.fc2.vb.copy_from_slice(&v[B2_OFFSET..B2_OFFSET + B2_LEN]);
+    adam.actor.vw.copy_from_slice(&v[WA_OFFSET..WA_OFFSET + WA_LEN]);
+    adam.actor.vb.copy_from_slice(&v[BA_OFFSET..BA_OFFSET + BA_LEN]);
+    adam.critic.vw.copy_from_slice(&v[WC_OFFSET..WC_OFFSET + WC_LEN]);
+    adam.critic.vb.copy_from_slice(&v[BC_OFFSET..BC_OFFSET + BC_LEN]);
 }

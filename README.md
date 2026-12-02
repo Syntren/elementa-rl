@@ -1,3 +1,9 @@
+## What's New in v0.15.0
+- **GPU-Resident Multi-Epoch AdamW (`src/rl/gpu.rs`)**: Added a 3rd WGSL compute shader (`adam_update`) so ALL PPO minibatches across all epochs run directly in VRAM with **1 single CPU↔GPU sync** per update instead of 16–32 `map_async` stalls.
+- **4-Way Batched SIMD Actor Inference & Decoupled Async Rollout Pool**: Added L1-cache-friendly `forward_batch_4` in `nn.rs` and decoupled continuous actor producer threads feeding a bounded `sync_channel` into the GPU learner (`TURBO TRAIN`), plus **Boss Rush 3v1** curriculum episodes for Avatar Aaizen.
+- **Mud & Wet EarthBlock Water Extraction**: Dark-brown `Mud` blobs now persist and Waterbenders cleanly extract Water from `Mud` (320px radius) and soaked `EarthBlock`s (`blk.wet`).
+- **Electrolysis Storm Clouds, Obsidian Quenching & Metalbending**: Lightning hitting dense `Steam` spawns a crackling `StormCloud` (`"STORM STRIKE!"`); Water hitting molten `EarthBlock` (`heat > 0.70`) quenches it into fireproof 2×-HP **Obsidian** (`"OBSIDIAN!"`); Everest with `crystal_armor` gains **Magnetic Repulse** (`Mode 5`) and airborne **Meteor Slam** (`Mode 4`).
+
 ## What's New in v0.14.0
 - **Water Phase Mastery & Persistent Steam**: Steam persists indefinitely until floating off-screen; Waterbenders & Avatar can **condense Steam → Water**, **extract Water from wet terrain (`surface_wet`) & Mud**, and **bidirectionally freeze Water → Ice OR melt Ice/Ice-blocks → Water** (`Mode 3 Precise` or `Mode 2 Overdrive`).
 - **Fire Thermal Extraction (`HEAT DRAIN!`)**: Firebenders & Avatar can drain thermal energy from superheated `EarthBlock`s and molten `EarthShard`s (`Mode 2`), cooling the rock to restore Chi and pull Fire/BlueFire!

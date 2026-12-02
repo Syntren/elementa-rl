@@ -831,7 +831,13 @@ pub fn draw_arena(
     // 5. True Rotated Rigid-Body Earth Blocks (beveled shading, damage cracks, molten glow!)
     for blk in &arena.blocks {
         let h_t = blk.heat.clamp(0.0, 1.0);
-        let (fill, hi, border) = if blk.is_ice {
+        let (fill, hi, border) = if blk.is_obsidian {
+            (
+                Color32::from_rgb(36, 26, 56),
+                Color32::from_rgb(138, 92, 224),
+                Color32::from_rgb(16, 10, 26),
+            )
+        } else if blk.is_ice {
             (
                 Color32::from_rgba_unmultiplied(154, 228, 255, 215),
                 Color32::from_rgb(240, 252, 255),
@@ -902,6 +908,15 @@ pub fn draw_arena(
         painter.circle_filled(c, 18.0 * scale, Color32::from_rgba_unmultiplied(255, 96, 24, 52));
         painter.circle_filled(c, 7.5 * scale, Color32::from_rgb(255, 168, 42));
         painter.circle_filled(c, 3.8 * scale, Color32::from_rgb(255, 248, 196));
+    }
+    for sc in &arena.storm_clouds {
+        let c = to_s(sc.pos);
+        let r = sc.radius * scale;
+        let pulse = 1.0 + (time_sec as f32 * 8.0).sin() * 0.06;
+        painter.circle_filled(c, r * pulse, Color32::from_rgba_unmultiplied(36, 48, 76, 155));
+        painter.circle_filled(Pos2::new(c.x - r * 0.42, c.y + r * 0.10), r * 0.65, Color32::from_rgba_unmultiplied(28, 38, 62, 165));
+        painter.circle_filled(Pos2::new(c.x + r * 0.42, c.y + r * 0.08), r * 0.62, Color32::from_rgba_unmultiplied(28, 38, 62, 165));
+        painter.circle_stroke(c, r * 0.92, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(150, 224, 255, 160)));
     }
     for mc in &arena.mist_clouds {
         let c = to_s(mc.pos);
