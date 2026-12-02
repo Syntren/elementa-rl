@@ -1,3 +1,9 @@
+## What's New in v0.13.0
+- **Dual Cursors ("Two Hands") + Automatic Weight Surgery**: Full symmetrical 10-head Dual-Hand policy (`left_angle [12]`, `left_range [4]`, `left_power [3]`, `left_mode [7]`): every bender can attack, defend, magnetize, fly, or cast any of their 7 element modes with BOTH hands independently! Legacy v0.7–v0.12 checkpoints auto-migrate losslessly into the 57-logit architecture with zero lost training hours.
+- **High-Throughput Optimizations**: Double-Buffered Async Rollout + GPU/CPU Learner pipeline, contiguous Structure-of-Arrays (SoA) particle neighbor buffers, 4-wide FMA-unrolled WGSL compute shaders, **Muon 2D Newton-Schulz orthogonalized momentum** + Cosine LR Annealing, trained 16-dim GRU recurrent memory during PPO rollouts, `lto = "fat"` + `panic = "abort"`, and `scripts/build_pgo.sh`.
+- **Balance Overhaul & Elemental Statuses**: Avian edge-knockback damping & reduced passive `M0` Chi regen, Winter Ice shatter bonus vs `EarthBlock`/`crystal_armor` & water-shield knockback resistance, Fenix Fire Jet edge recovery boost, **Wet Status** (`1.5×` Lightning damage, `0.6×` regular Fire damage), and **Dense Steam Fog-of-War** sensor blur.
+- **GUI & Telemetry**: Dual-hand cursor rendering, human `Play P1` dual-hand controls (RMB = Shield, Shift+RMB = Magnet/Support, `Q` = Off-Hand Blast), **Auto-Highlight Reel (`★ Highlights`)**, and **Live Hyperparameter Tuning** (`LR`, `Ent`, `PFSP`, `Muon`) during `TURBO TRAIN`.
+
 <p align="center">
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>

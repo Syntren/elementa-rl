@@ -509,7 +509,7 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Avatar => {
-                        // Avatar State removed in v0.12.0
+                        // Avatar State removed in v0.13.0
                         let kinds = [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave];
                         let k = kinds[(self.timer * 30.0) as usize % kinds.len()];
                         self.fx_arena.particles.push(ElemParticle::new(
@@ -523,7 +523,7 @@ impl PodiumCeremony {
                     }
                 }
             } else if idx == 0 && b.element == Element::Avatar {
-                // Avatar State removed in v0.12.0
+                // Avatar State removed in v0.13.0
             }
         }
 
@@ -604,6 +604,9 @@ pub struct ElementaApp {
     replay_playing: bool,
     replay_idx: usize,
     replay_accum: f32,
+    highlights: VecDeque<(String, Vec<Arena>)>,
+    active_highlight: Option<(usize, usize)>,
+    live_hparams: Arc<Mutex<(f32, f32, f32, bool)>>,
     hold_ticks_left: usize,
     tournament: Option<VideoTournamentSummary>,
     live_tournament: Option<LiveTournament>,
@@ -624,10 +627,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.12 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.13 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.12 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.13 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -681,6 +684,9 @@ impl ElementaApp {
             replay_playing: false,
             replay_idx: 0,
             replay_accum: 0.0,
+            highlights: VecDeque::with_capacity(6),
+            active_highlight: None,
+            live_hparams: Arc::new(Mutex::new((3e-4, 0.020, 1.5, true))),
             hold_ticks_left: 0,
             tournament: None,
             live_tournament: None,
@@ -780,35 +786,51 @@ impl ElementaApp {
             let flag = Arc::clone(&self.turbo_flag);
             let pool = Arc::clone(&self.pool);
             let snap = Arc::clone(&self.shared_snapshot);
+            let hparams = Arc::clone(&self.live_hparams);
             let envs = self.turbo_envs;
             let horizon = self.turbo_horizon;
             let repaint_ctx = ctx.clone();
             self.status_msg = format!(
-                "TURBO League PPO active ({} arenas × {} horizon, non-blocking UI)!",
+                "TURBO Double-Buffered APPO active ({} arenas × {} horizon, Muon+PFSP)!",
                 envs, horizon
             );
 
             thread::spawn(move || {
                 let mut version = snap.lock().map(|g| g.version).unwrap_or(1);
+                let init_snap = pool.lock().ok().map(|g| g.snapshot_for_rollout());
+                let mut pending_rollout = init_snap.map(|rs| {
+                    thread::spawn(move || BrainPool::collect_rollout_from_snapshot(&rs, envs, horizon))
+                });
                 while flag.load(Ordering::Relaxed) {
                     let t0 = Instant::now();
-                    let new_snap = if let Ok(mut guard) = pool.lock() {
-                        let steps_before = guard.total_env_steps;
-                        guard.train_iteration(envs, horizon);
-                        let dt = t0.elapsed().as_secs_f32().max(0.001);
-                        let delta = guard.total_env_steps.saturating_sub(steps_before);
-                        version += 1;
-                        Some(UiBrainSnapshot::from_pool(&guard, delta as f32 / dt, version))
-                    } else {
-                        None
-                    };
-                    if let Some(s) = new_snap {
-                        if let Ok(mut sg) = snap.lock() {
-                            *sg = s;
+                    let Some(handle) = pending_rollout.take() else { break; };
+                    let Ok(pkg) = handle.join() else { break; };
+
+                    if flag.load(Ordering::Relaxed) {
+                        if let Ok(mut guard) = pool.lock() {
+                            if let Ok(hp) = hparams.lock() {
+                                guard.adaptive_lr = hp.0;
+                                guard.ppo_cfg.ent_coef = hp.1;
+                                guard.pfsp_strength = hp.2;
+                                guard.ppo_cfg.use_muon = hp.3;
+                            }
+                            let next_rs = guard.snapshot_for_rollout();
+                            pending_rollout = Some(thread::spawn(move || {
+                                BrainPool::collect_rollout_from_snapshot(&next_rs, envs, horizon)
+                            }));
+                            let steps_before = guard.total_env_steps;
+                            guard.apply_rollout_and_update(pkg);
+                            let dt = t0.elapsed().as_secs_f32().max(0.001);
+                            let delta = guard.total_env_steps.saturating_sub(steps_before);
+                            version += 1;
+                            let s = UiBrainSnapshot::from_pool(&guard, delta as f32 / dt, version);
+                            if let Ok(mut sg) = snap.lock() {
+                                *sg = s;
+                            }
+                            repaint_ctx.request_repaint();
                         }
-                        repaint_ctx.request_repaint();
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    thread::sleep(Duration::from_millis(1));
                 }
                 // Reset steps_per_sec to 0 when paused
                 if let Ok(mut sg) = snap.lock() {
@@ -828,6 +850,10 @@ impl ElementaApp {
             cursor_range: self.human_cursor_range,
             cursor_power: 1,
             bend_mode: 0,
+            left_angle: 0,
+            left_range: 1,
+            left_power: 1,
+            left_mode: 0,
         };
 
         ctx.input(|i| {
@@ -879,6 +905,25 @@ impl ElementaApp {
                 act.bend_mode = 5;
             } else if i.key_down(egui::Key::Num6) || i.key_down(egui::Key::O) {
                 act.bend_mode = 6;
+            }
+            // Full Symmetrical Left-Hand controls: Q/E/R/F/C/V = Modes 1..6, RMB = Dual-Cast (mirrors right mode or Mode 4)!
+            act.left_angle = act.cursor_angle;
+            act.left_range = self.human_cursor_range;
+            act.left_power = act.cursor_power;
+            if i.key_down(egui::Key::Q) {
+                act.left_mode = 1;
+            } else if i.key_down(egui::Key::E) {
+                act.left_mode = 2;
+            } else if i.key_down(egui::Key::R) {
+                act.left_mode = 3;
+            } else if i.key_down(egui::Key::F) {
+                act.left_mode = 4;
+            } else if i.key_down(egui::Key::C) {
+                act.left_mode = 5;
+            } else if i.key_down(egui::Key::V) {
+                act.left_mode = 6;
+            } else if i.pointer.secondary_down() {
+                act.left_mode = if act.bend_mode > 0 { act.bend_mode } else { 4 };
             }
         });
         act
@@ -1016,6 +1061,25 @@ impl ElementaApp {
                 self.arena.sfx_events.clear();
             }
             if out.done {
+                if !lightweight_probe && self.replay_buf.len() >= 30 {
+                    let any_ringout = self.arena.benders.iter().any(|b| b.offstage_ko);
+                    let comeback = out.winner.map(|w| self.arena.benders[w].hp < 32.0).unwrap_or(false);
+                    if any_ringout || comeback || self.highlights.is_empty() {
+                        let tag = if comeback {
+                            "CLUTCH COMEBACK"
+                        } else if any_ringout {
+                            "RING-OUT KO"
+                        } else {
+                            "KO HIGHLIGHT"
+                        };
+                        let label = format!("{} ({} vs {})", tag, self.p1_elem.bender_name(), self.p2_elem.bender_name());
+                        let clip: Vec<Arena> = self.replay_buf.iter().rev().take(140).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+                        if self.highlights.len() >= 5 {
+                            self.highlights.pop_front();
+                        }
+                        self.highlights.push_back((label, clip));
+                    }
+                }
                 if let Some(lt) = &mut self.live_tournament {
                     if let Some(summary) = lt.record_game(out.winner) {
                         let podium = summary.podium;
@@ -1434,7 +1498,22 @@ impl eframe::App for ElementaApp {
         let sim_hours = self.cached_snapshot.simulated_hours();
         let steps_per_sec = self.cached_snapshot.steps_per_sec;
 
-        if self.replay_playing {
+        if let Some((hi, mut fi)) = self.active_highlight {
+            if let Some((_, clip)) = self.highlights.get(hi) {
+                self.replay_accum += 0.25;
+                if self.replay_accum >= 1.0 {
+                    self.replay_accum -= 1.0;
+                    fi += 1;
+                    if fi >= clip.len() {
+                        self.active_highlight = None;
+                    } else {
+                        self.active_highlight = Some((hi, fi));
+                    }
+                }
+            } else {
+                self.active_highlight = None;
+            }
+        } else if self.replay_playing {
             self.replay_accum += 0.25;
             if self.replay_accum >= 1.0 {
                 self.replay_accum -= 1.0;
@@ -1466,7 +1545,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.12", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.13", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -1603,9 +1682,38 @@ impl eframe::App for ElementaApp {
                             egui::Color32::from_rgb(48, 72, 118)
                         });
                         if ui.add(rbtn).clicked() {
+                            self.active_highlight = None;
                             self.replay_playing = !self.replay_playing;
                             self.replay_idx = 0;
                             self.replay_accum = 0.0;
+                        }
+                    }
+                    if !self.highlights.is_empty() {
+                        let hl_on = self.active_highlight.is_some();
+                        let hbtn = egui::Button::new(
+                            egui::RichText::new(if hl_on {
+                                "■ Exit Highlight".to_string()
+                            } else {
+                                format!("★ Highlights ({})", self.highlights.len())
+                            })
+                            .size(11.5)
+                            .color(egui::Color32::WHITE),
+                        )
+                        .fill(if hl_on {
+                            egui::Color32::from_rgb(168, 108, 24)
+                        } else {
+                            egui::Color32::from_rgb(86, 68, 28)
+                        });
+                        if ui.add(hbtn).clicked() {
+                            if hl_on {
+                                self.active_highlight = None;
+                            } else {
+                                self.replay_playing = false;
+                                let last_i = self.highlights.len() - 1;
+                                self.active_highlight = Some((last_i, 0));
+                                self.replay_accum = 0.0;
+                                self.status_msg = format!("Playing Highlight: {}", self.highlights[last_i].0);
+                            }
                         }
                     }
 
@@ -1886,6 +1994,18 @@ impl eframe::App for ElementaApp {
                             pill_badge(ui, &format!("LR {:.0e}", snap.adaptive_lr), BG_SUBCARD, egui::Color32::from_rgb(167, 139, 250));
                             pill_badge(ui, &format!("KL {:.4}", snap.last_metrics.approx_kl), BG_SUBCARD, TEXT_MUTED);
                         });
+                        if let Ok(mut hp) = self.live_hparams.lock() {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("LR").color(TEXT_MUTED).size(10.0));
+                                ui.add(egui::DragValue::new(&mut hp.0).speed(1e-5).range(4e-5..=1e-3).max_decimals(5));
+                                ui.label(egui::RichText::new("Ent").color(TEXT_MUTED).size(10.0));
+                                ui.add(egui::DragValue::new(&mut hp.1).speed(0.001).range(0.005..=0.06).max_decimals(3));
+                                ui.label(egui::RichText::new("PFSP").color(TEXT_MUTED).size(10.0));
+                                ui.add(egui::DragValue::new(&mut hp.2).speed(0.1).range(0.0..=3.0).max_decimals(1));
+                                ui.checkbox(&mut hp.3, egui::RichText::new("Muon").size(10.0));
+                            });
+                        }
                         ui.add_space(4.0);
 
                         let mut ranked: Vec<Element> = Element::ALL.to_vec();
@@ -2168,7 +2288,9 @@ impl eframe::App for ElementaApp {
                             self.time_of_day,
                         );
                     } else {
-                        let replay_frame = if self.replay_playing {
+                        let replay_frame = if let Some((hi, fi)) = self.active_highlight {
+                            self.highlights.get(hi).and_then(|(_, clip)| clip.get(fi))
+                        } else if self.replay_playing {
                             self.replay_buf.get(self.replay_idx)
                         } else {
                             None
@@ -2407,7 +2529,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.12 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.13 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

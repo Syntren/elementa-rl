@@ -14,7 +14,7 @@ fn everest_carves_terrain_pit_and_spawns_earth_block() {
         cursor_range: 0,
         cursor_power: 1,
         bend_mode: 1,
-    };
+     ..Default::default() };
     arena.step([carve_medium, Action::default()]);
 
     assert!(!arena.blocks.is_empty(), "Everest should spawn a rigid EarthBlock");
@@ -55,7 +55,7 @@ fn water_sph_fluid_spreads_and_freezes_to_ice() {
 
     arena.benders[0].pos = center - Vec2::new(64.0, 0.0);
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 , ..Default::default() },
         Action::default(),
     ]);
     assert!(
@@ -82,7 +82,7 @@ fn winter_cannot_jump_off_water_but_can_float_on_it() {
     }
     // Attempt to jump while floating on water -> should NOT get jump impulse (-510)!
     arena.step([
-        Action { move_dir: 1, jump: 1, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 0 },
+        Action { move_dir: 1, jump: 1, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 0 , ..Default::default() },
         Action::default(),
     ]);
     assert!(
@@ -105,7 +105,7 @@ fn fenix_blue_fire_jet_propels_upward_for_flight() {
     let mut arena = Arena::new(Element::Fire, Element::Water, false);
     // Aim Blue Fire straight down (angle 9 = Down) -> Newton's 3rd law rocket thrust lifts Fenix!
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 9, cursor_range: 1, cursor_power: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 9, cursor_range: 1, cursor_power: 1, bend_mode: 3 , ..Default::default() },
         Action::default(),
     ]);
     assert!(
@@ -120,7 +120,7 @@ fn earth_shatter_and_physical_orbit_shield_work() {
     let mut arena = Arena::new(Element::Earth, Element::Fire, false);
     // Mode 3 with range 0 -> spawns physical orbiting EarthShard shield!
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 3 , ..Default::default() },
         Action::default(),
     ]);
     let orbit_shards = arena
@@ -138,7 +138,7 @@ fn earth_shatter_and_physical_orbit_shield_work() {
 fn air_bending_injects_physical_gas_wind_field() {
     let mut arena = Arena::new(Element::Air, Element::Fire, false);
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 3 , ..Default::default() },
         Action::default(),
     ]);
     let wind_ahead = arena.wind.sample(arena.benders[0].pos + Vec2::new(90.0, 0.0));
@@ -160,7 +160,7 @@ fn canonical_mirroring_is_exact_involution() {
                 cursor_range: 1,
                 cursor_power: 1,
                 bend_mode: 3,
-            };
+             ..Default::default() };
             assert_eq!(a.mirrored().mirrored(), a);
         }
     }
@@ -174,7 +174,7 @@ fn elemental_interactions_steam_melt_and_water_lightning() {
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
 
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 , ..Default::default() },
         Action::default(),
     ]);
     let water_pos = arena.particles[0].pos;
@@ -212,7 +212,7 @@ fn elemental_interactions_steam_melt_and_water_lightning() {
     ));
     let hp_before = arena2.benders[1].hp;
     arena2.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 , ..Default::default() },
         Action::default(),
     ]);
     assert!(
@@ -234,7 +234,7 @@ fn aaizen_avatar_wields_all_four_elements() {
                 cursor_range: 2,
                 cursor_power: 1,
                 bend_mode: mode,
-            },
+             ..Default::default() },
             Action::default(),
         ]);
     }
@@ -284,8 +284,8 @@ fn sighted_84_dim_observation_detects_opponent_shield_cursor_and_own_matter() {
 
     let mut arena = Arena::new(Element::Water, Element::Earth, false);
     // Water spawns a wave in front of itself; Earth activates orbiting EarthShard shield & aims Push cursor.
-    let water_wave = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 };
-    let earth_shield = Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 1, bend_mode: 3 };
+    let water_wave = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 1, bend_mode: 1 , ..Default::default() };
+    let earth_shield = Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 1, bend_mode: 3 , ..Default::default() };
     arena.step([water_wave, earth_shield]);
 
     let obs = arena.observe(0);
@@ -330,7 +330,7 @@ fn v011_avatar_state_removed_fire_absorb_and_blue_fire_resilience() {
     let mut af = Arena::new(Element::Fire, Element::Water, true);
     af.benders[0].burn_timer = 2.0;
     af.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 1 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 1 , ..Default::default() },
         Action::default(),
     ]);
     assert_eq!(af.benders[0].burn_timer, 0.0, "Fenix should extinguish & absorb self-burn when firebending");
@@ -356,7 +356,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
     let mut arena = Arena::new(Element::Earth, Element::Water, false);
     // Mode 6 Rock Stream spawns persistent EarthShards
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 6 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 6 , ..Default::default() },
         Action::default(),
     ]);
     let initial_shards = arena.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
@@ -387,7 +387,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
     let blk_left = arena.blocks.last().unwrap().pos.x - 22.0;
     for _ in 0..8 {
         arena.step([
-            Action { move_dir: 2, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 0 },
+            Action { move_dir: 2, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 0 , ..Default::default() },
             Action::default(),
         ]);
     }
@@ -407,7 +407,7 @@ fn earthbender_cannot_dig_through_indestructible_bedrock_layer() {
     for _ in 0..10 {
         arena.benders[0].chi = 100.0;
         arena.step([
-            Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 },
+            Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 4 , ..Default::default() },
             Action::default(),
         ]);
     }
@@ -431,8 +431,8 @@ fn v09_blue_fire_shield_crystal_armor_and_multi_battle_work() {
     // 1. Fenix Overdrive (cursor_power: 2) near Mode 2 -> BlueFire Shield!
     let mut arena = Arena::new(Element::Fire, Element::Earth, false);
     arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 2 },
-        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 2, bend_mode: 3 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 2 , ..Default::default() },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 0, cursor_power: 2, bend_mode: 3 , ..Default::default() },
     ]);
     assert!(
         arena.particles.iter().any(|p| p.kind == ParticleKind::BlueFire && p.shield_orbit > 0.0),
@@ -459,8 +459,8 @@ fn v010_new_elemental_techniques_work_without_breaking_avatar_or_arch() {
     // Water: Ice Prism Wall (near + Overdrive Mode 4) + Mist Veil (far Mode 4)
     let mut a_w = Arena::new(Element::Water, Element::Fire, true);
     a_w.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 4 },
-        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 2, cursor_power: 0, bend_mode: 6 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 0, cursor_power: 2, bend_mode: 4 , ..Default::default() },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 2, cursor_power: 0, bend_mode: 6 , ..Default::default() },
     ]);
     assert!(a_w.blocks.iter().any(|b| b.is_ice), "Winter should create an Ice Prism Wall");
     assert!(!a_w.fire_mines.is_empty(), "Fenix Precise Mode 6 should deploy a Fire Mine");
@@ -468,8 +468,8 @@ fn v010_new_elemental_techniques_work_without_breaking_avatar_or_arch() {
     // Fire: Solar Beam (Overdrive Mode 4) + Air: Air Scooter (Overdrive Mode 4)
     let mut a_fa = Arena::new(Element::Fire, Element::Air, true);
     a_fa.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 2, bend_mode: 4 },
-        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 1, cursor_power: 2, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 2, bend_mode: 4 , ..Default::default() },
+        Action { move_dir: 1, jump: 0, cursor_angle: 6, cursor_range: 1, cursor_power: 2, bend_mode: 4 , ..Default::default() },
     ]);
     assert!(!a_fa.solar_beams.is_empty(), "Fenix Overdrive Mode 4 should fire a Solar Beam");
     assert!(a_fa.benders[1].scooter_timer > 0.0, "Avian Overdrive Mode 4 should ride the Air Scooter");
@@ -478,7 +478,7 @@ fn v010_new_elemental_techniques_work_without_breaking_avatar_or_arch() {
     let mut a_e = Arena::new(Element::Earth, Element::Water, false);
     a_e.terrain_depth[10] = 100.0;
     a_e.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 0, bend_mode: 4 },
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 0, bend_mode: 4 , ..Default::default() },
         Action::default(),
     ]);
     assert!(a_e.terrain_depth[10] < 60.0, "Seismic Ripple should level dug pits");
@@ -518,4 +518,51 @@ fn v012_persistent_water_shard_merge_boss3v1_and_benchmark_work() {
     let pool = BrainPool::new();
     let bm = pool.benchmark_balance(2);
     assert_eq!(bm.games[0][1], 2);
+}
+
+
+#[test]
+fn v013_dual_cursor_weight_surgery_wet_status_and_muon_work() {
+    use elementa_rl::rl::nn::{ActorCriticNet, LinearLayer, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
+    use elementa_rl::rl::{BrainPool, ComputeDevice};
+    use elementa_rl::sim::{Action, Arena, CursorDir, Element, NET_IN};
+
+    // 1. Automatic Weight Surgery: migrate v0.12 (100->192->192->31) -> v0.13 (51 logits) losslessly!
+    let mut rng = rand::thread_rng();
+    let legacy_v012 = ActorCriticNet {
+        fc1: LinearLayer::new_xavier(NET_IN, HIDDEN_1, 1.414, &mut rng),
+        fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, &mut rng),
+        actor: LinearLayer::new_xavier(HIDDEN_2, 31, 0.05, &mut rng),
+        critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, &mut rng),
+    };
+    assert!(!legacy_v012.matches_current_arch());
+    let migrated = legacy_v012.try_migrate_legacy().expect("Weight Surgery should migrate v0.12 -> v0.13");
+    assert!(migrated.matches_current_arch());
+    assert_eq!(migrated.actor.out_dim, TOTAL_LOGITS);
+    assert_eq!(&migrated.actor.b[0..31], &legacy_v012.actor.b[0..31]);
+
+    // 2. Dual-Cursor bending activates second cursor without panicking
+    let mut arena = Arena::new(Element::Avatar, Element::Water, true);
+    let dual_act = Action {
+        move_dir: 1,
+        jump: 0,
+        cursor_angle: 0,
+        cursor_range: 1,
+        cursor_power: 1,
+        bend_mode: 1,
+        left_angle: 3,
+        left_range: 1,
+        left_power: 1,
+        left_mode: 1,
+    };
+    arena.step([dual_act, Action::default()]);
+    assert_eq!(arena.benders[0].cursor2_dir, CursorDir::Push);
+
+    // 3. Double-Buffered rollout snapshot + Muon PPO update runs cleanly
+    let mut pool = BrainPool::new_with_device(ComputeDevice::Cpu, 64).expect("CPU pool");
+    assert!(pool.ppo_cfg.use_muon);
+    let snap = pool.snapshot_for_rollout();
+    let pkg = BrainPool::collect_rollout_from_snapshot(&snap, 2, 64);
+    let m = pool.apply_rollout_and_update(pkg);
+    assert!(m.policy_loss.is_finite() && m.value_loss.is_finite());
 }

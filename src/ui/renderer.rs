@@ -1291,6 +1291,45 @@ fn draw_bender(
     let hand_tip = hand_base + arm_dir * 13.0;
     painter.line_segment([to_s(hand_base), to_s(hand_tip)], Stroke::new(3.5_f32, skin_col));
 
+    // Left-Hand arm & full symmetrical second cursor rendering (Push/Pull chevrons + Overdrive ring!)
+    let left_base = Vec2::new(b.pos.x - b.facing * (BENDER_W * 0.42), b.pos.y + 3.0);
+    let left_dir = (b.cursor2_pos - left_base).normalized();
+    let left_tip = left_base + left_dir * 12.0;
+    if b.cursor2_dir != CursorDir::None {
+        painter.line_segment([to_s(left_base), to_s(left_tip)], Stroke::new(3.2_f32, skin_col));
+        let cur2_s = to_s(b.cursor2_pos);
+        let pwr2 = b.cursor2_power.clamp(0.6, 1.8);
+        let is_od2 = pwr2 > 1.3;
+        let l_col = Color32::from_rgba_unmultiplied(120, 236, 255, 235);
+        if b.cursor2_dir == CursorDir::Pull || is_od2 {
+            let pulse = 1.0 + (time_sec as f32 * 9.0).sin() * 0.15;
+            let ring_col = if is_od2 {
+                Color32::from_rgba_unmultiplied(255, 220, 86, 165)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 236, 255, 130)
+            };
+            painter.circle_stroke(cur2_s, (12.0 * pwr2) * scale * pulse, Stroke::new(1.6_f32, ring_col));
+        }
+        painter.circle_stroke(cur2_s, (6.0 * pwr2.sqrt()) * scale, Stroke::new(2.0_f32, Color32::from_rgb(18, 28, 42)));
+        painter.circle_stroke(cur2_s, (5.0 * pwr2.sqrt()) * scale, Stroke::new(1.7_f32, l_col));
+        let delta2 = b.cursor2_pos - left_tip;
+        if delta2.len() > 26.0 {
+            let d2 = delta2.normalized();
+            let perp2 = Vec2::new(-d2.y, d2.x);
+            let sign2 = if b.cursor2_dir == CursorDir::Push { 1.0 } else { -1.0 };
+            let phase2 = (time_sec as f32 * 4.2 + 0.5).fract();
+            for k in 0..3 {
+                let frac = ((k as f32 + phase2 * sign2).rem_euclid(3.0) + 0.45) / 3.6;
+                let c = left_tip + delta2 * frac;
+                let tip = c + d2 * (5.0 * sign2);
+                let w1 = c - d2 * (3.6 * sign2) + perp2 * 4.5;
+                let w2 = c - d2 * (3.6 * sign2) - perp2 * 4.5;
+                painter.line_segment([to_s(w1), to_s(tip)], Stroke::new(1.6_f32, l_col));
+                painter.line_segment([to_s(w2), to_s(tip)], Stroke::new(1.6_f32, l_col));
+            }
+        }
+    }
+
     if b.stuck_ice > 0.5 {
         let ice_col = Color32::from_rgba_unmultiplied(150, 228, 255, 210);
         let h_ice = (b.stuck_ice * 4.5).min(BENDER_H * 0.7);
@@ -1315,6 +1354,15 @@ fn draw_bender(
     if b.stuck_mud > 0.3 {
         let h_mud = (b.stuck_mud * 5.0).min(BENDER_H * 0.55);
         painter.rect_filled(rect_s(x - 2.0, y + BENDER_H - h_mud, BENDER_W + 4.0, h_mud), Rounding::same(2.0), Color32::from_rgba_unmultiplied(92, 64, 38, 215));
+    }
+    if b.wet_timer > 0.1 {
+        let wc = to_s(b.pos);
+        painter.circle_stroke(wc, 26.0 * scale, Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(72, 196, 255, 130)));
+        for k in 0..3 {
+            let dx = x + 5.0 + k as f32 * 9.0;
+            let dy = y + 8.0 + ((time_sec as f32 * 14.0 + k as f32 * 1.9).sin().abs() * 28.0);
+            painter.rect_filled(rect_s(dx, dy, 3.2, 4.5), Rounding::same(1.5), Color32::from_rgba_unmultiplied(96, 212, 255, 210));
+        }
     }
     if b.burn_timer > 0.05 {
         let flicker = (time_sec as f32 * 16.0).sin() * 0.5 + 0.5;

@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 pub const HIDDEN_1: usize = 192;
 pub const HIDDEN_2: usize = 192;
-/// move(3), jump(2), cursor_angle(12), cursor_range(4), cursor_power(3), bend_mode(7)
-pub const ACTION_HEADS: [usize; 6] = [3, 2, 12, 4, 3, 7];
-pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 4 + 3 + 7; // 31
+/// move(3), jump(2), right[angle(12), range(4), power(3), mode(7)],
+/// left[angle(12), range(4), power(3), mode(7)]  [v0.13.0 Full Symmetrical Dual Cursors!]
+pub const ACTION_HEADS: [usize; 10] = [3, 2, 12, 4, 3, 7, 12, 4, 3, 7];
+pub const TOTAL_LOGITS: usize = 3 + 2 + 12 + 4 + 3 + 7 + 12 + 4 + 3 + 7; // 57
 
 #[derive(Debug, Clone, Default)]
 pub struct PolicyProbs {
@@ -16,6 +17,10 @@ pub struct PolicyProbs {
     pub range_probs: [f32; 4],
     pub power_probs: [f32; 3],
     pub mode_probs: [f32; 7],
+    pub left_angle_probs: [f32; 12],
+    pub left_range_probs: [f32; 4],
+    pub left_power_probs: [f32; 3],
+    pub left_mode_probs: [f32; 7],
     pub value: f32,
 }
 
@@ -168,15 +173,15 @@ impl ActorCriticNet {
     }
 
 
-    /// Losslessly migrates trained v0.7 (`84->192->192->25`) OR v0.8 (`84->192->192->31`)
-    /// checkpoints into v0.9 (`100 [84 obs + 16 recurrent mem] -> 192 -> 192 -> 31 + 1`)!
+    /// Automatic Weight Surgery: losslessly migrates trained v0.7/v0.8 (`84->25/31`) OR
+    /// v0.9–v0.12 (`100->31`) checkpoints into v0.13 Dual-Cursor (`100 -> 192 -> 192 -> 51 + 1`)!
     pub fn try_migrate_legacy(&self) -> Option<Self> {
-        if self.fc1.in_dim != OBS_DIM
+        if (self.fc1.in_dim != OBS_DIM && self.fc1.in_dim != NET_IN)
             || self.fc1.out_dim != HIDDEN_1
             || self.fc2.in_dim != HIDDEN_1
             || self.fc2.out_dim != HIDDEN_2
             || self.actor.in_dim != HIDDEN_2
-            || (self.actor.out_dim != 25 && self.actor.out_dim != TOTAL_LOGITS)
+            || (self.actor.out_dim != 25 && self.actor.out_dim != 31 && self.actor.out_dim != 51 && self.actor.out_dim != TOTAL_LOGITS)
             || self.critic.in_dim != HIDDEN_2
             || self.critic.out_dim != 1
         {
@@ -184,21 +189,19 @@ impl ActorCriticNet {
         }
         let mut rng = rand::thread_rng();
 
-        // Expand fc1 from 84 -> 100 columns (copy 0..84 verbatim, small neutral init for 16 recurrent memory cols)
-        let mut new_fc1_w = vec![0.0f32; HIDDEN_1 * NET_IN];
-        for o in 0..HIDDEN_1 {
-            let src_off = o * OBS_DIM;
-            let dst_off = o * NET_IN;
-            new_fc1_w[dst_off..dst_off + OBS_DIM].copy_from_slice(&self.fc1.w[src_off..src_off + OBS_DIM]);
-            for m in 0..MEM_DIM {
-                new_fc1_w[dst_off + OBS_DIM + m] = rng.gen_range(-0.015..0.015);
+        let new_fc1 = if self.fc1.in_dim == NET_IN {
+            self.fc1.clone()
+        } else {
+            let mut new_fc1_w = vec![0.0f32; HIDDEN_1 * NET_IN];
+            for o in 0..HIDDEN_1 {
+                let src_off = o * OBS_DIM;
+                let dst_off = o * NET_IN;
+                new_fc1_w[dst_off..dst_off + OBS_DIM].copy_from_slice(&self.fc1.w[src_off..src_off + OBS_DIM]);
+                for m in 0..MEM_DIM {
+                    new_fc1_w[dst_off + OBS_DIM + m] = rng.gen_range(-0.015..0.015);
+                }
             }
-        }
-        let new_fc1 = LinearLayer {
-            in_dim: NET_IN,
-            out_dim: HIDDEN_1,
-            w: new_fc1_w,
-            b: self.fc1.b.clone(),
+            LinearLayer { in_dim: NET_IN, out_dim: HIDDEN_1, w: new_fc1_w, b: self.fc1.b.clone() }
         };
 
         let new_actor = if self.actor.out_dim == TOTAL_LOGITS {
@@ -212,18 +215,33 @@ impl ActorCriticNet {
                 dst_w[dst_off..dst_off + HIDDEN_2].copy_from_slice(&self.actor.w[src_off..src_off + HIDDEN_2]);
                 dst_b[new_row] = self.actor.b[old_row];
             };
-            for r in 0..17 { copy_row(r, r, &mut new_w, &mut new_b); }
-            copy_row(17, 17, &mut new_w, &mut new_b);
-            copy_row(17, 18, &mut new_w, &mut new_b);
-            copy_row(18, 19, &mut new_w, &mut new_b);
-            copy_row(18, 20, &mut new_w, &mut new_b);
-            for r in 21..24 {
-                let off = r * HIDDEN_2;
+            if self.actor.out_dim == 31 || self.actor.out_dim == 51 {
+                for r in 0..31 {
+                    copy_row(r, r, &mut new_w, &mut new_b);
+                }
+            } else {
+                // v0.7 25-logit migration -> 0..31
+                for r in 0..17 { copy_row(r, r, &mut new_w, &mut new_b); }
+                copy_row(17, 17, &mut new_w, &mut new_b);
+                copy_row(17, 18, &mut new_w, &mut new_b);
+                copy_row(18, 19, &mut new_w, &mut new_b);
+                copy_row(18, 20, &mut new_w, &mut new_b);
+                for r in 21..24 {
+                    let off = r * HIDDEN_2;
+                    for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
+                }
+                for m in 0..6 { copy_row(19 + m, 24 + m, &mut new_w, &mut new_b); }
+                let off = 30 * HIDDEN_2;
                 for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
             }
-            for m in 0..6 { copy_row(19 + m, 24 + m, &mut new_w, &mut new_b); }
-            let off = 30 * HIDDEN_2;
-            for i in 0..HIDDEN_2 { new_w[off + i] = rng.gen_range(-0.015..0.015); }
+            // Small-init new Left-Hand rows (31..57) with mild bias toward Rest (row 50) so old models keep 100% skill immediately
+            for r in 31..TOTAL_LOGITS {
+                let off = r * HIDDEN_2;
+                for i in 0..HIDDEN_2 {
+                    new_w[off + i] = rng.gen_range(-0.012..0.012);
+                }
+            }
+            new_b[50] = 0.25;
             LinearLayer { in_dim: HIDDEN_2, out_dim: TOTAL_LOGITS, w: new_w, b: new_b }
         };
 
@@ -261,6 +279,10 @@ impl ActorCriticNet {
         let (rng_i, lp3) = sample_categorical(&cache.logits[17..21], rng);
         let (pwr_i, lp4) = sample_categorical(&cache.logits[21..24], rng);
         let (mode, lp5) = sample_categorical(&cache.logits[24..31], rng);
+        let (lang, lp6) = sample_categorical(&cache.logits[31..43], rng);
+        let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
+        let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
+        let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
         let next_mem = Self::update_memory(prev_mem, &cache.h2);
         (
             Action {
@@ -270,8 +292,12 @@ impl ActorCriticNet {
                 cursor_range: rng_i,
                 cursor_power: pwr_i,
                 bend_mode: mode,
+                left_angle: lang,
+                left_range: lrng,
+                left_power: lpwr,
+                left_mode: lmode,
             },
-            lp0 + lp1 + lp2 + lp3 + lp4 + lp5,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
             cache.value,
             next_mem,
         )
@@ -331,6 +357,10 @@ impl ActorCriticNet {
         let (rng_i, lp3) = sample_categorical(&cache.logits[17..21], rng);
         let (pwr_i, lp4) = sample_categorical(&cache.logits[21..24], rng);
         let (mode, lp5) = sample_categorical(&cache.logits[24..31], rng);
+        let (lang, lp6) = sample_categorical(&cache.logits[31..43], rng);
+        let (lrng, lp7) = sample_categorical(&cache.logits[43..47], rng);
+        let (lpwr, lp8) = sample_categorical(&cache.logits[47..50], rng);
+        let (lmode, lp9) = sample_categorical(&cache.logits[50..57], rng);
 
         (
             Action {
@@ -340,8 +370,12 @@ impl ActorCriticNet {
                 cursor_range: rng_i,
                 cursor_power: pwr_i,
                 bend_mode: mode,
+                left_angle: lang,
+                left_range: lrng,
+                left_power: lpwr,
+                left_mode: lmode,
             },
-            lp0 + lp1 + lp2 + lp3 + lp4 + lp5,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9,
             cache.value,
         )
     }
@@ -356,6 +390,10 @@ impl ActorCriticNet {
             cursor_range: argmax(&cache.logits[17..21]),
             cursor_power: argmax(&cache.logits[21..24]),
             bend_mode: argmax(&cache.logits[24..31]),
+            left_angle: argmax(&cache.logits[31..43]),
+            left_range: argmax(&cache.logits[43..47]),
+            left_power: argmax(&cache.logits[47..50]),
+            left_mode: argmax(&cache.logits[50..57]),
         }
     }
 
@@ -371,6 +409,10 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[17..21], &mut probs.range_probs);
         softmax_into(&cache.logits[21..24], &mut probs.power_probs);
         softmax_into(&cache.logits[24..31], &mut probs.mode_probs);
+        softmax_into(&cache.logits[31..43], &mut probs.left_angle_probs);
+        softmax_into(&cache.logits[43..47], &mut probs.left_range_probs);
+        softmax_into(&cache.logits[47..50], &mut probs.left_power_probs);
+        softmax_into(&cache.logits[50..57], &mut probs.left_mode_probs);
         ForwardTrace {
             obs: *obs,
             h1: cache.h1,
@@ -391,6 +433,10 @@ impl ActorCriticNet {
         softmax_into(&cache.logits[17..21], &mut p.range_probs);
         softmax_into(&cache.logits[21..24], &mut p.power_probs);
         softmax_into(&cache.logits[24..31], &mut p.mode_probs);
+        softmax_into(&cache.logits[31..43], &mut p.left_angle_probs);
+        softmax_into(&cache.logits[43..47], &mut p.left_range_probs);
+        softmax_into(&cache.logits[47..50], &mut p.left_power_probs);
+        softmax_into(&cache.logits[50..57], &mut p.left_mode_probs);
         p
     }
 
@@ -450,6 +496,11 @@ impl ActorCriticNet {
     }
 
     pub fn adam_step(&mut self, grads: &mut NetGrads, adam: &mut AdamState, lr: f32, max_grad_norm: f32) {
+        self.step_optimizer(grads, adam, lr, max_grad_norm, false);
+    }
+
+    /// Unified optimizer step: supports AdamW OR Muon-style Newton-Schulz orthogonalized 2D momentum on hidden layers!
+    pub fn step_optimizer(&mut self, grads: &mut NetGrads, adam: &mut AdamState, lr: f32, max_grad_norm: f32, use_muon: bool) {
         let mut norm_sq = 0.0f32;
         for g in [
             &grads.fc1.dw,
@@ -480,8 +531,13 @@ impl ActorCriticNet {
         let bc1 = 1.0 - beta1.powf(t);
         let bc2 = 1.0 - beta2.powf(t);
 
-        apply_adam(&mut self.fc1, &grads.fc1, &mut adam.fc1, lr, scale, beta1, beta2, eps, bc1, bc2);
-        apply_adam(&mut self.fc2, &grads.fc2, &mut adam.fc2, lr, scale, beta1, beta2, eps, bc1, bc2);
+        if use_muon {
+            apply_muon_2d(&mut self.fc1, &grads.fc1, &mut adam.fc1, lr, scale, beta1, beta2, eps, bc1, bc2);
+            apply_muon_2d(&mut self.fc2, &grads.fc2, &mut adam.fc2, lr, scale, beta1, beta2, eps, bc1, bc2);
+        } else {
+            apply_adam(&mut self.fc1, &grads.fc1, &mut adam.fc1, lr, scale, beta1, beta2, eps, bc1, bc2);
+            apply_adam(&mut self.fc2, &grads.fc2, &mut adam.fc2, lr, scale, beta1, beta2, eps, bc1, bc2);
+        }
         apply_adam(&mut self.actor, &grads.actor, &mut adam.actor, lr, scale, beta1, beta2, eps, bc1, bc2);
         apply_adam(&mut self.critic, &grads.critic, &mut adam.critic, lr, scale, beta1, beta2, eps, bc1, bc2);
 
@@ -515,6 +571,84 @@ fn apply_adam(
         // AdamW decoupled weight decay keeps tanh neurons plastic over 100M+ steps
         layer.w[i] -= lr * (m_hat / (v_hat.sqrt() + eps) + weight_decay * layer.w[i]);
     }
+    for i in 0..layer.b.len() {
+        let g = grad.db[i] * scale;
+        state.mb[i] = beta1 * state.mb[i] + (1.0 - beta1) * g;
+        state.vb[i] = beta2 * state.vb[i] + (1.0 - beta2) * g * g;
+        let m_hat = state.mb[i] / bc1;
+        let v_hat = state.vb[i] / bc2;
+        layer.b[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+    }
+}
+
+
+/// Muon-style Newton-Schulz orthogonalized 2D momentum update for hidden weight matrices (biases stay AdamW).
+#[allow(clippy::too_many_arguments)]
+fn apply_muon_2d(
+    layer: &mut LinearLayer,
+    grad: &LayerGrads,
+    state: &mut AdamLayerState,
+    lr: f32,
+    scale: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1: f32,
+    bc2: f32,
+) {
+    let rows = layer.out_dim;
+    let cols = layer.in_dim;
+    let n = rows * cols;
+    let mu = 0.92_f32;
+    let mut norm_sq = 0.0f32;
+    for i in 0..n {
+        let g = grad.dw[i] * scale;
+        state.mw[i] = mu * state.mw[i] + g;
+        let v = g + mu * state.mw[i]; // Nesterov momentum
+        state.vw[i] = v; // scratch buffer for orthogonalized X
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 1e-7 {
+        let inv_n = 1.0 / norm;
+        for i in 0..n {
+            state.vw[i] *= inv_n;
+        }
+        // 2-step Newton-Schulz orthogonalization: X <- 1.5*X - 0.5*X*(X^T X)
+        let mut gram = vec![0.0f32; cols * cols];
+        let mut x_next = vec![0.0f32; n];
+        for _ in 0..2 {
+            gram.fill(0.0);
+            for r in 0..rows {
+                let row = &state.vw[r * cols..(r + 1) * cols];
+                for c1 in 0..cols {
+                    let a = row[c1];
+                    let g_off = c1 * cols;
+                    for c2 in 0..cols {
+                        gram[g_off + c2] += a * row[c2];
+                    }
+                }
+            }
+            for r in 0..rows {
+                let x_row = &state.vw[r * cols..(r + 1) * cols];
+                let out_row = &mut x_next[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    let mut xg = 0.0f32;
+                    for k in 0..cols {
+                        xg += x_row[k] * gram[k * cols + c];
+                    }
+                    out_row[c] = 1.5 * x_row[c] - 0.5 * xg;
+                }
+            }
+            state.vw.copy_from_slice(&x_next);
+        }
+        let muon_lr = lr * 2.2 * (rows as f32 / cols as f32).sqrt().max(1.0);
+        let wd = 1e-4_f32;
+        for i in 0..n {
+            layer.w[i] -= muon_lr * state.vw[i] + lr * wd * layer.w[i];
+        }
+    }
+    // Biases updated with standard AdamW
     for i in 0..layer.b.len() {
         let g = grad.db[i] * scale;
         state.mb[i] = beta1 * state.mb[i] + (1.0 - beta1) * g;

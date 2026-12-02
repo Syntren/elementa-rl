@@ -36,6 +36,10 @@ struct GpuSampleMeta {
     act_range: u32,
     act_power: u32,
     act_mode: u32,
+    act_left_angle: u32,
+    act_left_range: u32,
+    act_left_power: u32,
+    act_left_mode: u32,
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
@@ -66,7 +70,7 @@ const BC_LEN: usize = 1;
 pub const TOTAL_PARAMS: usize = BC_OFFSET + BC_LEN; // 59552 floats (~238 KB)
 
 const _: () = assert!(
-    NET_IN == 100 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 31 && TOTAL_PARAMS == 62624
+    NET_IN == 100 && HIDDEN_1 == 192 && HIDDEN_2 == 192 && TOTAL_LOGITS == 57 && TOTAL_PARAMS == 67642
 );
 
 const WGSL_SHADER: &str = r#"
@@ -92,6 +96,10 @@ struct SampleMeta {
     act_range: u32,
     act_power: u32,
     act_mode: u32,
+    act_left_angle: u32,
+    act_left_range: u32,
+    act_left_power: u32,
+    act_left_mode: u32,
     old_log_prob: f32,
     advantage: f32,
     ret_target: f32,
@@ -108,7 +116,7 @@ struct SampleMeta {
 @group(0) @binding(7) var<storage, read_write> dh2_buf: array<f32>;
 @group(0) @binding(8) var<storage, read_write> dlogits_buf: array<f32>;
 @group(0) @binding(9) var<storage, read_write> dval_buf: array<f32>;
-@group(0) @binding(10) var<storage, read_write> metrics_buf: array<f32>; // [pg, vf, ent, approx_kl] per sample
+@group(0) @binding(10) var<storage, read_write> metrics_buf: array<f32>;
 @group(0) @binding(11) var<storage, read_write> grads_out: array<f32>;
 
 const W1_OFF: u32 = 0u;
@@ -116,11 +124,11 @@ const B1_OFF: u32 = 19200u;
 const W2_OFF: u32 = 19392u;
 const B2_OFF: u32 = 56256u;
 const WA_OFF: u32 = 56448u;
-const BA_OFF: u32 = 62400u;
-const WC_OFF: u32 = 62431u;
-const BC_OFF: u32 = 62623u;
+const BA_OFF: u32 = 67392u;
+const WC_OFF: u32 = 67449u;
+const BC_OFF: u32 = 67641u;
 
-// Pass 1: Forward + PPO Clipped Loss + Value Clipping + Activation Backprop (1 thread per sample)
+// Pass 1: 4-wide unrolled Forward + 9-Head Dual-Cursor PPO Loss + Activation Backprop
 @compute @workgroup_size(64)
 fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = gid.x;
@@ -131,56 +139,78 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     let obs_base = s * 100u;
     let h1_base = s * 192u;
     let h2_base = s * 192u;
-    let lg_base = s * 31u;
+    let lg_base = s * 57u;
 
-    // Layer 1: h1 = tanh(W1 * obs + b1)
+    // Layer 1: h1 = tanh(W1 * obs + b1) [100 = 25 * 4 unrolled]
     for (var o: u32 = 0u; o < 192u; o = o + 1u) {
-        var sum = weights[B1_OFF + o];
+        var acc = vec4<f32>(0.0);
         let row = W1_OFF + o * 100u;
-        for (var i: u32 = 0u; i < 100u; i = i + 1u) {
-            sum = sum + weights[row + i] * obs_buf[obs_base + i];
+        for (var i: u32 = 0u; i < 100u; i = i + 4u) {
+            let wv = vec4<f32>(weights[row + i], weights[row + i + 1u], weights[row + i + 2u], weights[row + i + 3u]);
+            let xv = vec4<f32>(obs_buf[obs_base + i], obs_buf[obs_base + i + 1u], obs_buf[obs_base + i + 2u], obs_buf[obs_base + i + 3u]);
+            acc = fma(wv, xv, acc);
         }
+        let sum = weights[B1_OFF + o] + acc.x + acc.y + acc.z + acc.w;
         h1_buf[h1_base + o] = tanh(sum);
     }
 
-    // Layer 2: h2 = tanh(W2 * h1 + b2)
+    // Layer 2: h2 = tanh(W2 * h1 + b2) [192 = 48 * 4 unrolled]
     for (var o: u32 = 0u; o < 192u; o = o + 1u) {
-        var sum = weights[B2_OFF + o];
+        var acc = vec4<f32>(0.0);
         let row = W2_OFF + o * 192u;
-        for (var i: u32 = 0u; i < 192u; i = i + 1u) {
-            sum = sum + weights[row + i] * h1_buf[h1_base + i];
+        for (var i: u32 = 0u; i < 192u; i = i + 4u) {
+            let wv = vec4<f32>(weights[row + i], weights[row + i + 1u], weights[row + i + 2u], weights[row + i + 3u]);
+            let hv = vec4<f32>(h1_buf[h1_base + i], h1_buf[h1_base + i + 1u], h1_buf[h1_base + i + 2u], h1_buf[h1_base + i + 3u]);
+            acc = fma(wv, hv, acc);
         }
+        let sum = weights[B2_OFF + o] + acc.x + acc.y + acc.z + acc.w;
         h2_buf[h2_base + o] = tanh(sum);
     }
 
-    // Actor logits (25) & Critic value (1)
-    var logits: array<f32, 31>;
-    for (var o: u32 = 0u; o < 31u; o = o + 1u) {
-        var sum = weights[BA_OFF + o];
+    // Actor logits (57) & Critic value (1)
+    var logits: array<f32, 57>;
+    for (var o: u32 = 0u; o < 57u; o = o + 1u) {
+        var acc = vec4<f32>(0.0);
         let row = WA_OFF + o * 192u;
-        for (var i: u32 = 0u; i < 192u; i = i + 1u) {
-            sum = sum + weights[row + i] * h2_buf[h2_base + i];
+        for (var i: u32 = 0u; i < 192u; i = i + 4u) {
+            let wv = vec4<f32>(weights[row + i], weights[row + i + 1u], weights[row + i + 2u], weights[row + i + 3u]);
+            let hv = vec4<f32>(h2_buf[h2_base + i], h2_buf[h2_base + i + 1u], h2_buf[h2_base + i + 2u], h2_buf[h2_base + i + 3u]);
+            acc = fma(wv, hv, acc);
         }
-        logits[o] = sum;
+        logits[o] = weights[BA_OFF + o] + acc.x + acc.y + acc.z + acc.w;
     }
 
-    var val = weights[BC_OFF];
-    for (var i: u32 = 0u; i < 192u; i = i + 1u) {
-        val = val + weights[WC_OFF + i] * h2_buf[h2_base + i];
+    var vacc = vec4<f32>(0.0);
+    for (var i: u32 = 0u; i < 192u; i = i + 4u) {
+        let wv = vec4<f32>(weights[WC_OFF + i], weights[WC_OFF + i + 1u], weights[WC_OFF + i + 2u], weights[WC_OFF + i + 3u]);
+        let hv = vec4<f32>(h2_buf[h2_base + i], h2_buf[h2_base + i + 1u], h2_buf[h2_base + i + 2u], h2_buf[h2_base + i + 3u]);
+        vacc = fma(wv, hv, vacc);
     }
+    let val = weights[BC_OFF] + vacc.x + vacc.y + vacc.z + vacc.w;
 
-    // Factored softmax, log_prob, and entropy across 6 heads: [3, 2, 12, 4, 3, 7]
+    // Factored softmax across 10 heads: [3, 2, 12, 4, 3, 7, 12, 4, 3, 7]
     let sample_meta = meta_buf[s];
-    var head_offsets = array<u32, 6>(0u, 3u, 5u, 17u, 21u, 24u);
-    var head_sizes = array<u32, 6>(3u, 2u, 12u, 4u, 3u, 7u);
-    var chosen = array<u32, 6>(sample_meta.act_move, sample_meta.act_jump, sample_meta.act_angle, sample_meta.act_range, sample_meta.act_power, sample_meta.act_mode);
+    var head_offsets = array<u32, 10>(0u, 3u, 5u, 17u, 21u, 24u, 31u, 43u, 47u, 50u);
+    var head_sizes = array<u32, 10>(3u, 2u, 12u, 4u, 3u, 7u, 12u, 4u, 3u, 7u);
+    var chosen = array<u32, 10>(
+        sample_meta.act_move,
+        sample_meta.act_jump,
+        sample_meta.act_angle,
+        sample_meta.act_range,
+        sample_meta.act_power,
+        sample_meta.act_mode,
+        sample_meta.act_left_angle,
+        sample_meta.act_left_range,
+        sample_meta.act_left_power,
+        sample_meta.act_left_mode
+    );
 
-    var probs: array<f32, 31>;
-    var head_ent: array<f32, 6>;
+    var probs: array<f32, 57>;
+    var head_ent: array<f32, 10>;
     var new_log_prob: f32 = 0.0;
     var total_ent: f32 = 0.0;
 
-    for (var h: u32 = 0u; h < 6u; h = h + 1u) {
+    for (var h: u32 = 0u; h < 10u; h = h + 1u) {
         let off = head_offsets[h];
         let sz = head_sizes[h];
         var max_l: f32 = -1e20;
@@ -208,7 +238,6 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         new_log_prob = new_log_prob + log(max(probs[off + a], 1e-8));
     }
 
-    // PPO clipped surrogate + approximate KL
     let adv = sample_meta.advantage;
     let log_ratio = clamp(new_log_prob - sample_meta.old_log_prob, -10.0, 10.0);
     let ratio = exp(log_ratio);
@@ -222,8 +251,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         d_loss_d_logp = -ratio * adv;
     }
 
-    // d_logits (scaled by 1/batch_size)
-    for (var h: u32 = 0u; h < 6u; h = h + 1u) {
+    for (var h: u32 = 0u; h < 10u; h = h + 1u) {
         let off = head_offsets[h];
         let sz = head_sizes[h];
         let a = min(chosen[h], sz - 1u);
@@ -237,7 +265,6 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Clipped Value Loss (prevents critic explosion!)
     let v_err = val - sample_meta.ret_target;
     let v_clipped = sample_meta.old_value + clamp(val - sample_meta.old_value, -params.clip_eps * 2.0, params.clip_eps * 2.0);
     let v_err_clip = v_clipped - sample_meta.ret_target;
@@ -259,29 +286,32 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Backprop to h2
     for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         var g = weights[WC_OFF + i] * d_val;
-        for (var o: u32 = 0u; o < 31u; o = o + 1u) {
-            g = g + weights[WA_OFF + o * 192u + i] * dlogits_buf[lg_base + o];
+        for (var o: u32 = 0u; o < 57u; o = o + 1u) {
+            g = fma(weights[WA_OFF + o * 192u + i], dlogits_buf[lg_base + o], g);
         }
         let h2v = h2_buf[h2_base + i];
         dh2_buf[h2_base + i] = g * (1.0 - h2v * h2v);
     }
 
-    // Backprop to h1
+    // Backprop to h1 (4-wide unrolled)
     for (var i: u32 = 0u; i < 192u; i = i + 1u) {
         var g: f32 = 0.0;
-        for (var o: u32 = 0u; o < 192u; o = o + 1u) {
-            g = g + weights[W2_OFF + o * 192u + i] * dh2_buf[h2_base + o];
+        for (var o: u32 = 0u; o < 192u; o = o + 4u) {
+            g = fma(weights[W2_OFF + o * 192u + i], dh2_buf[h2_base + o], g);
+            g = fma(weights[W2_OFF + (o + 1u) * 192u + i], dh2_buf[h2_base + o + 1u], g);
+            g = fma(weights[W2_OFF + (o + 2u) * 192u + i], dh2_buf[h2_base + o + 2u], g);
+            g = fma(weights[W2_OFF + (o + 3u) * 192u + i], dh2_buf[h2_base + o + 3u], g);
         }
         let h1v = h1_buf[h1_base + i];
         dh1_buf[h1_base + i] = g * (1.0 - h1v * h1v);
     }
 }
 
-// Pass 2: Parallel Gradient Reduction across the entire minibatch (1 thread per parameter!)
+// Pass 2: Parallel Gradient Reduction across the entire minibatch (1 thread per parameter, FMA unrolled)
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= 62624u) {
+    if (p >= 67642u) {
         return;
     }
 
@@ -289,54 +319,46 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let B = params.batch_size;
 
     if (p < B1_OFF) {
-        // W1 [192 x 84]
         let o = p / 100u;
         let i = p % 100u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 192u + o] * obs_buf[s * 100u + i];
+            acc = fma(dh1_buf[s * 192u + o], obs_buf[s * 100u + i], acc);
         }
     } else if (p < W2_OFF) {
-        // B1 [192]
         let o = p - B1_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
             acc = acc + dh1_buf[s * 192u + o];
         }
     } else if (p < B2_OFF) {
-        // W2 [192 x 192]
         let local_p = p - W2_OFF;
         let o = local_p / 192u;
         let i = local_p % 192u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh2_buf[s * 192u + o] * h1_buf[s * 192u + i];
+            acc = fma(dh2_buf[s * 192u + o], h1_buf[s * 192u + i], acc);
         }
     } else if (p < WA_OFF) {
-        // B2 [192]
         let o = p - B2_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
             acc = acc + dh2_buf[s * 192u + o];
         }
     } else if (p < BA_OFF) {
-        // WA [25 x 192]
         let local_p = p - WA_OFF;
         let o = local_p / 192u;
         let i = local_p % 192u;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 31u + o] * h2_buf[s * 192u + i];
+            acc = fma(dlogits_buf[s * 57u + o], h2_buf[s * 192u + i], acc);
         }
     } else if (p < WC_OFF) {
-        // BA [25]
         let o = p - BA_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 31u + o];
+            acc = acc + dlogits_buf[s * 57u + o];
         }
     } else if (p < BC_OFF) {
-        // WC [192]
         let i = p - WC_OFF;
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dval_buf[s] * h2_buf[s * 192u + i];
+            acc = fma(dval_buf[s], h2_buf[s * 192u + i], acc);
         }
     } else {
-        // BC [1]
         for (var s: u32 = 0u; s < B; s = s + 1u) {
             acc = acc + dval_buf[s];
         }
@@ -585,6 +607,10 @@ impl GpuPpoEngine {
                 act_range: tr.action.cursor_range as u32,
                 act_power: tr.action.cursor_power as u32,
                 act_mode: tr.action.bend_mode as u32,
+                act_left_angle: tr.action.left_angle as u32,
+                act_left_range: tr.action.left_range as u32,
+                act_left_power: tr.action.left_power as u32,
+                act_left_mode: tr.action.left_mode as u32,
                 old_log_prob: tr.old_log_prob,
                 advantage: tr.advantage,
                 ret_target: tr.ret_target,

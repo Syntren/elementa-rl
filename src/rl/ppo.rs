@@ -17,6 +17,7 @@ pub struct PpoConfig {
     pub target_kl: f32,
     pub epochs: usize,
     pub minibatch_size: usize,
+    pub use_muon: bool,
 }
 
 impl Default for PpoConfig {
@@ -32,6 +33,7 @@ impl Default for PpoConfig {
             target_kl: 0.03,
             epochs: 4,
             minibatch_size: 256,
+            use_muon: true,
         }
     }
 }
@@ -149,6 +151,10 @@ pub fn ppo_update(
                     tr.action.cursor_range,
                     tr.action.cursor_power,
                     tr.action.bend_mode,
+                    tr.action.left_angle,
+                    tr.action.left_range,
+                    tr.action.left_power,
+                    tr.action.left_mode,
                 ];
 
                 let mut probs = [0.0f32; TOTAL_LOGITS];
@@ -233,7 +239,7 @@ pub fn ppo_update(
                 total_samples += 1;
             }
 
-            net.adam_step(&mut grads, adam, lr, cfg.max_grad_norm);
+            net.step_optimizer(&mut grads, adam, lr, cfg.max_grad_norm, cfg.use_muon);
 
             // KL early stopping prevents destructive policy collapse
             if cfg.target_kl > 0.0 && (batch_kl * batch_scale) > cfg.target_kl * 1.5 {
@@ -296,7 +302,7 @@ pub fn ppo_update_gpu(
                 ent_coef,
                 &mut grads,
             );
-            net.adam_step(&mut grads, adam, lr, cfg.max_grad_norm);
+            net.step_optimizer(&mut grads, adam, lr, cfg.max_grad_norm, cfg.use_muon);
             total_pg_loss += pg;
             total_vf_loss += vf;
             total_ent += ent;
@@ -363,6 +369,10 @@ pub fn bc_supervised_update(
                     s.action.cursor_range,
                     s.action.cursor_power,
                     s.action.bend_mode,
+                    s.action.left_angle,
+                    s.action.left_range,
+                    s.action.left_power,
+                    s.action.left_mode,
                 ];
                 let mut d_logits = [0.0f32; TOTAL_LOGITS];
                 let mut off = 0usize;
