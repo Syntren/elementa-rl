@@ -318,29 +318,36 @@ fn sighted_84_dim_observation_detects_opponent_shield_cursor_and_own_matter() {
 }
 
 #[test]
-fn avatar_state_heals_half_hp_and_grants_infinite_chi_only() {
+fn v011_avatar_state_removed_fire_absorb_and_blue_fire_resilience() {
+    // 1. Avatar State is removed: low-HP Aaizen gets NO heal and NO avatar_state
     let mut arena = Arena::new(Element::Avatar, Element::Fire, false);
-    let max_hp = arena.benders[0].max_hp;
-    arena.benders[0].hp = max_hp * 0.30;
-    arena.benders[0].chi = 10.0;
+    arena.benders[0].hp = 20.0;
+    arena.step([Action::default(), Action::default()]);
+    assert_eq!(arena.benders[0].avatar_state, 0.0, "Avatar State must be disabled in v0.11");
+    assert!(arena.benders[0].hp <= 20.1, "Aaizen must not auto-heal at low HP");
 
-    // Trigger Avatar State & cast expensive Lightning (mode 5, far range 3)
-    arena.step([
-        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 3, cursor_power: 1, bend_mode: 5 },
+    // 2. Fenix absorbs self-burn & fires it back
+    let mut af = Arena::new(Element::Fire, Element::Water, true);
+    af.benders[0].burn_timer = 2.0;
+    af.step([
+        Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 2, cursor_power: 1, bend_mode: 1 },
         Action::default(),
     ]);
+    assert_eq!(af.benders[0].burn_timer, 0.0, "Fenix should extinguish & absorb self-burn when firebending");
 
-    assert!(arena.benders[0].avatar_state > 0.0, "Avatar State should activate below 35% HP");
+    // 3. BlueFire survives vaporizing 1 Water droplet (can vaporize up to 3!)
+    let mut ab = Arena::new(Element::Fire, Element::Water, false);
+    let pt = Vec2::new(900.0, 600.0);
+    ab.particles.push(ElemParticle::new(0, ParticleKind::BlueFire, pt, Vec2::ZERO, 8.5, 2.0));
+    ab.particles.push(ElemParticle::new(1, ParticleKind::Water, pt + Vec2::new(4.0, 0.0), Vec2::ZERO, 8.0, 5.0));
+    ab.step([Action::default(), Action::default()]);
     assert!(
-        (arena.benders[0].hp - max_hp * 0.80).abs() < 1.5,
-        "Avatar State should heal exactly +50% max HP (got {:.1} vs expected {:.1})",
-        arena.benders[0].hp,
-        max_hp * 0.80
+        ab.particles.iter().any(|p| p.kind == ParticleKind::BlueFire),
+        "BlueFire should survive vaporizing a single Water droplet"
     );
     assert!(
-        arena.benders[0].chi >= 99.9,
-        "Avatar State should grant infinite Chi (got {:.1})",
-        arena.benders[0].chi
+        ab.particles.iter().any(|p| p.kind == ParticleKind::Steam),
+        "Water hit by BlueFire should vaporize into Steam"
     );
 }
 
@@ -353,7 +360,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
         Action::default(),
     ]);
     let initial_shards = arena.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
-    assert!(initial_shards >= 2, "Rock Stream should spawn EarthShards");
+    assert!(initial_shards >= 1, "Rock Stream should carve/shatter EarthShards from soil");
 
     // Step 120 frames (2 full seconds) — shards on stage must NOT expire by TTL
     for _ in 0..120 {
@@ -475,4 +482,13 @@ fn v010_new_elemental_techniques_work_without_breaking_avatar_or_arch() {
         Action::default(),
     ]);
     assert!(a_e.terrain_depth[10] < 60.0, "Seismic Ripple should level dug pits");
+}
+
+#[test]
+fn v011_three_level_sensei_and_behavioral_cloning_pretrain_work() {
+    use elementa_rl::sim::TeacherLevel;
+    let mut pool = BrainPool::new();
+    let (loss, acc) = pool.pretrain_from_sensei(320, 4, TeacherLevel::Grandmaster);
+    assert!(loss.is_finite() && loss > 0.0, "BC cross-entropy loss must be finite (got {})", loss);
+    assert!(acc > 0.25, "BC pretraining should learn Lv.3 Sensei bend modes above random chance (acc={:.2})", acc);
 }

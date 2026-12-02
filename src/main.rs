@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use elementa_rl::rl::{BrainPool, ComputeDevice};
-use elementa_rl::sim::Element;
+use elementa_rl::sim::{Element, TeacherLevel};
 use elementa_rl::tournament::run_video_tournament;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -80,6 +80,29 @@ enum Commands {
         fresh: bool,
     },
 
+    /// Behavioral Cloning pre-training from the 3-Level Sensei Bot (Lv.1 Novice, Lv.2 Tactician, Lv.3 Grandmaster)
+    Pretrain {
+        /// Number of Sensei demonstrations collected per element
+        #[arg(long, default_value_t = 4096)]
+        samples: usize,
+
+        /// Supervised cross-entropy epochs per element
+        #[arg(long, default_value_t = 10)]
+        epochs: usize,
+
+        /// Sensei Teacher tier (1=Novice, 2=Tactician, 3=Grandmaster)
+        #[arg(long, default_value_t = 3)]
+        level: u8,
+
+        /// Directory for reading/saving checkpoints
+        #[arg(long, default_value = "models")]
+        save: PathBuf,
+
+        /// Start from fresh networks instead of fine-tuning existing checkpoints
+        #[arg(long, default_value_t = false)]
+        fresh: bool,
+    },
+
     /// Run the exact video tournament (Bo3 Groups -> Bo5 Grand Final -> Bo7 Grand Grand Final vs Aaizen)
     Tournament,
 }
@@ -125,20 +148,20 @@ fn main() {
                 let load_src = cli.load.unwrap_or_else(|| save.clone());
                 match pool.load_dir(&load_src) {
                     Ok(n) if n > 0 => println!(
-                        "Auto-resumed {} existing v0.10 brains from {} (starting at {} total steps / {:.2}h eq.)",
+                        "Auto-resumed {} existing v0.11 brains from {} (starting at {} total steps / {:.2}h eq.)",
                         n,
                         load_src.display(),
                         pool.total_env_steps,
                         pool.simulated_hours()
                     ),
                     Ok(_) => println!(
-                        "No existing checkpoints in {} — starting fresh v0.10 neural networks (100(84+16mem)->192->192).",
+                        "No existing checkpoints in {} — starting fresh v0.11 neural networks (100(84+16mem)->192->192).",
                         load_src.display()
                     ),
                     Err(e) => eprintln!("Note loading checkpoints from {}: {}", load_src.display(), e),
                 }
             } else {
-                println!("--fresh flag set: starting from newly initialized v0.10 neural networks (100(84+16mem)->192->192).");
+                println!("--fresh flag set: starting from newly initialized v0.11 neural networks (100(84+16mem)->192->192).");
             }
 
             let start_steps = pool.total_env_steps;
@@ -211,6 +234,46 @@ fn main() {
                     st.losses,
                     st.draws
                 );
+            }
+        }
+        Commands::Pretrain {
+            samples,
+            epochs,
+            level,
+            save,
+            fresh,
+        } => {
+            let mut pool = match BrainPool::new_with_device(compute_device, 256) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Failed to initialize compute device: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            if !fresh {
+                let load_path = cli.load.as_ref().unwrap_or(&save);
+                if let Ok(n) = pool.load_dir(load_path) {
+                    if n > 0 {
+                        println!("Loaded {} existing brains from {} for Sensei fine-tuning.", n, load_path.display());
+                    }
+                }
+            }
+            let lvl = TeacherLevel::from_u8(level);
+            println!(
+                "Starting Behavioral Cloning from Sensei Lv.{} ({} samples/element x {} epochs)...",
+                lvl as u8, samples, epochs
+            );
+            let t0 = Instant::now();
+            let (loss, acc) = pool.pretrain_from_sensei(samples, epochs, lvl);
+            let dt = t0.elapsed().as_secs_f32();
+            println!(
+                "Sensei BC Pretraining complete in {:.2}s | Cross-Entropy Loss: {:.4} | Mode Accuracy: {:.1}%",
+                dt, loss, acc * 100.0
+            );
+            if let Err(e) = pool.save_dir(&save) {
+                eprintln!("Failed to save models: {}", e);
+            } else {
+                println!("Saved Sensei-pretrained brains to {}/", save.display());
             }
         }
         Commands::Tournament => {

@@ -318,3 +318,80 @@ pub fn ppo_update_gpu(
         approx_kl: total_kl / denom,
     }
 }
+
+/// Behavioral Cloning (Imitation Learning) supervised training sample from the 3-Level Sensei Bot.
+#[derive(Debug, Clone)]
+pub struct BcSample {
+    pub obs: [f32; NET_IN],
+    pub action: Action,
+}
+
+/// Supervised cross-entropy Behavioral Cloning update across all 6 factored action heads!
+/// Returns `(mean_cross_entropy_loss, bend_mode_accuracy)` so fresh brains start smart in seconds.
+pub fn bc_supervised_update(
+    net: &mut ActorCriticNet,
+    adam: &mut AdamState,
+    samples: &mut [BcSample],
+    lr: f32,
+    epochs: usize,
+    batch_size: usize,
+    rng: &mut impl Rng,
+) -> (f32, f32) {
+    let n = samples.len();
+    if n < 8 {
+        return (0.0, 0.0);
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    let mut grads = net.new_grads();
+    let mut last_loss = 0.0f32;
+    let mut last_acc = 0.0f32;
+
+    for _ in 0..epochs.max(1) {
+        indices.shuffle(rng);
+        let mut ep_loss = 0.0f32;
+        let mut ep_correct = 0usize;
+
+        for chunk in indices.chunks(batch_size.max(32)) {
+            let scale = 1.0 / chunk.len() as f32;
+            for &idx in chunk {
+                let s = &samples[idx];
+                let cache = net.forward(&s.obs);
+                let targets = [
+                    s.action.move_dir,
+                    s.action.jump,
+                    s.action.cursor_angle,
+                    s.action.cursor_range,
+                    s.action.cursor_power,
+                    s.action.bend_mode,
+                ];
+                let mut d_logits = [0.0f32; TOTAL_LOGITS];
+                let mut off = 0usize;
+                for (h, &sz) in ACTION_HEADS.iter().enumerate() {
+                    let mut probs = [0.0f32; 16];
+                    softmax_into(&cache.logits[off..off + sz], &mut probs[..sz]);
+                    let t = targets[h].min(sz - 1);
+                    ep_loss -= probs[t].max(1e-7).ln();
+                    if h == 5 {
+                        let pred = (0..sz)
+                            .max_by(|&a, &b| probs[a].partial_cmp(&probs[b]).unwrap_or(std::cmp::Ordering::Equal))
+                            .unwrap_or(0);
+                        if pred == t {
+                            ep_correct += 1;
+                        }
+                    }
+                    for j in 0..sz {
+                        let one_hot = if j == t { 1.0 } else { 0.0 };
+                        d_logits[off + j] = (probs[j] - one_hot) * scale;
+                    }
+                    off += sz;
+                }
+                net.backward(&s.obs, &cache, &d_logits, 0.0, &mut grads);
+            }
+            net.adam_step(&mut grads, adam, lr, 1.0);
+        }
+        last_loss = ep_loss / n as f32;
+        last_acc = ep_correct as f32 / n as f32;
+    }
+
+    (last_loss, last_acc)
+}

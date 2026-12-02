@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="140" alt="ElementaRL Logo" />
 </p>
 
-<h1 align="center">ElementaRL v0.10.0</h1>
+<h1 align="center">ElementaRL v0.11.0</h1>
 
 <p align="center">
   <b>Physics-Based Elemental Bending Deep RL Arena in Pure Rust (SPH Water • 2D Gas Wind • League PPO • wgpu GPU)</b><br/>
@@ -10,6 +10,17 @@
 </p>
 
 ---
+
+## What's New in v0.11.0
+
+- **3-Level Curriculum Sensei Bot (Lv.1 Novice → Lv.2 Tactician → Lv.3 Grandmaster) + Behavioral Cloning (`pretrain`)**:
+  - Elo-scaled sparring during PPO (`<980` Lv.1, `980–1150` Lv.2, `1150+` Lv.3) + fast supervised `pretrain` CLI (`elementa-rl pretrain --samples 4096 --epochs 10 --level 3`), GUI **`Sensei BC (Lv.3)`** button, and Colab option.
+- **Fixed Championship Podium Positioning**: All 3 medalists now land squarely on top of the `1920 × 1080` stepped `#2 | #1 | #3` pedestals.
+- **Removed Avatar State**: Aaizen now masters all 4 elements on equal footing without any mid-fight Avatar State heal or infinite-Chi buff.
+- **Physical EarthShard Conservation**: Small `EarthShard`s can no longer be conjured out of thin air — they only appear when shattering an `EarthBlock` or excavating real soil (and cannot be conjured on indestructible Bedrock).
+- **Water & Ice Buoyant Flight Support**: Winter can magnetize & lift both Water and Ice underfoot to smoothly surf and fly through the air (without bunny-hopping off liquid water).
+- **Firebender Self-Burn Absorption**: If Fenix (or Aaizen) is burning, casting Fire bending absorbs the flames (`burn_timer = 0`, `+8` Chi) and fires them back at the opponent (`ABSORB!`).
+- **Real Air ↔ Fire, Air ↔ Water Clashes & Resilient Blue Fire**: Air physically blasts/snuffs Orange Fire and sprays Water waves, while **Blue Fire** cuts through Air, vaporizes up to **3 Water droplets** per particle, and melts `EarthBlock`s 2.2× faster!
 
 ## What's New in v0.10.0
 

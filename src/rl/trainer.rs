@@ -3,8 +3,8 @@ use crate::rl::gpu::GpuPpoEngine;
 use crate::rl::nn::{ActorCriticNet, AdamState};
 #[cfg(feature = "gpu")]
 use crate::rl::ppo::ppo_update_gpu;
-use crate::rl::ppo::{finalize_trajectory_gae, ppo_update, PpoConfig, Transition, UpdateMetrics};
-use crate::sim::{Arena, Element, ACTION_REPEAT};
+use crate::rl::ppo::{bc_supervised_update, finalize_trajectory_gae, ppo_update, BcSample, PpoConfig, Transition, UpdateMetrics};
+use crate::sim::{Arena, Element, TeacherLevel, ACTION_REPEAT};
 use rand::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -249,6 +249,7 @@ impl BrainPool {
             }
         }
 
+        let frozen_elos: [f32; Element::COUNT] = std::array::from_fn(|i| self.stats[i].elo);
         let frozen_nets = self.nets.clone();
         let frozen_history = self.history_pool.clone();
         let gamma = self.ppo_cfg.gamma;
@@ -321,7 +322,15 @@ impl BrainPool {
                             (None, arena.unmirror_action(1, ca))
                         }
                         OpponentKind::CurriculumBot(_) => {
-                            (None, arena.scripted_bot_action(1, &mut rng))
+                            let elo0 = frozen_elos[e0.index()];
+                            let lvl = if elo0 < 980.0 {
+                                TeacherLevel::Novice
+                            } else if elo0 < 1150.0 {
+                                TeacherLevel::Tactician
+                            } else {
+                                TeacherLevel::Grandmaster
+                            };
+                            (None, arena.teacher_action(1, lvl, &mut rng))
                         }
                     };
 
@@ -560,6 +569,56 @@ impl BrainPool {
         agg
     }
 
+    /// Behavioral Cloning (Imitation Learning): collects demonstrations from the 3-Level Sensei Bot
+    /// across all 5 elements in parallel and trains every neural network via supervised cross-entropy!
+    pub fn pretrain_from_sensei(
+        &mut self,
+        samples_per_elem: usize,
+        epochs: usize,
+        level: TeacherLevel,
+    ) -> (f32, f32) {
+        let samples_per_elem = samples_per_elem.max(256);
+        let datasets: Vec<Vec<BcSample>> = Element::ALL
+            .par_iter()
+            .map(|&elem| {
+                let mut rng = rand::thread_rng();
+                let mut out = Vec::with_capacity(samples_per_elem);
+                let mut opp_i = (elem.index() + 1) % Element::COUNT;
+                let mut arena = Arena::new(elem, Element::from_index(opp_i), false);
+                while out.len() < samples_per_elem {
+                    let obs0 = arena.observe_with_memory(0);
+                    let w0 = arena.teacher_action(0, level, &mut rng);
+                    let ca0 = if arena.should_mirror(0) { w0.mirrored() } else { w0 };
+                    out.push(BcSample { obs: obs0, action: ca0 });
+
+                    let w1 = arena.teacher_action(1, level, &mut rng);
+                    let res = arena.step_repeated([w0, w1]);
+                    if res.done {
+                        opp_i = (opp_i + 1) % Element::COUNT;
+                        arena.reset(elem, Element::from_index(opp_i));
+                    }
+                }
+                out
+            })
+            .collect();
+
+        let results: Vec<(f32, f32)> = self
+            .nets
+            .par_iter_mut()
+            .zip(self.adams.par_iter_mut())
+            .zip(datasets.into_par_iter())
+            .map(|((net, adam), mut ds)| {
+                let mut rng = rand::thread_rng();
+                bc_supervised_update(net, adam, &mut ds, 1.5e-3, epochs, 128, &mut rng)
+            })
+            .collect();
+
+        let n = results.len().max(1) as f32;
+        let mean_loss = results.iter().map(|r| r.0).sum::<f32>() / n;
+        let mean_acc = results.iter().map(|r| r.1).sum::<f32>() / n;
+        (mean_loss, mean_acc)
+    }
+
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("Failed to create dir {:?}: {}", dir, e))?;
         for elem in Element::ALL {
@@ -604,7 +663,7 @@ impl BrainPool {
             let net = if saved.net.matches_current_arch() {
                 saved.net
             } else if let Some(migrated) = saved.net.try_migrate_legacy() {
-                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.10 (100-in Recurrent -> 31 logits)]", elem.display_title());
+                eprintln!("[Auto-migrated {} from v0.7/v0.8 -> v0.11 (100-in Recurrent -> 31 logits)]", elem.display_title());
                 migrated
             } else {
                 skipped_legacy += 1;
@@ -618,7 +677,7 @@ impl BrainPool {
         }
         if skipped_legacy > 0 && loaded == 0 {
             return Err(format!(
-                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.10.0); starting fresh v0.10.0 84->192->192 brains.",
+                "Found {} legacy checkpoint(s) with old network dimensions (pre-v0.11.0); starting fresh v0.11.0 84->192->192 brains.",
                 skipped_legacy
             ));
         }

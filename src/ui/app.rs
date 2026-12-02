@@ -1,6 +1,6 @@
 use crate::rl::{ActorCriticNet, BrainPool, ComputeDevice, ElementStats, ForwardTrace, PolicyProbs, UpdateMetrics};
 use crate::sim::{
-    Action, Arena, BattleMode, Bender, CursorDir, EarthBlock, ElemParticle, Element, MapBiome, ParticleKind, Vec2, Weather,
+    Action, Arena, BattleMode, Bender, CursorDir, EarthBlock, ElemParticle, Element, MapBiome, ParticleKind, TeacherLevel, Vec2, Weather,
     VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY,
 };
 use crate::tournament::{run_video_tournament, SeriesResult, VideoTournamentSummary};
@@ -373,9 +373,9 @@ impl PodiumCeremony {
     fn new(podium: [Element; 3]) -> Self {
         let ground_y = FLOOR_Y - BENDER_H * 0.5;
         let medalists = [
-            Bender::new(podium[0], Vec2::new(260.0, ground_y), 1.0),
-            Bender::new(podium[1], Vec2::new(350.0, ground_y), 1.0),
-            Bender::new(podium[2], Vec2::new(1000.0, ground_y), -1.0),
+            Bender::new(podium[0], Vec2::new(420.0, ground_y), 1.0),
+            Bender::new(podium[1], Vec2::new(300.0, ground_y), 1.0),
+            Bender::new(podium[2], Vec2::new(1520.0, ground_y), -1.0),
         ];
         Self {
             podium,
@@ -391,10 +391,11 @@ impl PodiumCeremony {
         let t = self.timer;
         let mut rng = rand::thread_rng();
 
+        // Exact center-top of the 1920x1080 pedestals (#1: x=960 h=210, #2: x=765 h=140, #3: x=1155 h=100)
         let targets = [
-            (2.4f32, 3.8f32, Vec2::new(260.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(640.0, 395.0 - BENDER_H * 0.5)),
-            (1.1f32, 2.3f32, Vec2::new(350.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(490.0, 450.0 - BENDER_H * 0.5)),
-            (0.1f32, 1.1f32, Vec2::new(1000.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(790.0, 482.0 - BENDER_H * 0.5)),
+            (2.4f32, 3.8f32, Vec2::new(420.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(960.0, FLOOR_Y - 210.0 - BENDER_H * 0.5)),
+            (1.1f32, 2.3f32, Vec2::new(300.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(765.0, FLOOR_Y - 140.0 - BENDER_H * 0.5)),
+            (0.1f32, 1.1f32, Vec2::new(1520.0, FLOOR_Y - BENDER_H * 0.5), Vec2::new(1155.0, FLOOR_Y - 100.0 - BENDER_H * 0.5)),
         ];
 
         self.fx_arena.blocks.clear();
@@ -479,7 +480,7 @@ impl PodiumCeremony {
                         }
                     }
                     Element::Avatar => {
-                        b.avatar_state = 2.0;
+                        // Avatar State removed in v0.11.0
                         let kinds = [ParticleKind::Water, ParticleKind::BlueFire, ParticleKind::AirWave];
                         let k = kinds[(self.timer * 30.0) as usize % kinds.len()];
                         self.fx_arena.particles.push(ElemParticle::new(
@@ -493,7 +494,7 @@ impl PodiumCeremony {
                     }
                 }
             } else if idx == 0 && b.element == Element::Avatar {
-                b.avatar_state = 2.0;
+                // Avatar State removed in v0.11.0
             }
         }
 
@@ -588,10 +589,10 @@ impl ElementaApp {
         if let Some(dir) = load_dir {
             match pool.load_dir(&dir) {
                 Ok(n) if n > 0 => {
-                    status_msg = format!("Loaded {} trained v0.10 brains from {}", n, dir.display());
+                    status_msg = format!("Loaded {} trained v0.11 brains from {}", n, dir.display());
                 }
                 Ok(_) => {
-                    status_msg = format!("No v0.10 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
+                    status_msg = format!("No v0.11 checkpoints in {}; initialized fresh 84->192->192 brains.", dir.display());
                 }
                 Err(e) => {
                     status_msg = format!("Note: {}", e);
@@ -1387,7 +1388,7 @@ impl eframe::App for ElementaApp {
                             .strong()
                             .size(17.5),
                     );
-                    pill_badge(ui, "v0.10", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
+                    pill_badge(ui, "v0.11", egui::Color32::from_rgb(18, 68, 98), ACCENT_CYAN);
                     ui.add_space(4.0);
 
                     // Segmented Tabs: Arena | Neural Brain | Tournament
@@ -1661,14 +1662,33 @@ impl eframe::App for ElementaApp {
                                 });
                         });
                         ui.add_space(3.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.small_button("Reset").clicked() {
                                 self.podium_ceremony = None;
-                                self.arena.reset(self.p1_elem, self.p2_elem);
-                                self.hold_ticks_left = 0;
+                                self.reset_current_match();
                             }
                             ui.checkbox(&mut self.human_p1, "Play P1");
                             ui.checkbox(&mut self.auto_rotate, "Auto-Rotate");
+                            let bc_btn = egui::Button::new(
+                                egui::RichText::new("Sensei BC (Lv.3)")
+                                    .color(egui::Color32::WHITE)
+                                    .size(11.0),
+                            )
+                            .fill(egui::Color32::from_rgb(108, 62, 168));
+                            if ui.add(bc_btn).on_hover_text("Behavioral Cloning: rapidly pre-train all 5 brains from Lv.3 Grandmaster Sensei").clicked() {
+                                if turbo_on {
+                                    self.status_msg = "Stop TURBO first before running Sensei BC Pretrain.".to_string();
+                                } else if let Ok(mut guard) = self.pool.try_lock() {
+                                    let (loss, acc) = guard.pretrain_from_sensei(1024, 6, TeacherLevel::Grandmaster);
+                                    let ver = self.cached_snapshot.version + 1;
+                                    let ns = UiBrainSnapshot::from_pool(&guard, 0.0, ver);
+                                    if let Ok(mut sg) = self.shared_snapshot.lock() {
+                                        *sg = ns.clone();
+                                    }
+                                    self.cached_snapshot = ns;
+                                    self.status_msg = format!("Sensei Lv.3 BC done! Loss: {:.3} • Mode Acc: {:.1}%", loss, acc * 100.0);
+                                }
+                            }
                         });
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2236,7 +2256,7 @@ impl eframe::App for ElementaApp {
 pub fn run_gui(load_dir: Option<PathBuf>, device: ComputeDevice) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ElementaRL v0.10 — 84-Dim Tactical Vision • Live Neural Lab")
+            .with_title("ElementaRL v0.11 — 84-Dim Tactical Vision • Live Neural Lab")
             .with_inner_size([1440.0, 840.0]),
         ..Default::default()
     };

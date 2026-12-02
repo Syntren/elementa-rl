@@ -114,6 +114,23 @@ impl Weather {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TeacherLevel {
+    Novice = 1,
+    Tactician = 2,
+    Grandmaster = 3,
+}
+
+impl TeacherLevel {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TeacherLevel::Novice,
+            2 => TeacherLevel::Tactician,
+            _ => TeacherLevel::Grandmaster,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BattleMode {
     Duel1v1,
     Team2v2,
@@ -934,93 +951,277 @@ impl Arena {
     }
 
     pub fn scripted_bot_action(&self, idx: usize, rng: &mut impl Rng) -> Action {
+        self.teacher_action(idx, TeacherLevel::Tactician, rng)
+    }
+
+    /// 3-Level Curriculum Sensei Bot (Lv.1 Novice -> Lv.2 Tactician -> Lv.3 Grandmaster)
+    /// Used for BOTH Behavioral Cloning (Imitation Learning pre-training) and Elo-scaled PPO sparring!
+    pub fn teacher_action(&self, idx: usize, level: TeacherLevel, rng: &mut impl Rng) -> Action {
         let me = &self.benders[idx];
-        let opp = &self.benders[self.nearest_enemy(idx)];
+        let opp_idx = self.nearest_enemy(idx);
+        let opp = &self.benders[opp_idx];
         let delta = opp.pos - me.pos;
         let dist = delta.len().max(1.0);
+        let toward_center = if me.pos.x < WORLD_W * 0.5 { 2usize } else { 0usize };
+        let offstage = me.pos.x < STAGE_LEFT + 35.0 || me.pos.x > STAGE_RIGHT - 35.0;
 
-        let mut move_dir = if me.pos.x < STAGE_LEFT + 85.0 {
+        // Movement & ledge safety
+        let mut move_dir = if me.pos.x < STAGE_LEFT + 110.0 {
             2
-        } else if me.pos.x > STAGE_RIGHT - 85.0 {
+        } else if me.pos.x > STAGE_RIGHT - 110.0 {
             0
-        } else if dist > 310.0 {
+        } else if dist > 380.0 {
             if delta.x >= 0.0 { 2 } else { 0 }
-        } else if dist < 110.0 {
+        } else if dist < 130.0 {
             if delta.x >= 0.0 { 0 } else { 2 }
-        } else if rng.gen_bool(0.35) {
+        } else if rng.gen_bool(0.28) {
             rng.gen_range(0..3)
         } else {
             1
         };
 
-        let offstage = me.pos.x < STAGE_LEFT + 20.0 || me.pos.x > STAGE_RIGHT - 20.0;
-        let pit_ahead = self.terrain_surface_at(me.pos.x + if move_dir == 2 { 45.0 } else { -45.0 }).is_none();
-        let jump = if offstage || pit_ahead || (opp.pos.y < me.pos.y - 70.0 && rng.gen_bool(0.25)) {
+        let pit_ahead = self.terrain_surface_at(me.pos.x + if move_dir == 2 { 50.0 } else { -50.0 }).is_none();
+        let jump = if offstage || pit_ahead || (opp.pos.y < me.pos.y - 80.0 && rng.gen_bool(0.30)) {
             1
         } else {
             0
         };
         if offstage {
-            move_dir = if me.pos.x < WORLD_W * 0.5 { 2 } else { 0 };
+            move_dir = toward_center;
         }
 
-        // Firebender uses Blue Jet downward to fly back when offstage!
-        if offstage && me.element == Element::Fire && me.chi > 10.0 {
-            return Action {
-                move_dir,
-                jump: 0,
-                cursor_angle: if me.pos.x < WORLD_W * 0.5 { 8 } else { 10 },
-                cursor_range: 2,
-                cursor_power: 2,
-                bend_mode: 3,
-            };
-        }
-
-        let aim_vec = Vec2::new(delta.x + opp.vel.x * 0.18, delta.y + opp.vel.y * 0.12 - 10.0);
+        // Predictive aim toward opponent
+        let lead = match level {
+            TeacherLevel::Novice => 0.06,
+            TeacherLevel::Tactician => 0.16,
+            TeacherLevel::Grandmaster => 0.24,
+        };
+        let aim_vec = Vec2::new(delta.x + opp.vel.x * lead, delta.y + opp.vel.y * (lead * 0.75) - 10.0);
         let deg = (-aim_vec.y.atan2(aim_vec.x).to_degrees()).rem_euclid(360.0);
         let cursor_angle = ((deg + 15.0) / 30.0).floor() as usize % 12;
-        let cursor_range = if dist < 85.0 { 0 } else if dist < 145.0 { 1 } else if dist < 220.0 { 2 } else { 3 };
-        let cursor_power = if dist > 200.0 { 2 } else { 1 };
+        let cursor_range = if dist < 85.0 { 0 } else if dist < 155.0 { 1 } else if dist < 240.0 { 2 } else { 3 };
 
-        let incoming = self.particles.iter().any(|p| {
-            p.owner != idx && p.kind != ParticleKind::Steam && (p.pos - me.pos).len() < 115.0
-        });
+        // --- LV.1 NOVICE: simple aiming & core attacks ---
+        if level == TeacherLevel::Novice {
+            let bend_mode = if me.chi < 14.0 {
+                0
+            } else if rng.gen_bool(0.25) {
+                6
+            } else {
+                1
+            };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode };
+        }
 
-        let bend_mode = if me.chi < 10.0 {
-            0
-        } else if incoming && matches!(me.element, Element::Air | Element::Water) && me.shield_timer <= 0.0 {
-            4
-        } else {
+        // --- LV.2+ OFFSTAGE RECOVERY (Blue Jet / Air Step / Water Lift!) ---
+        if offstage && me.chi > 8.0 {
             match me.element {
-                Element::Water => {
-                    if rng.gen_bool(0.28) { 6 } else if dist < 240.0 && rng.gen_bool(0.32) { 3 } else if rng.gen_bool(0.20) { 5 } else { 1 }
-                }
-                Element::Earth => {
-                    if rng.gen_bool(0.24) { 6 } else if dist < 210.0 && rng.gen_bool(0.22) { 4 } else if rng.gen_bool(0.32) { 3 } else { 1 }
-                }
                 Element::Fire => {
-                    if me.chi > 28.0 && dist < 380.0 && rng.gen_bool(0.18) { 4 }
-                    else if me.chi > 18.0 && dist < 260.0 && rng.gen_bool(0.25) { 6 }
-                    else if rng.gen_bool(0.30) { 3 }
-                    else { 1 }
+                    return Action {
+                        move_dir: toward_center,
+                        jump: 0,
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 8 } else { 10 },
+                        cursor_range: 2,
+                        cursor_power: 2,
+                        bend_mode: 3, // Blue Jet flight recovery!
+                    };
                 }
                 Element::Air => {
-                    if rng.gen_bool(0.28) { 6 } else if dist < 220.0 { 3 } else if rng.gen_bool(0.20) { 5 } else { 1 }
+                    return Action {
+                        move_dir: toward_center,
+                        jump: 1,
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1 } else { 5 },
+                        cursor_range: 2,
+                        cursor_power: 0, // Air Step inward!
+                        bend_mode: 6,
+                    };
+                }
+                Element::Water => {
+                    return Action {
+                        move_dir: toward_center,
+                        jump: 0,
+                        cursor_angle: 3, // Lift water straight up!
+                        cursor_range: 0,
+                        cursor_power: 2,
+                        bend_mode: 2,
+                    };
                 }
                 Element::Avatar => {
-                    if me.chi > 25.0 && dist < 380.0 && rng.gen_bool(0.18) { 5 }
-                    else { rng.gen_range(1..=6) }
+                    return Action {
+                        move_dir: toward_center,
+                        jump: 1,
+                        cursor_angle: if me.pos.x < WORLD_W * 0.5 { 1 } else { 5 },
+                        cursor_range: 2,
+                        cursor_power: 0,
+                        bend_mode: 4, // Air Step inward!
+                    };
                 }
+                Element::Earth => {}
             }
-        };
+        }
 
-        Action {
-            move_dir,
-            jump,
-            cursor_angle,
-            cursor_range,
-            cursor_power,
-            bend_mode,
+        // Threat detection
+        let incoming_proj = self.particles.iter().any(|p| {
+            p.owner != idx && p.shield_orbit <= 0.0 && p.kind != ParticleKind::Steam && (p.pos - me.pos).len() < 145.0
+        });
+        let incoming_blk = self.blocks.iter().any(|b| {
+            b.owner != idx && b.vel.len() > 140.0 && (b.pos - me.pos).len() < 185.0
+        });
+        let enemy_shield = opp.shield_timer > 0.0;
+        let opp_near_cliff = opp.pos.x < STAGE_LEFT + 190.0 || opp.pos.x > STAGE_RIGHT - 190.0;
+
+        // --- LV.2 TACTICIAN: active defense + solid fundamentals ---
+        if level == TeacherLevel::Tactician {
+            if me.chi < 10.0 {
+                return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0 };
+            }
+            if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
+                let (m, r, pwr) = match me.element {
+                    Element::Water => (4, 0, 1),
+                    Element::Earth => (3, 0, 1),
+                    Element::Fire => (2, 0, 1),
+                    Element::Air => (4, 0, 1),
+                    Element::Avatar => (4, 0, 1),
+                };
+                return Action { move_dir, jump, cursor_angle, cursor_range: r, cursor_power: pwr, bend_mode: m };
+            }
+            let bend_mode = match me.element {
+                Element::Water => if rng.gen_bool(0.30) { 6 } else if dist < 260.0 && rng.gen_bool(0.35) { 3 } else { 1 },
+                Element::Earth => if dist < 240.0 && rng.gen_bool(0.28) { 4 } else if rng.gen_bool(0.32) { 3 } else { 1 },
+                Element::Fire => if me.chi > 28.0 && dist < 420.0 && rng.gen_bool(0.22) { 4 } else if rng.gen_bool(0.28) { 6 } else { 1 },
+                Element::Air => if dist < 240.0 { 3 } else if rng.gen_bool(0.30) { 6 } else { 1 },
+                Element::Avatar => if me.chi > 28.0 && rng.gen_bool(0.20) { 5 } else { rng.gen_range(1..=6) },
+            };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode };
+        }
+
+        // --- LV.3 GRANDMASTER: full v0.10/v0.11 combos, counters & mobility! ---
+        if me.chi < 7.0 {
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0 };
+        }
+
+        // Fire / Avatar burning on self -> instantly ABSORB & fire back!
+        if me.burn_timer > 0.1 && matches!(me.element, Element::Fire | Element::Avatar) {
+            return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 1, bend_mode: 1 };
+        }
+
+        match me.element {
+            Element::Water => {
+                if incoming_blk {
+                    // Ice Prism Wall against boulders!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4 };
+                }
+                if incoming_proj && me.shield_timer <= 0.0 {
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 1, bend_mode: 4 };
+                }
+                if opp_near_cliff && dist < 220.0 {
+                    // Water Whip ring-out!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 1 };
+                }
+                if opp.on_ground && dist < 260.0 && rng.gen_bool(0.42) {
+                    // Ice Spikes from floor!
+                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: 3 };
+                }
+                if dist > 260.0 && rng.gen_bool(0.18) {
+                    // Mist Veil to blur enemy sensors!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 1, bend_mode: 4 };
+                }
+                let (m, pwr) = if rng.gen_bool(0.40) { (6, 2) } else if rng.gen_bool(0.35) { (3, 1) } else { (1, 2) };
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m }
+            }
+            Element::Earth => {
+                if incoming_proj && me.crystal_armor <= 0.0 {
+                    // Crystal Armor + Rock Shield!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3 };
+                }
+                if dist > 220.0 && dist < 420.0 && me.on_ground && rng.gen_bool(0.20) {
+                    // Earth Burrow ambush!
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 2 };
+                }
+                if opp.on_ground && dist < 340.0 && rng.gen_bool(0.28) {
+                    // Rock Trap Cage!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4 };
+                }
+                if opp.on_ground && dist < 380.0 && rng.gen_bool(0.18) {
+                    // Seismic Ripple!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4 };
+                }
+                let has_blk = self.blocks.iter().any(|b| !b.is_ice && (b.pos - me.pos).len() < 260.0);
+                let (m, pwr) = if has_blk && rng.gen_bool(0.45) { (5, 2) } else if rng.gen_bool(0.35) { (1, 2) } else { (3, 2) };
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m }
+            }
+            Element::Fire => {
+                if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
+                    // Blue Fire Shield (Overdrive Mode 2 near)!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 2 };
+                }
+                if enemy_shield && me.chi > 20.0 && dist < 520.0 {
+                    // Solar Beam pierces shields!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 4 };
+                }
+                if dist < 240.0 && me.chi > 14.0 && rng.gen_bool(0.32) {
+                    // Combustion Blast!
+                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 6 };
+                }
+                if dist < 170.0 && rng.gen_bool(0.24) {
+                    // Ring of Fire!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5 };
+                }
+                if dist > 300.0 && rng.gen_bool(0.20) {
+                    // Fire Dash closing!
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3 };
+                }
+                if rng.gen_bool(0.15) {
+                    // Fire Mine trap!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 0, bend_mode: 6 };
+                }
+                let (m, pwr) = if rng.gen_bool(0.45) { (1, 2) } else { (3, 2) };
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m }
+            }
+            Element::Air => {
+                if incoming_blk {
+                    // Air Scythe slices EarthBlocks in half!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 1 };
+                }
+                if incoming_proj && me.shield_timer <= 0.0 {
+                    // Air Scooter / Air Ring Shield!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 4 };
+                }
+                if opp_near_cliff && dist < 240.0 && rng.gen_bool(0.38) {
+                    // Vacuum Implosion!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 5 };
+                }
+                if dist < 230.0 && rng.gen_bool(0.35) {
+                    // Air Gust!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 3 };
+                }
+                let (m, pwr) = if rng.gen_bool(0.40) { (6, 2) } else if rng.gen_bool(0.35) { (1, 2) } else { (5, 1) };
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m }
+            }
+            Element::Avatar => {
+                if incoming_blk {
+                    // Air Scythe!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4 };
+                }
+                if incoming_proj && me.crystal_armor <= 0.0 {
+                    // Crystal Armor!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3 };
+                }
+                if enemy_shield && me.chi > 20.0 && dist < 520.0 {
+                    // Solar Beam!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 5 };
+                }
+                if opp.on_ground && dist < 260.0 && rng.gen_bool(0.32) {
+                    // Ice Spikes!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 5 };
+                }
+                if opp.on_ground && dist < 340.0 && rng.gen_bool(0.25) {
+                    // Rock Trap Cage!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 3 };
+                }
+                let m = rng.gen_range(1..=6);
+                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 2, bend_mode: m }
+            }
         }
     }
 
@@ -1078,20 +1279,10 @@ impl Arena {
                 b.avatar_state = (b.avatar_state - DT).max(0.0);
                 b.cursor_dir = CursorDir::None;
 
-                // Avatar State: ONLY heals +50% max HP once & grants infinite Chi for its duration (NO speed/jump/damage buffs!)
-                if b.element == Element::Avatar && !b.avatar_used && b.hp > 0.0 && b.hp <= b.max_hp * 0.35 {
-                    b.avatar_used = true;
-                    b.avatar_state = 7.0;
-                    b.hp = (b.hp + b.max_hp * 0.5).min(b.max_hp);
-                    b.chi = 100.0;
-                }
-
-                if b.avatar_state > 0.0 {
-                    b.chi = 100.0;
-                } else {
-                    let base_regen = if act.bend_mode == 0 { 32.0 } else { 15.0 };
-                    b.chi = (b.chi + base_regen * DT).min(100.0);
-                }
+                // Avatar State removed in v0.11.0 — Aaizen simply masters all 4 elements on equal footing!
+                b.avatar_state = 0.0;
+                let base_regen = if act.bend_mode == 0 { 32.0 } else { 15.0 };
+                b.chi = (b.chi + base_regen * DT).min(100.0);
 
                 let dir = angle_index_to_dir(act.cursor_angle);
                 let dist = range_index_to_dist(act.cursor_range);
@@ -1321,6 +1512,23 @@ impl Arena {
         let is_near = (range % 4) <= 1;
         let mut instant_dmg = 0.0;
 
+        // Firebender / Avatar burning on themselves can absorb & weaponize the fire on their body!
+        if self.benders[caster].burn_timer > 0.05
+            && ((elem == Element::Fire && matches!(mode, 1 | 2 | 3 | 5)) || (elem == Element::Avatar && mode == 1))
+        {
+            self.benders[caster].burn_timer = 0.0;
+            self.benders[caster].chi = (self.benders[caster].chi + 8.0).min(100.0);
+            self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 20.0, dir * 680.0, 3, 9.0, 2.0);
+            if self.visual_fx {
+                self.floating_texts.push(FloatingText {
+                    pos: pos + Vec2::new(0.0, -40.0),
+                    text: "ABSORB!".to_string(),
+                    color: [255, 178, 56],
+                    life: 0.75,
+                });
+            }
+        }
+
         match (elem, mode) {
             // === WINTER (WATER — SPH Fluid + Low-Cost Cursor Magnetism + Water Jet) ===
             // 1: Throw water wave (> > > O)
@@ -1361,7 +1569,7 @@ impl Arena {
                 if water_count < 18 && self.spend_chi(caster, 0.8) {
                     self.spawn_particle_cluster(caster, ParticleKind::Water, cursor, Vec2::ZERO, 4, 8.5, 9.5);
                 }
-                self.magnetize_particles(caster, &[ParticleKind::Water], cursor, 300.0 * power.clamp(0.8, 1.35), 24.0 * power, false);
+                self.magnetize_particles(caster, &[ParticleKind::Water, ParticleKind::Ice], cursor, 310.0 * power.clamp(0.8, 1.35), 26.0 * power, false);
             }
             // 3: Flash-Freeze fluid water near cursor into solid Ice shards
             (Element::Water, 3) => {
@@ -1521,32 +1729,55 @@ impl Arena {
                 }
                 self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 23.0 * power, false);
             }
-            // 3: Shatter Earth into persistent solid Rock Shards! (near = orbiting Rock Shield, far = shotgun barrage!)
+            // 3: Shatter Earth into persistent Rock Shards! (ONLY from shattering an EarthBlock, pulling existing shards, or carving real soil!)
             (Element::Earth, 3) => {
                 if !self.spend_chi(caster, 4.0) { return 0.0; }
-                if let Some(bi) = self.blocks.iter().position(|b| (b.pos - cursor).len() < 160.0) {
+                if let Some(bi) = self.blocks.iter().position(|b| !b.is_ice && (b.pos - cursor).len() < 180.0) {
                     let b = self.blocks.remove(bi);
                     self.spawn_vfx_burst(b.pos, [138, 102, 72], 8, 180.0);
                     if is_near {
                         self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 6, 12, 8.0, 2.4);
+                        if power > 1.3 { self.benders[caster].crystal_armor = 2.6; }
                     } else {
-                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, b.pos, dir * 670.0, 7, 8.0, 9999.0);
-                    }
-                } else if is_near {
-                    self.benders[caster].cursor_dir = CursorDir::Pull;
-                    self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 12, 8.0, 2.4);
-                    if power > 1.3 {
-                        // Crystal / Metal Armor (-35% dmg, -40% knockback for 2.6s!)
-                        self.benders[caster].crystal_armor = 2.6;
+                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, b.pos, dir * 670.0, 8, 8.0, 9999.0);
                     }
                     self.push_sfx(SfxEvent::Earth);
+                } else if is_near {
+                    self.benders[caster].cursor_dir = CursorDir::Pull;
+                    // Pull existing nearby EarthShards into orbiting shield (or carve real soil if standing over dirt!)
+                    let mut pulled = 0usize;
+                    for p in &mut self.particles {
+                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - pos).len() < 260.0 && pulled < 6 {
+                            p.owner = caster;
+                            p.shield_orbit = 2.4;
+                            p.orbit_angle = pulled as f32 * 1.05;
+                            pulled += 1;
+                        }
+                    }
+                    if pulled == 0 && pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT {
+                        let carve_x = self.safe_carve_x(pos.x, pos.x + self.benders[caster].facing * 42.0, self.benders[caster].facing);
+                        let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                        if self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                            self.terrain_depth[col] = (self.terrain_depth[col] + 20.0).min(MAX_DIG_DEPTH);
+                            self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 12, 8.0, 2.4);
+                        }
+                    }
+                    if power > 1.3 { self.benders[caster].crystal_armor = 2.6; }
+                    self.push_sfx(SfxEvent::Earth);
                 } else {
+                    // Far shatter: MUST carve real excavatable soil (never spawns shards from bedrock or mid-air!)
                     self.benders[caster].cursor_dir = CursorDir::Push;
                     let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
                     let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
-                    self.terrain_depth[col] = (self.terrain_depth[col] + 16.0).min(MAX_DIG_DEPTH);
-                    let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
-                    self.spawn_particle_cluster(caster, ParticleKind::EarthShard, origin, dir * 690.0 + Vec2::new(0.0, -75.0), 6, 8.0, 9999.0);
+                    if self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                        self.terrain_depth[col] = (self.terrain_depth[col] + 20.0).min(MAX_DIG_DEPTH);
+                        let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
+                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, origin, dir * 680.0 + Vec2::new(0.0, -75.0), 6, 8.0, 9999.0);
+                        self.push_sfx(SfxEvent::Earth);
+                    } else {
+                        // Already at bedrock -> launch any existing shards instead
+                        self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, 260.0, 680.0);
+                    }
                 }
             }
             // 4: Seismic Ripple (Precise) | Rock Trap Cage (Overdrive+Far) | Massive Earth Pillar
@@ -1601,12 +1832,27 @@ impl Arena {
                     self.wind.add_impulse(cursor, dir * 320.0, 170.0);
                 }
                 let spd = 710.0 * power.clamp(0.85, 1.25);
-                for k in 0..2 {
-                    let o = pos + dir * (26.0 + k as f32 * 14.0);
-                    self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, o, dir * spd + Vec2::new(0.0, -30.0), 7.8, 9999.0));
+                // Rock Stream: launches EXISTING shards, OR chips shards off a nearby EarthBlock / excavatable soil (no free air-spawning!)
+                let existing_near = self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 260.0);
+                if existing_near > 0 {
+                    self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, 260.0, spd);
+                } else if let Some(bi) = self.blocks.iter().position(|b| !b.is_ice && (b.pos - pos).len() < 240.0) {
+                    let bpos = self.blocks[bi].pos;
+                    self.blocks[bi].hp -= 12.0;
+                    for k in 0..2 {
+                        self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, bpos + dir * (k as f32 * 10.0), dir * spd, 7.8, 9999.0));
+                    }
+                    self.trim_particles();
+                } else if pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT {
+                    let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
+                    let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                    if self.terrain_depth[col] < MAX_DIG_DEPTH - 8.0 {
+                        self.terrain_depth[col] = (self.terrain_depth[col] + 10.0).min(MAX_DIG_DEPTH);
+                        let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 14.0);
+                        self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, origin, dir * spd + Vec2::new(0.0, -45.0), 7.8, 9999.0));
+                        self.trim_particles();
+                    }
                 }
-                self.trim_particles();
-                self.push_particles(caster, &[ParticleKind::EarthShard], pos + dir * 24.0, dir, 145.0, spd);
             }
 
             // === FENIX (FIRE — Buffed Flamethrower + Flame Ring + Blue Fire Jet Flight + Combustion!) ===
@@ -2000,10 +2246,24 @@ impl Arena {
                 } else if is_near {
                     if !self.spend_chi(caster, 3.8) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Pull;
-                    self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 10, 8.0, 2.0);
-                    if power > 1.3 {
-                        self.benders[caster].crystal_armor = 2.6;
+                    let mut pulled = 0usize;
+                    for p in &mut self.particles {
+                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - pos).len() < 240.0 && pulled < 4 {
+                            p.owner = caster;
+                            p.shield_orbit = 2.0;
+                            p.orbit_angle = pulled as f32 * 1.5;
+                            pulled += 1;
+                        }
                     }
+                    if pulled == 0 && pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT {
+                        let carve_x = self.safe_carve_x(pos.x, pos.x + self.benders[caster].facing * 42.0, self.benders[caster].facing);
+                        let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                        if self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                            self.terrain_depth[col] = (self.terrain_depth[col] + 18.0).min(MAX_DIG_DEPTH);
+                            self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 10, 8.0, 2.0);
+                        }
+                    }
+                    if power > 1.3 { self.benders[caster].crystal_armor = 2.6; }
                     self.push_sfx(SfxEvent::Earth);
                 } else if power > 1.3 {
                     if !self.spend_chi(caster, 7.5) { return 0.0; }
@@ -2917,8 +3177,8 @@ impl Arena {
                 if dx.abs() < bound && dy.abs() < bound {
                     match p_kind {
                         ParticleKind::Fire | ParticleKind::BlueFire => {
-                            blk.heat += if p_kind == ParticleKind::BlueFire { 0.15 } else { 0.085 };
-                            blk.hp -= if p_kind == ParticleKind::BlueFire { 6.0 } else { 3.5 };
+                            blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
+                            blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
                             if blk.heat >= 1.0 || blk.hp <= 0.0 {
                                 if p_owner < 2 { rewards[p_owner] += 0.15; }
                             }
@@ -3179,19 +3439,43 @@ impl Arena {
                     continue;
                 }
 
-                // 2. Fire + Water -> Steam, Fire + Ice -> Melt
+                // 2. REAL Air <-> Fire & Air <-> Water physical clashes!
                 let is_fire_i = matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire);
                 let is_fire_j = matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire);
                 let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice);
                 let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice);
 
+                if (ki == ParticleKind::AirWave && is_fire_j) || (kj == ParticleKind::AirWave && is_fire_i) {
+                    let (a_idx, f_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
+                    let a_vel = self.particles[a_idx].vel;
+                    let a_owner = self.particles[a_idx].owner;
+                    if self.particles[f_idx].kind == ParticleKind::BlueFire {
+                        // Blue Fire is super resilient — cuts right through AirWave!
+                        alive[a_idx] = false;
+                        self.particles[f_idx].vel = self.particles[f_idx].vel * 0.82 + a_vel * 0.15;
+                    } else {
+                        // Air blasts & scatters Orange Fire (and snuffs it out if fast!)
+                        self.particles[f_idx].vel = a_vel * 1.15;
+                        self.particles[f_idx].owner = a_owner;
+                        self.particles[a_idx].vel = a_vel * 0.75;
+                        if a_vel.len() > 300.0 {
+                            alive[f_idx] = false;
+                        }
+                    }
+                    continue;
+                }
+
+                if (ki == ParticleKind::AirWave && is_wet_j) || (kj == ParticleKind::AirWave && is_wet_i) {
+                    let (a_idx, w_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
+                    let a_vel = self.particles[a_idx].vel;
+                    self.particles[w_idx].vel += a_vel * 0.65;
+                    self.particles[a_idx].vel = a_vel * 0.65;
+                    continue;
+                }
+
+                // 3. Fire + Water -> Steam (BlueFire is 3x more resilient & vaporizes multiple Water droplets!)
                 if (is_fire_i && is_wet_j) || (is_fire_j && is_wet_i) {
                     let (f_idx, w_idx) = if is_fire_i { (i, j) } else { (j, i) };
-                    self.particles[f_idx].kind = ParticleKind::Steam;
-                    self.particles[f_idx].temp = 120.0;
-                    self.particles[f_idx].vel = Vec2::new(0.0, -75.0);
-                    self.particles[f_idx].ttl = 0.7;
-                    self.particles[f_idx].shield_orbit = 0.0;
                     if self.particles[w_idx].kind == ParticleKind::Ice {
                         self.particles[w_idx].kind = ParticleKind::Water;
                         self.particles[w_idx].temp = 25.0;
@@ -3202,6 +3486,21 @@ impl Arena {
                         self.particles[w_idx].vel = Vec2::new(0.0, -65.0);
                         self.particles[w_idx].ttl = 0.7;
                         self.particles[w_idx].shield_orbit = 0.0;
+                    }
+                    if self.particles[f_idx].kind == ParticleKind::BlueFire {
+                        // BlueFire cools by 240°C per droplet and survives to vaporize up to 3 droplets!
+                        self.particles[f_idx].temp -= 240.0;
+                        if self.particles[f_idx].temp < 250.0 {
+                            self.particles[f_idx].kind = ParticleKind::Steam;
+                            self.particles[f_idx].ttl = 0.7;
+                            self.particles[f_idx].shield_orbit = 0.0;
+                        }
+                    } else {
+                        self.particles[f_idx].kind = ParticleKind::Steam;
+                        self.particles[f_idx].temp = 120.0;
+                        self.particles[f_idx].vel = Vec2::new(0.0, -75.0);
+                        self.particles[f_idx].ttl = 0.7;
+                        self.particles[f_idx].shield_orbit = 0.0;
                     }
                     break;
                 }
@@ -3447,42 +3746,43 @@ impl Arena {
             self.benders[i].riding_element = false;
             self.benders[i].on_ice = false;
 
-            // 1. TRUE FLUID WATER BUOYANCY & LIFTING (Cannot jump off water! Must lift water to rise!)
+            // 1. TRUE FLUID WATER & ICE FLIGHT SUPPORT (Cannot jump off liquid water, CAN surf & fly by lifting Water/Ice!)
             let bx = self.benders[i].pos.x;
             let foot = self.benders[i].foot_y();
+            let is_water_master = matches!(self.benders[i].element, Element::Water | Element::Avatar);
             let mut support_n = 0;
             let mut avg_vy = 0.0f32;
             let mut avg_vx = 0.0f32;
             for p in &self.particles {
-                if p.kind == ParticleKind::Water
+                if matches!(p.kind, ParticleKind::Water | ParticleKind::Ice)
                     && p.shield_orbit <= 0.0
-                    && (p.pos.x - bx).abs() < 42.0
-                    && p.pos.y >= foot - 16.0
-                    && p.pos.y <= foot + 36.0
+                    && (p.pos.x - bx).abs() < 52.0
+                    && p.pos.y >= foot - 24.0
+                    && p.pos.y <= foot + 48.0
                 {
                     support_n += 1;
                     avg_vx += p.vel.x;
                     avg_vy += p.vel.y;
                 }
             }
-            if support_n >= 4 {
+            let min_support = if is_water_master { 2 } else { 4 };
+            if support_n >= min_support {
                 let n = support_n as f32;
                 let w_vx = avg_vx / n;
                 let w_vy = avg_vy / n;
-                // Archimedes buoyancy counters gravity & damps sinking into liquid
-                let buoy_strength = (n / 6.0).clamp(0.65, 1.08);
+                let buoy_strength = (n / 4.0).clamp(0.85, 1.15);
                 self.benders[i].vel.y -= GRAVITY * buoy_strength * DT;
-                if self.benders[i].vel.y > 15.0 {
-                    self.benders[i].vel.y *= 0.86;
+                if self.benders[i].vel.y > 10.0 {
+                    self.benders[i].vel.y *= 0.80;
                 }
-                // If the water itself is magnetized/lifted upward, it physically carries the bender up!
-                if w_vy < -15.0 {
-                    let lift_target = w_vy.clamp(-340.0, 0.0);
-                    self.benders[i].vel.y += (lift_target - self.benders[i].vel.y) * (8.5 * DT).min(1.0);
+                // Lifting/magnetizing Water or Ice physically carries & flies the bender upward and laterally!
+                if w_vy < -5.0 {
+                    let lift_target = w_vy.clamp(-420.0, 0.0);
+                    self.benders[i].vel.y += (lift_target - self.benders[i].vel.y) * (11.0 * DT).min(1.0);
                 }
-                self.benders[i].vel.x += (w_vx - self.benders[i].vel.x) * (4.0 * DT);
+                self.benders[i].vel.x += (w_vx - self.benders[i].vel.x) * (5.5 * DT);
                 self.benders[i].riding_element = true;
-                // Explicitly DO NOT set `on_ground = true` so benders cannot bunny-hop off water!
+                // Explicitly DO NOT set `on_ground = true` so benders cannot bunny-hop off liquid water!
             }
 
             // 2. FULL Solid EarthBlock collision for BOTH benders (including Earth bender's own blocks!)
