@@ -130,3 +130,54 @@ Additional end-to-end CLI baselines (`/usr/bin/time -v`):
 | `train --device cpu --steps 32768` | 3.38 s (14,603/s) | — | **2.77 s** (`17,775/s`) | **1.22×** |
 
 - All 32 tests in `tests/simulation_tests.rs` pass under `RUSTFLAGS="-C target-cpu=native -D warnings"` along with `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets`.
+
+---
+
+## Stage 3: Neural Network, RL Engine & PPO/BC Training Pipeline
+
+### 1. Controlled Head-to-Head GEMM & Activation Experiments (Hardware-Verified)
+Before finalizing Stage 3, we benchmarked activation kernels and GEMM backends head-to-head in Criterion across actual layer shapes `(512×192×192, 128×192×192, 512×100×192, 192×512×192)` on i7-1165G7 (AVX2 + AVX-512F):
+
+- **`tanh_192` Kernel Comparison:**
+  - Scalar `libm::tanhf`: **1,167.7 ns**
+  - `wide::f32x8::tanh`: **271.1 ns** (`4.3×`)
+  - **`(7,6)` Padé `f32x8` (chosen, smooth clamp `[-4.97, 4.97]`):** **83.7 ns** (**14.0×** vs scalar, max error `9.64e-5`)
+- **Minibatch GEMM Backend Comparison:**
+  - Custom `wide::f32x8` 4×4 kernel: `35.2–50.3 GFLOP/s` (`557.9 µs` / `512×100×192`, `750.6 µs` / `192×512×192`) — rejected for minibatch GEMM
+  - `matrixmultiply::sgemm` (`0.3.11`): `85.9–97.6 GFLOP/s` (`397.9 µs` / `512×192×192`, `104.5 µs` / `128×192×192`) — strong runner-up
+  - **`faer::linalg::matmul` (`0.24.4`, `Par::Seq`, chosen):** **`96.3–108.0 GFLOP/s`** across every shape (`356.8 µs` / `512×192×192`, `98.0 µs` / `128×192×192`, `182.1 µs` / `512×100×192`, `391.6 µs` / `192×512×192`)
+- **CPU vs Integrated GPU (`Intel Iris Xe GT2`) Empirical Verdict:**
+  - Optimized Vulkan iGPU `rl_update/ppo_gpu_2048x4` runs in `355.48 ms` (shared DRAM bottleneck + kernel barrier constraints on non-uniform tails) vs AVX2/AVX-512 multi-core CPU in **`2.77 ms`** (**128× faster on CPU**). Therefore `ComputeDevice::Auto` now prefers multi-core AVX2/AVX-512 CPU over `DeviceType::IntegratedGpu` while reserving auto-GPU for `DiscreteGpu` and keeping `--device gpu` explicitly operational.
+
+### 2. Optimizations Implemented
+- **AVX2/FMA Inference & Optimizer (`src/rl/nn.rs`):**
+  - Rewrote `LinearLayer::forward` with 4-row × 8-lane `wide::f32x8` FMA blocking and `LinearLayer::forward_batch_4` with 2-row × 4-sample `f32x8` weight reuse.
+  - Applied `(7,6)` Padé `f32x8` `tanh` across hidden layers and vectorized `update_memory` (`2 × f32x8`), gradient L2 norm, and `apply_adam`.
+  - Replaced `apply_muon_2d` per-step heap allocations (`gram`, `x_next`) and scalar $O(N^3)$ loops with thread-local `MUON_SCRATCH` + `faer::linalg::matmul::matmul`.
+  - Kept `LinearLayer` / `ActorCriticNet` / `SavedBrain` serde JSON schema 100% unchanged for model/Colab compatibility.
+- **Batched Minibatch `faer` GEMM in PPO & Sensei BC (`src/rl/ppo.rs`):**
+  - Replaced sample-by-sample `forward`/`backward` loops in `ppo_update` and `bc_supervised_update` with contiguous `[M × K] × [K × N]` `faer` matrix multiplications using a zero-alloc thread-local `PpoWorkspace` and `f32x8` bias/tanh-derivative kernels.
+- **Vulkan Shader & Host Scratch Optimization (`src/rl/gpu.rs`, `src/rl/trainer.rs`):**
+  - Added 4-sample loop unrolling in WGSL `reduce_gradients`, reused host staging buffers via `GPU_HOST_SCRATCH`, and exposed `is_integrated` on `GpuPpoEngine` for smart `ComputeDevice::Auto` routing.
+
+### 3. Measured Stage 3 Results & Smoke Training Verification
+
+| Metric | Stage 0 Baseline | Stage 3 Optimized | Speedup vs Baseline |
+|---|---:|---:|---:|
+| `rl_inference/single_forward` (Criterion) | 44.02 µs | **4.39 µs** (`227.9k/s`) | **10.03×** |
+| `rl_inference/single_sample_action_mem` (Criterion) | 37.52 µs | **5.79 µs** (`172.8k/s`) | **6.48×** |
+| `rl_inference/batch4_forward` (Criterion) | 111.18 µs | **12.61 µs** (`317.2k/s`) | **8.82×** |
+| `rl_inference/batch4_sample_action_mem` (Criterion) | 138.10 µs | **16.59 µs** (`241.1k/s`) | **8.32×** |
+| `rl_update/ppo_cpu_2048x4` (Criterion) | 25.38 ms | **2.77 ms** (`2.95M trans/s`) | **9.15×** |
+| `rl_update/sensei_bc_1024x4` (Criterion) | 245.20 ms | **19.84 ms** (`206.5k trans/s`) | **12.36×** |
+| `rl_ppo_update/cpu_2048x4` (CLI `perf`) | 24.59 ms (`333k/s`) | **3.26 ms** (`2.51M trans/s`) | **7.54×** |
+| `rl_sensei_bc/1024x5x4ep` (CLI `perf`) | 1,512.36 ms (`13.5k/s`) | **260.29 ms** (`78.7k trans/s`) | **5.81×** |
+| `e2e_train/cpu_16x1024` (CLI `perf`) | 1,145.58 ms (`14.3k/s`) | **274.03 ms** (`59.7k steps/s`) | **4.18×** |
+| `train --device auto` (CLI wall) | 7,574 steps/s | **61,741 steps/s** (81.9k in 1.37s) | **8.15×** |
+| `pretrain --samples 4096 --epochs 10 --level 3` | 9.25 s | **1.42 s** (Loss 1.56, Acc 91.9%) | **6.51×** |
+| `tournament --load models/` | 1.71 s | **0.75 s** | **2.28×** |
+| `benchmark --load models/ --games 4` | 1.58 s | **0.67 s** | **2.36×** |
+
+- **Smoke Train Check (`train --device auto --steps 65536 --envs 16 --horizon 1024 --minibatch 512 --fresh`):**
+  - Completed `+81,859` env steps cleanly in `1.37s` (`61,741 steps/s`, `85.0 MB` peak RSS) with finite, healthy metrics (`Loss(P/V): -0.0149/0.7747 | Ent: 16.663 | KL: 0.0049`), Elo differentiation (`Winter 1051`, `Avian 1006`, `Everest 1001`, `Fenix 977`, `Aaizen 965`), and zero NaNs.
+- Verified `cargo test --release` (32/32 passed), `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets` under `RUSTFLAGS="-C target-cpu=native -D warnings"` (0 warnings).

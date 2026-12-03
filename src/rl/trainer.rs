@@ -171,11 +171,18 @@ impl BrainPool {
         let (gpu, device_label) = match device {
             ComputeDevice::Cpu => (None, "CPU (Rayon multi-core)".to_string()),
             ComputeDevice::Auto => match GpuPpoEngine::try_new(ppo_cfg.minibatch_size) {
-                Ok(engine) => {
+                Ok(engine) if !engine.is_integrated => {
                     let lbl = format!("GPU: {} ({})", engine.adapter_name, engine.backend_name);
                     (Some(engine), lbl)
                 }
-                Err(_) => (None, "CPU (Rayon multi-core — no hardware GPU found)".to_string()),
+                Ok(engine) => {
+                    let lbl = format!(
+                        "CPU (Rayon + AVX2/AVX-512 GEMM — faster than iGPU {})",
+                        engine.adapter_name
+                    );
+                    (None, lbl)
+                }
+                Err(_) => (None, "CPU (Rayon + AVX2/AVX-512 GEMM)".to_string()),
             },
             ComputeDevice::Gpu => {
                 let engine = GpuPpoEngine::try_new(ppo_cfg.minibatch_size)?;

@@ -7,6 +7,31 @@ use crate::rl::nn::{ActorCriticNet, AdamState, NetGrads, HIDDEN_1, HIDDEN_2, TOT
 use crate::rl::ppo::{PpoConfig, Transition};
 use crate::sim::NET_IN;
 use bytemuck::{Pod, Zeroable};
+use std::cell::RefCell;
+
+struct GpuHostScratch {
+    weights: Vec<f32>,
+    m: Vec<f32>,
+    v: Vec<f32>,
+    obs: Vec<f32>,
+    metas: Vec<GpuSampleMeta>,
+}
+
+impl GpuHostScratch {
+    const fn new() -> Self {
+        Self {
+            weights: Vec::new(),
+            m: Vec::new(),
+            v: Vec::new(),
+            obs: Vec::new(),
+            metas: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static GPU_HOST_SCRATCH: RefCell<GpuHostScratch> = const { RefCell::new(GpuHostScratch::new()) };
+}
 
 /// Packed uniform parameters uploaded to WGSL compute shaders.
 #[repr(C)]
@@ -312,7 +337,7 @@ fn forward_and_backprop(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Pass 2: Parallel Gradient Reduction across the entire minibatch (1 thread per parameter, FMA unrolled)
+// Pass 2: Parallel Gradient Reduction across the entire minibatch (4x sample-unrolled for ILP)
 @compute @workgroup_size(64)
 fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
@@ -320,56 +345,102 @@ fn reduce_gradients(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var acc: f32 = 0.0;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
     let B = params.batch_size;
+    let B4 = (B / 4u) * 4u;
 
     if (p < B1_OFF) {
         let o = p / 100u;
         let i = p % 100u;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = fma(dh1_buf[s * 192u + o], obs_buf[s * 100u + i], acc);
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = fma(dh1_buf[s * 192u + o], obs_buf[s * 100u + i], acc0);
+            acc1 = fma(dh1_buf[(s + 1u) * 192u + o], obs_buf[(s + 1u) * 100u + i], acc1);
+            acc2 = fma(dh1_buf[(s + 2u) * 192u + o], obs_buf[(s + 2u) * 100u + i], acc2);
+            acc3 = fma(dh1_buf[(s + 3u) * 192u + o], obs_buf[(s + 3u) * 100u + i], acc3);
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = fma(dh1_buf[s * 192u + o], obs_buf[s * 100u + i], acc0);
         }
     } else if (p < W2_OFF) {
         let o = p - B1_OFF;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh1_buf[s * 192u + o];
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = acc0 + dh1_buf[s * 192u + o];
+            acc1 = acc1 + dh1_buf[(s + 1u) * 192u + o];
+            acc2 = acc2 + dh1_buf[(s + 2u) * 192u + o];
+            acc3 = acc3 + dh1_buf[(s + 3u) * 192u + o];
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = acc0 + dh1_buf[s * 192u + o];
         }
     } else if (p < B2_OFF) {
         let local_p = p - W2_OFF;
         let o = local_p / 192u;
         let i = local_p % 192u;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = fma(dh2_buf[s * 192u + o], h1_buf[s * 192u + i], acc);
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = fma(dh2_buf[s * 192u + o], h1_buf[s * 192u + i], acc0);
+            acc1 = fma(dh2_buf[(s + 1u) * 192u + o], h1_buf[(s + 1u) * 192u + i], acc1);
+            acc2 = fma(dh2_buf[(s + 2u) * 192u + o], h1_buf[(s + 2u) * 192u + i], acc2);
+            acc3 = fma(dh2_buf[(s + 3u) * 192u + o], h1_buf[(s + 3u) * 192u + i], acc3);
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = fma(dh2_buf[s * 192u + o], h1_buf[s * 192u + i], acc0);
         }
     } else if (p < WA_OFF) {
         let o = p - B2_OFF;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dh2_buf[s * 192u + o];
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = acc0 + dh2_buf[s * 192u + o];
+            acc1 = acc1 + dh2_buf[(s + 1u) * 192u + o];
+            acc2 = acc2 + dh2_buf[(s + 2u) * 192u + o];
+            acc3 = acc3 + dh2_buf[(s + 3u) * 192u + o];
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = acc0 + dh2_buf[s * 192u + o];
         }
     } else if (p < BA_OFF) {
         let local_p = p - WA_OFF;
         let o = local_p / 192u;
         let i = local_p % 192u;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = fma(dlogits_buf[s * 60u + o], h2_buf[s * 192u + i], acc);
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = fma(dlogits_buf[s * 60u + o], h2_buf[s * 192u + i], acc0);
+            acc1 = fma(dlogits_buf[(s + 1u) * 60u + o], h2_buf[(s + 1u) * 192u + i], acc1);
+            acc2 = fma(dlogits_buf[(s + 2u) * 60u + o], h2_buf[(s + 2u) * 192u + i], acc2);
+            acc3 = fma(dlogits_buf[(s + 3u) * 60u + o], h2_buf[(s + 3u) * 192u + i], acc3);
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = fma(dlogits_buf[s * 60u + o], h2_buf[s * 192u + i], acc0);
         }
     } else if (p < WC_OFF) {
         let o = p - BA_OFF;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dlogits_buf[s * 60u + o];
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = acc0 + dlogits_buf[s * 60u + o];
+            acc1 = acc1 + dlogits_buf[(s + 1u) * 60u + o];
+            acc2 = acc2 + dlogits_buf[(s + 2u) * 60u + o];
+            acc3 = acc3 + dlogits_buf[(s + 3u) * 60u + o];
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = acc0 + dlogits_buf[s * 60u + o];
         }
     } else if (p < BC_OFF) {
         let i = p - WC_OFF;
-        for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = fma(dval_buf[s], h2_buf[s * 192u + i], acc);
+        for (var s: u32 = 0u; s < B4; s = s + 4u) {
+            acc0 = fma(dval_buf[s], h2_buf[s * 192u + i], acc0);
+            acc1 = fma(dval_buf[s + 1u], h2_buf[(s + 1u) * 192u + i], acc1);
+            acc2 = fma(dval_buf[s + 2u], h2_buf[(s + 2u) * 192u + i], acc2);
+            acc3 = fma(dval_buf[s + 3u], h2_buf[(s + 3u) * 192u + i], acc3);
+        }
+        for (var s: u32 = B4; s < B; s = s + 1u) {
+            acc0 = fma(dval_buf[s], h2_buf[s * 192u + i], acc0);
         }
     } else {
         for (var s: u32 = 0u; s < B; s = s + 1u) {
-            acc = acc + dval_buf[s];
+            acc0 = acc0 + dval_buf[s];
         }
     }
 
-    grads_out[p] = acc;
+    grads_out[p] = (acc0 + acc1) + (acc2 + acc3);
 }
 "#;
 
@@ -441,6 +512,7 @@ pub struct GpuPpoEngine {
     bgl: wgpu::BindGroupLayout,
     pub adapter_name: String,
     pub backend_name: String,
+    pub is_integrated: bool,
     max_batch: usize,
     // Reusable GPU buffers
     params_buf: wgpu::Buffer,
@@ -675,6 +747,7 @@ impl GpuPpoEngine {
             bgl,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            is_integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             max_batch,
             params_buf,
             obs_buf,
@@ -726,158 +799,165 @@ impl GpuPpoEngine {
         if minibatches.is_empty() {
             return (0.0, 0.0, 0.0, 0.0, 0);
         }
-        let weights_flat = pack_weights(net);
-        let (m_flat, v_flat) = pack_adam(adam);
-        self.queue.write_buffer(&self.weights_buf, 0, bytemuck::cast_slice(&weights_flat));
-        self.queue.write_buffer(&self.adam_m_buf, 0, bytemuck::cast_slice(&m_flat));
-        self.queue.write_buffer(&self.adam_v_buf, 0, bytemuck::cast_slice(&v_flat));
+        GPU_HOST_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let GpuHostScratch {
+                weights: weights_flat,
+                m: m_flat,
+                v: v_flat,
+                obs: obs_flat,
+                metas,
+            } = &mut *sc;
 
-        let mut last_b = 0usize;
-        let mut total_samples = 0usize;
-        let mut obs_flat = Vec::with_capacity(self.max_batch * NET_IN);
-        let mut metas = Vec::with_capacity(self.max_batch);
+            pack_weights_into(net, weights_flat);
+            pack_adam_into(adam, m_flat, v_flat);
+            self.queue.write_buffer(&self.weights_buf, 0, bytemuck::cast_slice(weights_flat));
+            self.queue.write_buffer(&self.adam_m_buf, 0, bytemuck::cast_slice(m_flat));
+            self.queue.write_buffer(&self.adam_v_buf, 0, bytemuck::cast_slice(v_flat));
 
-        for chunk in minibatches {
-            let b = chunk.len().min(self.max_batch);
-            if b == 0 { continue; }
-            last_b = b;
-            total_samples += b;
-            obs_flat.clear();
-            metas.clear();
-            for &idx in &chunk[..b] {
-                let tr = &transitions[idx];
-                obs_flat.extend_from_slice(&tr.obs);
-                metas.push(GpuSampleMeta {
-                    act_move: tr.action.move_dir as u32,
-                    act_jump: tr.action.jump as u32,
-                    act_angle: tr.action.cursor_angle as u32,
-                    act_range: tr.action.cursor_range as u32,
-                    act_power: tr.action.cursor_power as u32,
-                    act_mode: tr.action.bend_mode as u32,
-                    act_left_angle: tr.action.left_angle as u32,
-                    act_left_range: tr.action.left_range as u32,
-                    act_left_power: tr.action.left_power as u32,
-                    act_left_mode: tr.action.left_mode as u32,
+            let mut last_b = 0usize;
+            let mut total_samples = 0usize;
 
-                    act_shape: tr.action.shape_mode as u32,
+            for chunk in minibatches {
+                let b = chunk.len().min(self.max_batch);
+                if b == 0 { continue; }
+                last_b = b;
+                total_samples += b;
+                obs_flat.clear();
+                metas.clear();
+                for &idx in &chunk[..b] {
+                    let tr = &transitions[idx];
+                    obs_flat.extend_from_slice(&tr.obs);
+                    metas.push(GpuSampleMeta {
+                        act_move: tr.action.move_dir as u32,
+                        act_jump: tr.action.jump as u32,
+                        act_angle: tr.action.cursor_angle as u32,
+                        act_range: tr.action.cursor_range as u32,
+                        act_power: tr.action.cursor_power as u32,
+                        act_mode: tr.action.bend_mode as u32,
+                        act_left_angle: tr.action.left_angle as u32,
+                        act_left_range: tr.action.left_range as u32,
+                        act_left_power: tr.action.left_power as u32,
+                        act_left_mode: tr.action.left_mode as u32,
+                        act_shape: tr.action.shape_mode as u32,
+                        _pad_shape: 0,
+                        old_log_prob: tr.old_log_prob,
+                        advantage: tr.advantage,
+                        ret_target: tr.ret_target,
+                        old_value: tr.value,
+                    });
+                }
+                adam.step += 1;
+                let t = adam.step as f32;
+                let beta1 = 0.9f32;
+                let beta2 = 0.999f32;
+                let params = PpoParams {
+                    batch_size: b as u32,
+                    obs_dim: NET_IN as u32,
+                    h1_dim: HIDDEN_1 as u32,
+                    h2_dim: HIDDEN_2 as u32,
+                    logits_dim: TOTAL_LOGITS as u32,
+                    _pad0: 0, _pad1: 0, _pad2: 0,
+                    clip_eps: cfg.clip_eps,
+                    vf_coef: cfg.vf_coef,
+                    ent_coef,
+                    inv_batch: 1.0 / b as f32,
+                };
+                let ap = AdamParams {
+                    total_params: TOTAL_PARAMS as u32,
+                    _pad0: 0, _pad1: 0, _pad2: 0,
+                    lr,
+                    beta1,
+                    beta2,
+                    eps: 1e-5,
+                    bc1: 1.0 - beta1.powf(t),
+                    bc2: 1.0 - beta2.powf(t),
+                    weight_decay: 1e-4,
+                    grad_clip: cfg.max_grad_norm.max(0.5),
+                };
+                self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+                self.queue.write_buffer(&self.adam_params_buf, 0, bytemuck::bytes_of(&ap));
+                self.queue.write_buffer(&self.obs_buf, 0, bytemuck::cast_slice(obs_flat));
+                self.queue.write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(metas));
 
-                    _pad_shape: 0,
-                    old_log_prob: tr.old_log_prob,
-                    advantage: tr.advantage,
-                    ret_target: tr.ret_target,
-                    old_value: tr.value,
+                let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("GPU-Resident PPO Step"),
                 });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("GPU-Resident PPO+Adam Pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_bind_group(0, &self.bind_group, &[]);
+                    cpass.set_pipeline(&self.fwd_pipeline);
+                    cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
+                    cpass.set_pipeline(&self.red_pipeline);
+                    cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+                    cpass.set_bind_group(0, &self.adam_bind_group, &[]);
+                    cpass.set_pipeline(&self.adam_pipeline);
+                    cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+                }
+                self.queue.submit(Some(encoder.finish()));
             }
-            adam.step += 1;
-            let t = adam.step as f32;
-            let beta1 = 0.9f32;
-            let beta2 = 0.999f32;
-            let params = PpoParams {
-                batch_size: b as u32,
-                obs_dim: NET_IN as u32,
-                h1_dim: HIDDEN_1 as u32,
-                h2_dim: HIDDEN_2 as u32,
-                logits_dim: TOTAL_LOGITS as u32,
-                _pad0: 0, _pad1: 0, _pad2: 0,
-                clip_eps: cfg.clip_eps,
-                vf_coef: cfg.vf_coef,
-                ent_coef,
-                inv_batch: 1.0 / b as f32,
-            };
-            let ap = AdamParams {
-                total_params: TOTAL_PARAMS as u32,
-                _pad0: 0, _pad1: 0, _pad2: 0,
-                lr,
-                beta1,
-                beta2,
-                eps: 1e-5,
-                bc1: 1.0 - beta1.powf(t),
-                bc2: 1.0 - beta2.powf(t),
-                weight_decay: 1e-4,
-                grad_clip: cfg.max_grad_norm.max(0.5),
-            };
-            self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-            self.queue.write_buffer(&self.adam_params_buf, 0, bytemuck::bytes_of(&ap));
-            self.queue.write_buffer(&self.obs_buf, 0, bytemuck::cast_slice(&obs_flat));
-            self.queue.write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(&metas));
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("GPU-Resident PPO Step"),
+            // ONE single readback at the end of ALL PPO epochs!
+            let p_bytes = (TOTAL_PARAMS * 4) as u64;
+            let m_bytes = (last_b.max(1) * 4 * 4) as u64;
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("GPU-Resident Readback"),
             });
+            enc.copy_buffer_to_buffer(&self.weights_buf, 0, &self.weights_staging, 0, p_bytes);
+            enc.copy_buffer_to_buffer(&self.adam_m_buf, 0, &self.adam_m_staging, 0, p_bytes);
+            enc.copy_buffer_to_buffer(&self.adam_v_buf, 0, &self.adam_v_staging, 0, p_bytes);
+            enc.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, m_bytes);
+            self.queue.submit(Some(enc.finish()));
+
+            let ws = self.weights_staging.slice(0..p_bytes);
+            let ms = self.adam_m_staging.slice(0..p_bytes);
+            let vs = self.adam_v_staging.slice(0..p_bytes);
+            let mets = self.metrics_staging.slice(0..m_bytes);
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let (tx3, rx3) = std::sync::mpsc::channel();
+            let (tx4, rx4) = std::sync::mpsc::channel();
+            ws.map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
+            ms.map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
+            vs.map_async(wgpu::MapMode::Read, move |r| { let _ = tx3.send(r); });
+            mets.map_async(wgpu::MapMode::Read, move |r| { let _ = tx4.send(r); });
+            self.device.poll(wgpu::Maintain::Wait);
+            let _ = rx1.recv();
+            let _ = rx2.recv();
+            let _ = rx3.recv();
+            let _ = rx4.recv();
+
             {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("GPU-Resident PPO+Adam Pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_bind_group(0, &self.bind_group, &[]);
-                cpass.set_pipeline(&self.fwd_pipeline);
-                cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
-                cpass.set_pipeline(&self.red_pipeline);
-                cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
-                cpass.set_bind_group(0, &self.adam_bind_group, &[]);
-                cpass.set_pipeline(&self.adam_pipeline);
-                cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+                let wv = ws.get_mapped_range();
+                unpack_weights(bytemuck::cast_slice(&wv), net);
             }
-            self.queue.submit(Some(encoder.finish()));
-        }
-
-        // ONE single readback at the end of ALL PPO epochs!
-        let p_bytes = (TOTAL_PARAMS * 4) as u64;
-        let m_bytes = (last_b.max(1) * 4 * 4) as u64;
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("GPU-Resident Readback"),
-        });
-        enc.copy_buffer_to_buffer(&self.weights_buf, 0, &self.weights_staging, 0, p_bytes);
-        enc.copy_buffer_to_buffer(&self.adam_m_buf, 0, &self.adam_m_staging, 0, p_bytes);
-        enc.copy_buffer_to_buffer(&self.adam_v_buf, 0, &self.adam_v_staging, 0, p_bytes);
-        enc.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, m_bytes);
-        self.queue.submit(Some(enc.finish()));
-
-        let ws = self.weights_staging.slice(0..p_bytes);
-        let ms = self.adam_m_staging.slice(0..p_bytes);
-        let vs = self.adam_v_staging.slice(0..p_bytes);
-        let mets = self.metrics_staging.slice(0..m_bytes);
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        let (tx3, rx3) = std::sync::mpsc::channel();
-        let (tx4, rx4) = std::sync::mpsc::channel();
-        ws.map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
-        ms.map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
-        vs.map_async(wgpu::MapMode::Read, move |r| { let _ = tx3.send(r); });
-        mets.map_async(wgpu::MapMode::Read, move |r| { let _ = tx4.send(r); });
-        self.device.poll(wgpu::Maintain::Wait);
-        let _ = rx1.recv();
-        let _ = rx2.recv();
-        let _ = rx3.recv();
-        let _ = rx4.recv();
-
-        {
-            let wv = ws.get_mapped_range();
-            unpack_weights(bytemuck::cast_slice(&wv), net);
-        }
-        self.weights_staging.unmap();
-        {
-            let mv = ms.get_mapped_range();
-            let vv = vs.get_mapped_range();
-            unpack_adam(bytemuck::cast_slice(&mv), bytemuck::cast_slice(&vv), adam);
-        }
-        self.adam_m_staging.unmap();
-        self.adam_v_staging.unmap();
-
-        let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        {
-            let met_v = mets.get_mapped_range();
-            let mf: &[f32] = bytemuck::cast_slice(&met_v);
-            for s in 0..last_b {
-                sum_pg += mf[s * 4];
-                sum_vf += mf[s * 4 + 1];
-                sum_ent += mf[s * 4 + 2];
-                sum_kl += mf[s * 4 + 3];
+            self.weights_staging.unmap();
+            {
+                let mv = ms.get_mapped_range();
+                let vv = vs.get_mapped_range();
+                unpack_adam(bytemuck::cast_slice(&mv), bytemuck::cast_slice(&vv), adam);
             }
-        }
-        self.metrics_staging.unmap();
-        let _ = total_samples;
-        (sum_pg, sum_vf, sum_ent, sum_kl, last_b.max(1))
+            self.adam_m_staging.unmap();
+            self.adam_v_staging.unmap();
+
+            let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            {
+                let met_v = mets.get_mapped_range();
+                let mf: &[f32] = bytemuck::cast_slice(&met_v);
+                for s in 0..last_b {
+                    sum_pg += mf[s * 4];
+                    sum_vf += mf[s * 4 + 1];
+                    sum_ent += mf[s * 4 + 2];
+                    sum_kl += mf[s * 4 + 3];
+                }
+            }
+            self.metrics_staging.unmap();
+            let _ = total_samples;
+            (sum_pg, sum_vf, sum_ent, sum_kl, last_b.max(1))
+        })
     }
 
     pub fn compute_minibatch_grads(
@@ -894,114 +974,120 @@ impl GpuPpoEngine {
             return (0.0, 0.0, 0.0, 0.0);
         }
 
-        let mut obs_flat = Vec::with_capacity(b * NET_IN);
-        let mut metas = Vec::with_capacity(b);
-        for &idx in &indices[..b] {
-            let tr = &transitions[idx];
-            obs_flat.extend_from_slice(&tr.obs);
-            metas.push(GpuSampleMeta {
-                act_move: tr.action.move_dir as u32,
-                act_jump: tr.action.jump as u32,
-                act_angle: tr.action.cursor_angle as u32,
-                act_range: tr.action.cursor_range as u32,
-                act_power: tr.action.cursor_power as u32,
-                act_mode: tr.action.bend_mode as u32,
-                act_left_angle: tr.action.left_angle as u32,
-                act_left_range: tr.action.left_range as u32,
-                act_left_power: tr.action.left_power as u32,
-                act_left_mode: tr.action.left_mode as u32,
+        GPU_HOST_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let GpuHostScratch {
+                weights: weights_flat,
+                obs: obs_flat,
+                metas,
+                ..
+            } = &mut *sc;
 
-                act_shape: tr.action.shape_mode as u32,
-
-                _pad_shape: 0,
-                old_log_prob: tr.old_log_prob,
-                advantage: tr.advantage,
-                ret_target: tr.ret_target,
-                old_value: tr.value,
-            });
-        }
-
-        let weights_flat = pack_weights(net);
-        let params = PpoParams {
-            batch_size: b as u32,
-            obs_dim: NET_IN as u32,
-            h1_dim: HIDDEN_1 as u32,
-            h2_dim: HIDDEN_2 as u32,
-            logits_dim: TOTAL_LOGITS as u32,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-            clip_eps: cfg.clip_eps,
-            vf_coef: cfg.vf_coef,
-            ent_coef,
-            inv_batch: 1.0 / b as f32,
-        };
-
-        self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue.write_buffer(&self.obs_buf, 0, bytemuck::cast_slice(&obs_flat));
-        self.queue.write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(&metas));
-        self.queue.write_buffer(&self.weights_buf, 0, bytemuck::cast_slice(&weights_flat));
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("PPO GPU Minibatch Encoder"),
-        });
-
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("PPO Compute Pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            // Pass 1: Forward + PPO loss + Activation Backprop
-            cpass.set_pipeline(&self.fwd_pipeline);
-            cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
-
-            // Pass 2: Parallel Weight Gradient Reduction across all 58,394 parameters
-            cpass.set_pipeline(&self.red_pipeline);
-            cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
-        }
-
-        let grad_bytes = (TOTAL_PARAMS * 4) as u64;
-        let metric_bytes = (b * 4 * 4) as u64;
-        encoder.copy_buffer_to_buffer(&self.grads_buf, 0, &self.grads_staging, 0, grad_bytes);
-        encoder.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, metric_bytes);
-
-        self.queue.submit(Some(encoder.finish()));
-
-        let g_slice = self.grads_staging.slice(0..grad_bytes);
-        let m_slice = self.metrics_staging.slice(0..metric_bytes);
-
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        g_slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
-        m_slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
-
-        self.device.poll(wgpu::Maintain::Wait);
-        let _ = rx1.recv();
-        let _ = rx2.recv();
-
-        {
-            let g_view = g_slice.get_mapped_range();
-            let g_floats: &[f32] = bytemuck::cast_slice(&g_view);
-            unpack_grads(g_floats, grads);
-        }
-        self.grads_staging.unmap();
-
-        let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        {
-            let m_view = m_slice.get_mapped_range();
-            let m_floats: &[f32] = bytemuck::cast_slice(&m_view);
-            for s in 0..b {
-                sum_pg += m_floats[s * 4];
-                sum_vf += m_floats[s * 4 + 1];
-                sum_ent += m_floats[s * 4 + 2];
-                sum_kl += m_floats[s * 4 + 3];
+            obs_flat.clear();
+            metas.clear();
+            for &idx in &indices[..b] {
+                let tr = &transitions[idx];
+                obs_flat.extend_from_slice(&tr.obs);
+                metas.push(GpuSampleMeta {
+                    act_move: tr.action.move_dir as u32,
+                    act_jump: tr.action.jump as u32,
+                    act_angle: tr.action.cursor_angle as u32,
+                    act_range: tr.action.cursor_range as u32,
+                    act_power: tr.action.cursor_power as u32,
+                    act_mode: tr.action.bend_mode as u32,
+                    act_left_angle: tr.action.left_angle as u32,
+                    act_left_range: tr.action.left_range as u32,
+                    act_left_power: tr.action.left_power as u32,
+                    act_left_mode: tr.action.left_mode as u32,
+                    act_shape: tr.action.shape_mode as u32,
+                    _pad_shape: 0,
+                    old_log_prob: tr.old_log_prob,
+                    advantage: tr.advantage,
+                    ret_target: tr.ret_target,
+                    old_value: tr.value,
+                });
             }
-        }
-        self.metrics_staging.unmap();
 
-        let _ = &self.bgl;
-        (sum_pg, sum_vf, sum_ent, sum_kl)
+            pack_weights_into(net, weights_flat);
+            let params = PpoParams {
+                batch_size: b as u32,
+                obs_dim: NET_IN as u32,
+                h1_dim: HIDDEN_1 as u32,
+                h2_dim: HIDDEN_2 as u32,
+                logits_dim: TOTAL_LOGITS as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+                clip_eps: cfg.clip_eps,
+                vf_coef: cfg.vf_coef,
+                ent_coef,
+                inv_batch: 1.0 / b as f32,
+            };
+
+            self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue.write_buffer(&self.obs_buf, 0, bytemuck::cast_slice(obs_flat));
+            self.queue.write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(metas));
+            self.queue.write_buffer(&self.weights_buf, 0, bytemuck::cast_slice(weights_flat));
+
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("PPO GPU Minibatch Encoder"),
+            });
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("PPO Compute Pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_bind_group(0, &self.bind_group, &[]);
+                cpass.set_pipeline(&self.fwd_pipeline);
+                cpass.dispatch_workgroups((b as u32).div_ceil(64), 1, 1);
+
+                cpass.set_pipeline(&self.red_pipeline);
+                cpass.dispatch_workgroups((TOTAL_PARAMS as u32).div_ceil(64), 1, 1);
+            }
+
+            let grad_bytes = (TOTAL_PARAMS * 4) as u64;
+            let metric_bytes = (b * 4 * 4) as u64;
+            encoder.copy_buffer_to_buffer(&self.grads_buf, 0, &self.grads_staging, 0, grad_bytes);
+            encoder.copy_buffer_to_buffer(&self.metrics_buf, 0, &self.metrics_staging, 0, metric_bytes);
+
+            self.queue.submit(Some(encoder.finish()));
+
+            let g_slice = self.grads_staging.slice(0..grad_bytes);
+            let m_slice = self.metrics_staging.slice(0..metric_bytes);
+
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            g_slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
+            m_slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
+
+            self.device.poll(wgpu::Maintain::Wait);
+            let _ = rx1.recv();
+            let _ = rx2.recv();
+
+            {
+                let g_view = g_slice.get_mapped_range();
+                let g_floats: &[f32] = bytemuck::cast_slice(&g_view);
+                unpack_grads(g_floats, grads);
+            }
+            self.grads_staging.unmap();
+
+            let (mut sum_pg, mut sum_vf, mut sum_ent, mut sum_kl) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            {
+                let m_view = m_slice.get_mapped_range();
+                let m_floats: &[f32] = bytemuck::cast_slice(&m_view);
+                for s in 0..b {
+                    sum_pg += m_floats[s * 4];
+                    sum_vf += m_floats[s * 4 + 1];
+                    sum_ent += m_floats[s * 4 + 2];
+                    sum_kl += m_floats[s * 4 + 3];
+                }
+            }
+            self.metrics_staging.unmap();
+
+            let _ = &self.bgl;
+            (sum_pg, sum_vf, sum_ent, sum_kl)
+        })
     }
 }
 
@@ -1018,8 +1104,8 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayout
     }
 }
 
-fn pack_weights(net: &ActorCriticNet) -> Vec<f32> {
-    let mut out = Vec::with_capacity(TOTAL_PARAMS);
+fn pack_weights_into(net: &ActorCriticNet, out: &mut Vec<f32>) {
+    out.clear();
     out.extend_from_slice(&net.fc1.w);
     out.extend_from_slice(&net.fc1.b);
     out.extend_from_slice(&net.fc2.w);
@@ -1029,7 +1115,6 @@ fn pack_weights(net: &ActorCriticNet) -> Vec<f32> {
     out.extend_from_slice(&net.critic.w);
     out.extend_from_slice(&net.critic.b);
     debug_assert_eq!(out.len(), TOTAL_PARAMS);
-    out
 }
 
 fn unpack_grads(flat: &[f32], grads: &mut NetGrads) {
@@ -1054,9 +1139,9 @@ fn unpack_weights(flat: &[f32], net: &mut ActorCriticNet) {
     net.critic.b.copy_from_slice(&flat[BC_OFFSET..BC_OFFSET + BC_LEN]);
 }
 
-fn pack_adam(adam: &AdamState) -> (Vec<f32>, Vec<f32>) {
-    let mut m = Vec::with_capacity(TOTAL_PARAMS);
-    let mut v = Vec::with_capacity(TOTAL_PARAMS);
+fn pack_adam_into(adam: &AdamState, m: &mut Vec<f32>, v: &mut Vec<f32>) {
+    m.clear();
+    v.clear();
     for (lm, lv) in [
         (&adam.fc1.mw, &adam.fc1.vw), (&adam.fc1.mb, &adam.fc1.vb),
         (&adam.fc2.mw, &adam.fc2.vw), (&adam.fc2.mb, &adam.fc2.vb),
@@ -1066,7 +1151,6 @@ fn pack_adam(adam: &AdamState) -> (Vec<f32>, Vec<f32>) {
         m.extend_from_slice(lm);
         v.extend_from_slice(lv);
     }
-    (m, v)
 }
 
 fn unpack_adam(m: &[f32], v: &[f32], adam: &mut AdamState) {
