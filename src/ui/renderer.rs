@@ -852,12 +852,12 @@ pub fn draw_arena(
         let mut light_mesh = Mesh::default();
         let fire_outer_a = (30.0 * light_boost) as u8;
         let fire_inner_a = (42.0 * light_boost) as u8;
-        let bfire_outer_a = (34.0 * light_boost) as u8;
-        let bfire_inner_a = (48.0 * light_boost) as u8;
+        let bfire_outer_a = (46.0 * light_boost).min(200.0) as u8;
+        let bfire_inner_a = (68.0 * light_boost).min(230.0) as u8;
         let fire_outer_c = Color32::from_rgba_unmultiplied(255, 118, 28, fire_outer_a);
         let fire_inner_c = Color32::from_rgba_unmultiplied(255, 186, 62, fire_inner_a);
-        let bfire_outer_c = Color32::from_rgba_unmultiplied(44, 178, 255, bfire_outer_a);
-        let bfire_inner_c = Color32::from_rgba_unmultiplied(142, 232, 255, bfire_inner_a);
+        let bfire_outer_c = Color32::from_rgba_unmultiplied(26, 128, 255, bfire_outer_a);
+        let bfire_inner_c = Color32::from_rgba_unmultiplied(164, 240, 255, bfire_inner_a);
         let lava_c = Color32::from_rgba_unmultiplied(255, 96, 24, (36.0 * light_boost) as u8);
         let bolt_c = Color32::from_rgba_unmultiplied(255, 238, 120, (46.0 * light_boost) as u8);
         for (idx, p) in arena.particles.iter().enumerate() {
@@ -872,13 +872,26 @@ pub fn draw_arena(
                 }
                 ParticleKind::BlueFire => {
                     let c = to_s(p.pos);
-                    mesh_disc(&mut light_mesh, c, 64.0 * scale, bfire_outer_c);
-                    mesh_disc(&mut light_mesh, c, 30.0 * scale, bfire_inner_c);
+                    mesh_disc(&mut light_mesh, c, 82.0 * scale, bfire_outer_c);
+                    mesh_disc(&mut light_mesh, c, 36.0 * scale, bfire_inner_c);
                 }
                 ParticleKind::EarthShard if p.temp > 220.0 => {
                     mesh_disc(&mut light_mesh, to_s(p.pos), 42.0 * scale, lava_c);
                 }
                 _ => {}
+            }
+        }
+        for b in &arena.benders {
+            if b.fire_sustain_active {
+                let c = to_s(b.fire_sustain_pos);
+                let ct = b.fire_compress_charge.clamp(0.0, 1.0);
+                let col = Color32::from_rgba_unmultiplied(
+                    lerp_u8(255, 64, ct),
+                    lerp_u8(156, 210, ct),
+                    lerp_u8(48, 255, ct),
+                    (36.0 * light_boost).min(180.0) as u8,
+                );
+                mesh_disc(&mut light_mesh, c, (b.fire_sustain_radius * 0.95) * scale, col);
             }
         }
         for blk in &arena.blocks {
@@ -915,11 +928,11 @@ pub fn draw_arena(
         if f_bfire.dirty {
             draw_metaball_layer_4(
                 painter, f_bfire, ox, oy, scale,
-                0.36, 0.70, 1.22, 1.85,
-                Color32::from_rgb(18, 86, 212),
-                Color32::from_rgb(48, 186, 255),
-                Color32::from_rgb(156, 236, 255),
-                Color32::from_rgb(240, 252, 255),
+                0.34, 0.68, 1.20, 1.82,
+                Color32::from_rgb(14, 66, 198),   // deep royal blue aura
+                Color32::from_rgb(36, 164, 255),  // vivid electric blue halo
+                Color32::from_rgb(148, 234, 255), // radiant cyan body
+                Color32::from_rgb(245, 253, 255), // white-blue plasma core
             );
         }
     });
@@ -1562,6 +1575,47 @@ fn draw_bender(
             let ex = x + 4.0 + k as f32 * 10.0;
             let ey = y + 4.0 - ((time_sec as f32 * 22.0 + k as f32 * 2.1).sin().abs() * 12.0);
             painter.rect_filled(rect_s(ex, ey, 4.5, 4.5), Rounding::ZERO, Color32::from_rgb(255, 192, 48));
+        }
+    }
+
+    if b.fire_sustain_active {
+        let fc = to_s(b.fire_sustain_pos);
+        let ct = b.fire_compress_charge.clamp(0.0, 1.0);
+        let pulse = 1.0 + (time_sec as f32 * (if b.fire_compressing { 14.0 } else { 6.5 })).sin() * 0.06;
+        let field_r = if b.fire_compressing {
+            (b.fire_sustain_radius * (1.0 - 0.48 * ct)).max(24.0)
+        } else {
+            b.fire_sustain_radius * 0.56
+        };
+        let outer_col = Color32::from_rgba_unmultiplied(
+            lerp_u8(255, 64, ct),
+            lerp_u8(152, 218, ct),
+            lerp_u8(48, 255, ct),
+            if b.fire_compressing { 165 } else { 105 },
+        );
+        let fill_col = Color32::from_rgba_unmultiplied(
+            lerp_u8(255, 56, ct),
+            lerp_u8(120, 188, ct),
+            lerp_u8(24, 255, ct),
+            if b.fire_compressing { 34 } else { 18 },
+        );
+        painter.circle_filled(fc, field_r * scale * pulse, fill_col);
+        painter.circle_stroke(fc, field_r * scale * pulse, Stroke::new(1.6_f32, outer_col));
+        // Magnetic orbital containment ticks
+        let spin = time_sec as f32 * if b.fire_compressing { 5.5 } else { 2.4 };
+        for k in 0..4usize {
+            let a = spin + k as f32 * std::f32::consts::FRAC_PI_2;
+            let (sa, ca) = a.sin_cos();
+            let p0 = Pos2::new(fc.x + ca * (field_r * 0.86 * scale), fc.y + sa * (field_r * 0.86 * scale));
+            let p1 = Pos2::new(fc.x + ca * (field_r * 1.04 * scale), fc.y + sa * (field_r * 1.04 * scale));
+            painter.line_segment([p0, p1], Stroke::new(2.0_f32, outer_col));
+        }
+        if ct > 0.05 {
+            painter.circle_stroke(
+                fc,
+                (field_r * (0.28 + 0.5 * (1.0 - ct))) * scale,
+                Stroke::new(2.2_f32, Color32::from_rgb(138, 238, 255)),
+            );
         }
     }
 

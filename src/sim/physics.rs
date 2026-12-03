@@ -97,6 +97,14 @@ impl std::ops::Sub for Vec2 {
     }
 }
 
+impl std::ops::SubAssign for Vec2 {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+    }
+}
+
 impl std::ops::Mul<f32> for Vec2 {
     type Output = Self;
     #[inline]

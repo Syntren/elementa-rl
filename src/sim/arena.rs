@@ -308,6 +308,10 @@ pub struct ElemParticle {
     /// Orbit phase angle (radians) for smooth physical shielding rings
     pub orbit_angle: f32,
     pub is_scythe: bool,
+    /// True while held alive inside an active Fire Sustain magnetic field (pauses ttl decay)
+    pub sustained: bool,
+    /// Structural / thermal stress accumulated on brittle solids (e.g. Ice) before fracturing
+    pub stress: f32,
 }
 
 impl ElemParticle {
@@ -342,6 +346,8 @@ impl ElemParticle {
             shield_orbit: 0.0,
             orbit_angle: 0.0,
             is_scythe: false,
+            sustained: false,
+            stress: 0.0,
         }
     }
 }
@@ -492,6 +498,14 @@ pub struct Bender {
     pub mode_uses: [u64; 7],
     pub damage_dealt: f32,
     pub offstage_ko: bool,
+    /// True while actively sustaining a Fire magnetic containment field
+    pub fire_sustain_active: bool,
+    pub fire_sustain_pos: Vec2,
+    pub fire_sustain_radius: f32,
+    pub fire_sustain_vel: Vec2,
+    pub fire_compressing: bool,
+    pub fire_compress_charge: f32,
+    pub fire_sustain_count: u16,
 }
 
 impl Bender {
@@ -541,6 +555,13 @@ impl Bender {
             mode_uses: [0; 7],
             damage_dealt: 0.0,
             offstage_ko: false,
+            fire_sustain_active: false,
+            fire_sustain_pos: pos + Vec2::new(facing * 90.0, 0.0),
+            fire_sustain_radius: 105.0,
+            fire_sustain_vel: Vec2::ZERO,
+            fire_compressing: false,
+            fire_compress_charge: 0.0,
+            fire_sustain_count: 0,
         }
     }
 
@@ -2061,6 +2082,8 @@ impl Arena {
                 }
                 b.avatar_state = (b.avatar_state - DT).max(0.0);
                 b.cursor_dir = CursorDir::None;
+                b.fire_sustain_active = false;
+                b.fire_compressing = false;
 
                 // Avatar State removed in v0.11.0 — Aaizen simply masters all 4 elements on equal footing!
                 b.avatar_state = 0.0;
@@ -2159,6 +2182,10 @@ impl Arena {
                         rewards[1 - i] -= syn_dmg * 0.08;
                     }
                 }
+            }
+            if !self.benders[i].fire_compressing {
+                let decay = if self.benders[i].fire_sustain_active { 0.35 } else { 1.8 };
+                self.benders[i].fire_compress_charge = (self.benders[i].fire_compress_charge - decay * DT).max(0.0);
             }
 
             // Clean anti-suicide penalty ONLY when falling offstage (zero free farming on stage!)
@@ -2455,7 +2482,7 @@ impl Arena {
     }
 
     /// Firebender Thermal Extraction (v0.14.0): drains heat from superheated EarthBlocks / molten shards -> Chi + Fire!
-    fn fire_drain_heat_from_blocks(&mut self, caster: usize, cursor: Vec2) {
+    fn fire_drain_heat_from_blocks(&mut self, caster: usize, cursor: Vec2) -> bool {
         let mut drained = 0u32;
         let mut spawn_pts = [(Vec2::ZERO, false); 4];
         let mut n_pts = 0usize;
@@ -2481,12 +2508,13 @@ impl Arena {
             }
         }
         if drained > 0 {
+            let caster_pos = self.benders[caster].pos;
             self.benders[caster].chi = (self.benders[caster].chi + (drained as f32 * 6.5).min(24.0)).min(100.0);
             for &(pt, is_blue) in &spawn_pts[..n_pts] {
                 let kind = if is_blue { ParticleKind::BlueFire } else { ParticleKind::Fire };
-                let dir_c = (cursor - pt).normalized();
-                // Spawn just outside the block surface so drained flame flies toward the Firebender instead of re-heating the block!
-                self.particles.push(ElemParticle::new(caster, kind, pt + dir_c * 38.0, dir_c * 290.0, 8.8, 2.2));
+                let to_caster = (caster_pos - pt).normalized();
+                // Spawn just outside the block surface flying toward the Firebender instead of re-heating the block!
+                self.particles.push(ElemParticle::new(caster, kind, pt + to_caster * 42.0, to_caster * 290.0, 8.8, 2.2));
             }
             self.trim_particles();
             if self.visual_fx {
@@ -2498,6 +2526,7 @@ impl Arena {
                 });
             }
         }
+        drained > 0
     }
 
     /// Dual-Hand Synergy Compression (v0.16.0): when R & L cursors converge (<62px) while both active!
@@ -2530,6 +2559,19 @@ impl Arena {
                 self.push_sfx(SfxEvent::Water);
             }
             Element::Fire => {
+                // Compress any gathered regular Fire around convergence midpoint into BlueFire too!
+                for p in &mut self.particles {
+                    if p.kind == ParticleKind::Fire && (p.pos - mid).len_sq() < 155.0 * 155.0 {
+                        p.kind = ParticleKind::BlueFire;
+                        p.temp = 820.0;
+                        p.radius = 11.0;
+                        p.owner = caster;
+                        p.sustained = false;
+                        p.shield_orbit = 0.0;
+                        p.ttl = 2.8;
+                        p.vel = dir * 820.0;
+                    }
+                }
                 for k in 0..6 {
                     let ang = k as f32 * (std::f32::consts::TAU / 6.0);
                     self.particles.push(ElemParticle::new(
@@ -2542,6 +2584,7 @@ impl Arena {
                     ));
                 }
                 self.trim_particles();
+                self.benders[caster].vel -= dir * 135.0;
                 if self.visual_fx {
                     self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "SOLAR SPHERE!".to_string(), color: [96, 228, 255], life: 0.85 });
                     self.screen_shake = (self.screen_shake + 4.5).min(11.0);
@@ -3093,23 +3136,87 @@ impl Arena {
                     self.benders[caster].vel += dir * (-65.0);
                 }
             }
-            // 2: Flame Ring Shield (Normal = Orange Fire, Overdrive power = STRONGER Blue Fire Shield!) OR Swirling Fireball!
+            // 2: Fire Sustain Magnetic Field & Blue Fire Compression!
             (Element::Fire, 2) => {
-                let use_blue_shield = is_near && power > 1.3;
-                let cost = if use_blue_shield { 2.6 } else { 1.2 };
+                let is_compress = power > 1.3;
+                let cost = if is_compress { 2.0 } else { 1.0 };
                 if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                self.fire_drain_heat_from_blocks(caster, cursor);
-                if is_near {
-                    if use_blue_shield {
-                        self.spawn_orbit_shield(caster, ParticleKind::BlueFire, 5, 12, 9.2, 2.3);
-                    } else {
-                        self.spawn_orbit_shield(caster, ParticleKind::Fire, 5, 12, 8.8, 1.9);
-                    }
+                let drained_any = self.fire_drain_heat_from_blocks(caster, cursor);
+
+                let sustain_center = if drained_any || (is_near && !is_compress && self.benders[caster].shape_mode == 2) {
+                    pos
+                } else {
+                    cursor
+                };
+                let sustain_r = 108.0 * power.clamp(0.85, 1.35);
+                {
+                    let b = &mut self.benders[caster];
+                    b.fire_sustain_active = true;
+                    b.fire_sustain_pos = sustain_center;
+                    b.fire_sustain_radius = sustain_r;
+                    b.fire_sustain_vel = b.cursor_vel;
+                }
+
+                let fire_near = self.count_nearby_particles(&[ParticleKind::Fire], sustain_center, 165.0);
+                let blue_near = self.count_nearby_particles(&[ParticleKind::BlueFire], sustain_center, 165.0);
+
+                if is_near && is_compress && fire_near < 5 {
+                    self.spawn_orbit_shield(caster, ParticleKind::BlueFire, 5, 12, 9.2, 2.3);
                     self.push_sfx(SfxEvent::Fire);
                 } else {
-                    self.spawn_particle_cluster(caster, ParticleKind::Fire, pos + dir * 26.0, dir * 210.0, 3, 9.2, 3.2);
-                    self.magnetize_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], cursor, 290.0 * power.clamp(0.85, 1.35), 21.0 * power, true);
+                    if is_near && !is_compress {
+                        self.spawn_orbit_shield(caster, ParticleKind::Fire, 4, 12, 8.8, 2.1);
+                    }
+                    if !drained_any && fire_near + blue_near < 10 {
+                        let to_feed = if fire_near + blue_near < 4 { 3 } else { 2 };
+                        let spawn_pt = pos + dir * 24.0;
+                        let blocked_by_blk = self.blocks.iter().any(|b| {
+                            let reach = b.w.max(b.h) * 0.65 + 14.0;
+                            (b.pos - spawn_pt).len_sq() < reach * reach
+                        });
+                        if !blocked_by_blk {
+                            let feed_vel = (sustain_center - spawn_pt).normalized() * 210.0;
+                            self.spawn_particle_cluster(
+                                caster,
+                                ParticleKind::Fire,
+                                spawn_pt,
+                                feed_vel,
+                                to_feed,
+                                9.0,
+                                3.0,
+                            );
+                        }
+                    }
+                    self.magnetize_particles(
+                        caster,
+                        &[ParticleKind::Fire, ParticleKind::BlueFire],
+                        sustain_center,
+                        sustain_r * 2.4,
+                        24.0 * power,
+                        true,
+                    );
+                    self.push_sfx(SfxEvent::Fire);
+                }
+
+                // Blue Fire Compression when sufficient regular Fire mass (>=5) is concentrated under Overdrive!
+                let fire_after = self.count_nearby_particles(&[ParticleKind::Fire], sustain_center, 165.0);
+                if is_compress && fire_after >= 5 {
+                    self.benders[caster].fire_compressing = true;
+                    let gain = 0.26 + ((fire_after - 5) as f32 * 0.03).min(0.18);
+                    self.benders[caster].fire_compress_charge = (self.benders[caster].fire_compress_charge + gain).min(1.0);
+                    // Pre-heat and squeeze gathered fire visibly toward the core
+                    for p in &mut self.particles {
+                        if p.kind == ParticleKind::Fire && (p.pos - sustain_center).len_sq() < 165.0 * 165.0 {
+                            p.temp = (p.temp + 95.0).min(740.0);
+                            p.radius = (p.radius - 0.35).max(7.2);
+                        }
+                    }
+                    if self.benders[caster].fire_compress_charge >= 1.0 {
+                        let into_orbit = is_near && self.benders[caster].shape_mode == 2;
+                        let dmg_comp = self.compress_fire_to_blue(caster, sustain_center, into_orbit);
+                        instant_dmg += dmg_comp;
+                    }
                 }
             }
             // 3: Fire Dash (Overdrive+Near) | Blue Fire Jet Propulsion (Flight!)
@@ -3189,8 +3296,25 @@ impl Arena {
                     self.push_sfx(SfxEvent::Fire);
                     return 0.0;
                 }
-                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 310.0 * power.clamp(0.85, 1.3), 840.0 * power.clamp(0.85, 1.25));
-                self.wind.add_impulse(pos + dir * 70.0, dir * 200.0, 130.0);
+                let r = 320.0 * power.clamp(0.85, 1.3);
+                let r2 = r * r;
+                let mut blue_launched = 0usize;
+                for p in &self.particles {
+                    if p.kind == ParticleKind::BlueFire && (p.pos - pos).len_sq() <= r2 {
+                        blue_launched += 1;
+                    }
+                }
+                let spd = if blue_launched > 0 { 920.0 } else { 840.0 } * power.clamp(0.85, 1.25);
+                self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, r, spd);
+                self.benders[caster].fire_sustain_active = false;
+                self.wind.add_impulse(pos + dir * 70.0, dir * if blue_launched > 0 { 290.0 } else { 200.0 }, 135.0);
+                if blue_launched > 0 {
+                    let recoil = (95.0 + blue_launched as f32 * 24.0).min(360.0);
+                    self.benders[caster].vel -= dir * recoil;
+                    if dir.y > 0.25 {
+                        self.benders[caster].on_ground = false;
+                    }
+                }
             }
             // 6: Fire Mines (Precise — proximity explosive mines!) | Combustion Blast (*)
             (Element::Fire, 6) => {
@@ -3832,9 +3956,86 @@ impl Arena {
             if kinds.contains(&p.kind) && (p.pos - origin).len_sq() <= r2 {
                 p.owner = caster;
                 p.shield_orbit = 0.0; // Release from orbit & launch!
+                p.sustained = false;
                 p.vel = dir * speed + Vec2::new(0.0, -32.0);
             }
         }
+    }
+
+    /// Compress gathered regular Fire around `center` into superheated, high-impulse Blue Fire!
+    fn compress_fire_to_blue(&mut self, caster: usize, center: Vec2, into_orbit: bool) -> f32 {
+        if !self.spend_chi(caster, 7.5) {
+            self.benders[caster].fire_compress_charge = 0.95;
+            return 0.0;
+        }
+        self.benders[caster].fire_compress_charge = 0.0;
+        let mut converted = 0usize;
+        let r2 = 165.0 * 165.0;
+        for p in &mut self.particles {
+            if p.kind == ParticleKind::Fire && (p.pos - center).len_sq() <= r2 && converted < 18 {
+                p.kind = ParticleKind::BlueFire;
+                p.owner = caster;
+                p.temp = 820.0;
+                p.radius = 10.2;
+                p.ttl = 3.2;
+                p.sustained = true;
+                p.pos = center + (p.pos - center) * 0.42;
+                if into_orbit {
+                    p.shield_orbit = 2.6;
+                    p.orbit_angle = converted as f32 * 0.65;
+                }
+                converted += 1;
+            }
+        }
+        if converted == 0 {
+            return 0.0;
+        }
+
+        // Physical recoil + thermal shockwave
+        let c_pos = self.benders[caster].pos;
+        let diff_c = c_pos - center;
+        if diff_c.len_sq() > 25.0 {
+            self.benders[caster].vel += diff_c.normalized() * 145.0;
+        }
+        self.wind.add_impulse(center, Vec2::new(0.0, -240.0), 155.0);
+
+        let mut dmg_out = 0.0f32;
+        let my_team = self.benders[caster].team;
+        let nb = self.benders.len();
+        for ti in 0..nb {
+            if self.benders[ti].is_alive() && self.benders[ti].team != my_team {
+                let d = self.benders[ti].pos - center;
+                let dist = d.len();
+                if dist < 115.0 {
+                    let falloff = (1.0 - dist / 115.0).clamp(0.35, 1.0);
+                    let dmg = 11.0 * falloff;
+                    self.benders[ti].burn_timer = (self.benders[ti].burn_timer + 1.6).min(3.5);
+                    self.deal_damage(caster, ti, dmg, d.normalized() * (240.0 * falloff) + Vec2::new(0.0, -110.0), [68, 210, 255]);
+                    dmg_out += dmg;
+                }
+            }
+        }
+
+        // Scorch ground immediately below if close to terrain
+        if let Some(sy) = self.terrain_surface_at(center.x) {
+            if (sy - center.y).abs() < 95.0 {
+                let col = (((center.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                self.surface_scorch[col] = 1.0;
+            }
+        }
+
+        if self.visual_fx {
+            self.screen_shake = (self.screen_shake + 3.8).min(9.5);
+            self.spawn_vfx_burst(center, [72, 216, 255], 12, 250.0);
+            self.floating_texts.push(FloatingText {
+                pos: center + Vec2::new(0.0, -28.0),
+                text: "BLUE FIRE!".to_string(),
+                color: [84, 226, 255],
+                life: 0.85,
+            });
+        }
+        self.push_sfx(SfxEvent::Explosion);
+        dmg_out
     }
 
     /// True Cursor Magnetism: pulls & orbits matching elements tightly around the `O` cursor!
@@ -4293,7 +4494,7 @@ impl Arena {
                 if p.shield_orbit > 0.0 {
                     1 << 6
                 } else {
-                    match p.kind {
+                    let base = match p.kind {
                         ParticleKind::Water => 1 << 0,
                         ParticleKind::Ice => 1 << 1,
                         ParticleKind::EarthShard => 1 << 2,
@@ -4301,7 +4502,8 @@ impl Arena {
                         ParticleKind::AirWave => 1 << 4,
                         ParticleKind::Mud => 1 << 5,
                         ParticleKind::Steam => 0,
-                    }
+                    };
+                    if p.sustained { base | (1 << 6) } else { base }
                 }
             }
 
@@ -4313,7 +4515,7 @@ impl Arena {
                     match kind {
                         ParticleKind::Water | ParticleKind::Ice => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
                         ParticleKind::EarthShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0),
-                        ParticleKind::Fire | ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::Fire | ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
                         ParticleKind::AirWave => (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
                         ParticleKind::Mud => 1 << 6,
                         ParticleKind::Steam => 0,
@@ -4784,12 +4986,30 @@ impl Arena {
         let mut b_opp = [0usize; 4];
         let mut b_opp_pos = [Vec2::ZERO; 4];
         let mut b_opp_iframes = [0.0f32; 4];
+        let mut fs_active = [false; 4];
+        let mut fs_pos = [Vec2::ZERO; 4];
+        let mut fs_r2 = [0.0f32; 4];
+        let mut fs_vel = [Vec2::ZERO; 4];
+        let mut fs_pwr = [1.0f32; 4];
+        let mut fs_comp = [false; 4];
+        let mut fs_charge = [0.0f32; 4];
+        let mut fs_shape = [0usize; 4];
+        let mut fs_counts = [0u16; 4];
         for bi in 0..nb {
             b_pos[bi] = self.benders[bi].pos;
             let opp = self.nearest_enemy(bi);
             b_opp[bi] = opp;
             b_opp_pos[bi] = self.benders[opp].pos;
             b_opp_iframes[bi] = self.benders[opp].dash_iframes;
+            fs_active[bi] = self.benders[bi].fire_sustain_active;
+            fs_pos[bi] = self.benders[bi].fire_sustain_pos;
+            let eff_r = self.benders[bi].fire_sustain_radius * 1.35;
+            fs_r2[bi] = eff_r * eff_r;
+            fs_vel[bi] = self.benders[bi].fire_sustain_vel;
+            fs_pwr[bi] = self.benders[bi].cursor_power;
+            fs_comp[bi] = self.benders[bi].fire_compressing;
+            fs_charge[bi] = self.benders[bi].fire_compress_charge;
+            fs_shape[bi] = self.benders[bi].shape_mode;
         }
 
         #[derive(Clone, Copy)]
@@ -4830,9 +5050,39 @@ impl Arena {
                 let wind_v = self.wind.sample(p_pos_init);
                 let p_owner_init = self.particles[i].owner;
                 let owner_pos = b_pos[p_owner_init.min(nb.saturating_sub(1))];
+                let p_is_fire = matches!(self.particles[i].kind, ParticleKind::Fire | ParticleKind::BlueFire);
+                let p_orbit = self.particles[i].shield_orbit > 0.0;
+
+                // Check capture into active Fire Sustain magnetic containment field
+                let mut captured_by: Option<usize> = None;
+                if p_is_fire && !p_orbit {
+                    let mut best_dom = -1.0f32;
+                    for bi in 0..nb {
+                        if fs_active[bi] {
+                            let d2 = (p_pos_init - fs_pos[bi]).len_sq();
+                            if d2 <= fs_r2[bi] {
+                                let dom = fs_pwr[bi] / (d2.sqrt() + 35.0);
+                                if dom > best_dom {
+                                    best_dom = dom;
+                                    captured_by = Some(bi);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let p = &mut self.particles[i];
-                if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
-                    p.ttl -= DT;
+                if let Some(cap_bi) = captured_by {
+                    p.owner = cap_bi;
+                    p.sustained = true;
+                    // Freeze / continuously refresh lifetime while held inside the magnetic sustain field!
+                    p.ttl = p.ttl.max(2.4);
+                    fs_counts[cap_bi] += 1;
+                } else {
+                    p.sustained = false;
+                    if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
+                        p.ttl -= DT;
+                    }
                 }
                 p.electrified = (p.electrified - DT).max(0.0);
 
@@ -4889,10 +5139,32 @@ impl Arena {
                     p.vel.x *= 0.994;
                 }
                 ParticleKind::Fire | ParticleKind::BlueFire => {
-                    let buoy = if p.kind == ParticleKind::BlueFire { 165.0 } else { 130.0 };
-                    p.vel.y -= buoy * DT;
-                    p.vel += wind_v * (1.5 * DT);
-                    p.vel = p.vel * 0.985;
+                    if let Some(cap_bi) = captured_by {
+                        let c = fs_pos[cap_bi];
+                        let target_r = if fs_comp[cap_bi] {
+                            (34.0 * (1.0 - 0.72 * fs_charge[cap_bi])).max(8.0)
+                        } else if fs_shape[cap_bi] == 2 {
+                            38.0
+                        } else if fs_shape[cap_bi] == 1 {
+                            28.0
+                        } else {
+                            24.0
+                        };
+                        let to_c = c - p.pos;
+                        let dist = to_c.len().max(0.5);
+                        let n_in = to_c * (1.0 / dist);
+                        let tang = Vec2::new(-n_in.y, n_in.x);
+                        let rad_err = dist - target_r;
+                        let spring_k = if fs_comp[cap_bi] { 32.0 } else { 19.0 };
+                        let swirl = if fs_comp[cap_bi] { 340.0 + 180.0 * fs_charge[cap_bi] } else { 220.0 };
+                        let target_vel = fs_vel[cap_bi] * 0.82 + n_in * (rad_err * spring_k) + tang * swirl;
+                        p.vel += (target_vel - p.vel) * (15.0 * DT).min(1.0);
+                    } else {
+                        let buoy = if p.kind == ParticleKind::BlueFire { 165.0 } else { 130.0 };
+                        p.vel.y -= buoy * DT;
+                        p.vel += wind_v * (1.5 * DT);
+                        p.vel = p.vel * 0.985;
+                    }
                 }
                 ParticleKind::AirWave => {
                     p.radius = (p.radius + 3.0 * DT).min(11.5);
@@ -5001,11 +5273,22 @@ impl Arena {
                     if dx.abs() < bound && dy.abs() < bound {
                         match p_kind {
                             ParticleKind::Fire | ParticleKind::BlueFire => {
-                                if !blk.is_obsidian {
-                                    blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
-                                    blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
+                                if blk.is_ice {
+                                    if p_kind == ParticleKind::BlueFire {
+                                        blk.heat += 0.36;
+                                        blk.hp -= 36.0;
+                                    } else {
+                                        blk.heat += 0.14;
+                                        blk.hp -= 7.0;
+                                    }
+                                } else if !blk.is_obsidian {
+                                    blk.heat += if p_kind == ParticleKind::BlueFire { 0.34 } else { 0.085 };
+                                    blk.hp -= if p_kind == ParticleKind::BlueFire { 16.0 } else { 3.5 };
+                                    if p_kind == ParticleKind::BlueFire {
+                                        blk.vel += p_vel * (0.045 / blk.mass());
+                                    }
                                 } else if p_kind == ParticleKind::BlueFire {
-                                    blk.hp -= 5.0;
+                                    blk.hp -= 7.0;
                                 }
                                 if (blk.heat >= 1.0 || blk.hp <= 0.0) && p_owner < 2 {
                                     rewards[p_owner] += 0.15;
@@ -5167,8 +5450,9 @@ impl Arena {
                         }
                     }
                     ParticleKind::BlueFire => {
-                        self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.6).min(3.2);
-                        (6.8, p_dir * 145.0, [64, 196, 255], 0.05)
+                        self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.8).min(3.5);
+                        let d = (8.2 + speed * 0.008).clamp(8.2, 16.5);
+                        (d, p_dir * 220.0 + Vec2::new(0.0, -52.0), [64, 196, 255], 0.07)
                     }
                     ParticleKind::AirWave => {
                         let edge_damp = if t_pos.x < STAGE_LEFT + 160.0 || t_pos.x > STAGE_RIGHT - 160.0 { 0.65 } else { 1.0 };
@@ -5203,6 +5487,9 @@ impl Arena {
                 let (_, _, cell) = pos_to_cell(p_final.x, p_final.y);
                 pass_c_tmp.push((i as u16, cell as u16));
             }
+        }
+        for bi in 0..nb {
+            self.benders[bi].fire_sustain_count = fs_counts[bi];
         }
 
         // --- PASS C: O(N) Flat CSR Spatial Grid Shield Blocking & Pairwise Elemental Interactions ---
@@ -5275,6 +5562,8 @@ impl Arena {
                         }
                         let oj = self.particles[j].owner;
                         let orb_j = self.particles[j].shield_orbit > 0.0;
+                        let sus_i = self.particles[i].sustained;
+                        let sus_j = self.particles[j].sustained;
 
                         let d2 = (pi - self.particles[j].pos).len_sq();
                         if d2 > PASS_C_R2 {
@@ -5326,6 +5615,68 @@ impl Arena {
                                 }
                                 _ => {}
                             }
+                        }
+
+                        // 1a. Sustained Fire Magnetic Field acts as a moving thermal shield!
+                        if oi != oj && (sus_i || sus_j) && !(sus_i && sus_j) {
+                            let (sh_idx, atk_idx) = if sus_i { (i, j) } else { (j, i) };
+                            let sh_kind = self.particles[sh_idx].kind;
+                            let sh_owner = self.particles[sh_idx].owner;
+                            let sh_pos = self.particles[sh_idx].pos;
+                            let atk_kind = self.particles[atk_idx].kind;
+                            if matches!(sh_kind, ParticleKind::Fire | ParticleKind::BlueFire) {
+                                match atk_kind {
+                                    ParticleKind::Water => {
+                                        self.particles[atk_idx].kind = ParticleKind::Steam;
+                                        self.particles[atk_idx].temp = 120.0;
+                                        self.particles[atk_idx].vel = Vec2::new(0.0, -85.0);
+                                        self.particles[atk_idx].ttl = 0.7;
+                                        self.particles[sh_idx].temp -= if sh_kind == ParticleKind::BlueFire { 160.0 } else { 190.0 };
+                                        if self.particles[sh_idx].temp < 210.0 {
+                                            part_alive[sh_idx] = false;
+                                        }
+                                        if sh_owner < 2 { rewards[sh_owner] += 0.06; }
+                                        continue;
+                                    }
+                                    ParticleKind::Ice => {
+                                        self.particles[atk_idx].kind = ParticleKind::Water;
+                                        self.particles[atk_idx].temp = 25.0;
+                                        self.particles[atk_idx].vel = (self.particles[atk_idx].pos - sh_pos).normalized() * 140.0;
+                                        if sh_kind != ParticleKind::BlueFire {
+                                            self.particles[sh_idx].temp -= 150.0;
+                                            if self.particles[sh_idx].temp < 220.0 { part_alive[sh_idx] = false; }
+                                        }
+                                        if sh_owner < 2 { rewards[sh_owner] += 0.06; }
+                                        continue;
+                                    }
+                                    ParticleKind::EarthShard => {
+                                        let out = (self.particles[atk_idx].pos - sh_pos).normalized();
+                                        self.particles[atk_idx].vel = out * 340.0;
+                                        self.particles[atk_idx].temp += 160.0;
+                                        self.particles[atk_idx].owner = sh_owner;
+                                        self.spawn_vfx_burst(sh_pos, [255, 168, 64], 3, 140.0);
+                                        continue;
+                                    }
+                                    ParticleKind::AirWave | ParticleKind::Fire => {
+                                        part_alive[atk_idx] = false;
+                                        self.spawn_vfx_burst(sh_pos, [255, 188, 72], 2, 130.0);
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        // 2a. BlueFire pierces & extinguishes enemy regular Fire!
+                        if oi != oj
+                            && ((ki == ParticleKind::BlueFire && kj == ParticleKind::Fire)
+                                || (kj == ParticleKind::BlueFire && ki == ParticleKind::Fire))
+                        {
+                            let (bf_idx, rf_idx) = if ki == ParticleKind::BlueFire { (i, j) } else { (j, i) };
+                            part_alive[rf_idx] = false;
+                            self.particles[bf_idx].vel = self.particles[bf_idx].vel * 0.94;
+                            self.spawn_vfx_burst(self.particles[bf_idx].pos, [88, 220, 255], 3, 160.0);
+                            continue;
                         }
 
                         // 1b. Water + EarthShard -> displaces water AND fuses into sticky Mud on fast mixing!

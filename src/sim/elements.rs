@@ -151,7 +151,7 @@ impl Element {
             Element::Fire => [
                 "Rest",
                 "Flamethrower >>>",
-                "Magnet / Ring <",
+                "Sustain / Compress <",
                 "Blue Jet (Fly)",
                 "Lightning",
                 "Throw Ball >",
