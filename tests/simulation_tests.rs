@@ -995,10 +995,28 @@ fn rl_saved_brain_json_colab_compat_and_sensei_levels() {
 #[cfg(feature = "gui")]
 #[test]
 fn gui_rendering_day_evening_night_air_and_podium() {
-    use elementa_rl::sim::{Bender, BENDER_H, FLOOR_Y};
+    use elementa_rl::sim::{Bender, LightningBolt, Weather, BENDER_H, FLOOR_Y};
     use elementa_rl::ui::renderer::{draw_arena, draw_podium_ceremony, TimeOfDay};
 
-    let arena = Arena::heavy_combat_fixture(true);
+    let mut arena = Arena::heavy_combat_fixture(true);
+    arena.weather = Weather::Storm;
+    arena.benders[0].air_sustain_active = true;
+    arena.benders[0].air_sustain_pos = arena.benders[0].pos + Vec2::new(100.0, -40.0);
+    arena.benders[0].air_sustain_radius = 95.0;
+    arena.benders[1].fire_sustain_active = true;
+    arena.benders[1].fire_sustain_pos = arena.benders[1].pos + Vec2::new(-100.0, -40.0);
+    arena.benders[1].fire_sustain_radius = 100.0;
+    let mut cracked_basalt = EarthBlock::new(0, Vec2::new(860.0, FLOOR_Y - 50.0), Vec2::ZERO, 88.0, 72.0, 480.0, false, true);
+    cracked_basalt.hp = 160.0;
+    arena.blocks.push(cracked_basalt);
+    arena.bolts.push(LightningBolt {
+        points: vec![Vec2::new(760.0, 700.0), Vec2::new(820.0, 680.0), Vec2::new(890.0, 710.0), Vec2::new(960.0, 690.0)],
+        life: 0.2,
+    });
+    let mut sb_arena = Arena::new(Element::Fire, Element::Air, true);
+    sb_arena.step([Action { bend_mode: 4, cursor_power: 2, ..Default::default() }, Action::default()]);
+    arena.solar_beams.extend(sb_arena.solar_beams);
+
     let ctx = egui::Context::default();
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 840.0))),
@@ -1014,6 +1032,11 @@ fn gui_rendering_day_evening_night_air_and_podium() {
         });
         let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         assert!(!prims.is_empty(), "draw_arena({:?}) must emit render primitives", tod);
+        let verts: usize = prims.iter().map(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+            egui::epaint::Primitive::Callback(_) => 0,
+        }).sum();
+        assert!(verts > 1500, "draw_arena({:?}) should tessellate detailed geometry (got {} verts)", tod, verts);
     }
 
     let medalists = [
