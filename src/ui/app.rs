@@ -600,11 +600,11 @@ pub struct ElementaApp {
     selected_mode: BattleMode,
     p2_ctrl: P2Controller,
     show_elo_chart: bool,
-    replay_buf: VecDeque<Arena>,
+    replay_buf: VecDeque<Arc<Arena>>,
     replay_playing: bool,
     replay_idx: usize,
     replay_accum: f32,
-    highlights: VecDeque<(String, Vec<Arena>)>,
+    highlights: VecDeque<(String, Vec<Arc<Arena>>)>,
     active_highlight: Option<(usize, usize)>,
     live_hparams: Arc<Mutex<(f32, f32, f32, bool)>>,
     hold_ticks_left: usize,
@@ -1031,13 +1031,26 @@ impl ElementaApp {
 
         for _ in 0..actual_steps {
             if self.hold_ticks_left == 0 {
+                let dual_obs = if nb == 2
+                    && self.arena.benders[0].is_alive()
+                    && self.arena.benders[1].is_alive()
+                {
+                    Some(self.arena.observe_both_with_memory())
+                } else {
+                    None
+                };
                 for bi in 0..nb {
                     if !self.arena.benders[bi].is_alive() {
                         self.held_actions[bi] = Action::default();
                         continue;
                     }
-                    let obs = self.arena.observe_with_memory(bi);
+                    let obs = match &dual_obs {
+                        Some((o0, _)) if bi == 0 => *o0,
+                        Some((_, o1)) if bi == 1 => *o1,
+                        _ => self.arena.observe_with_memory(bi),
+                    };
                     let net = &self.cached_snapshot.nets[self.arena.benders[bi].element.index()];
+                    let mut trace_opt = None;
                     let act = if bi == 0 && human_act.is_some() {
                         human_act.unwrap()
                     } else if bi == 1 && self.selected_mode == BattleMode::Sandbox {
@@ -1049,6 +1062,15 @@ impl ElementaApp {
                             _ => TeacherLevel::Grandmaster,
                         };
                         self.arena.teacher_action(bi, lvl, &mut rng)
+                    } else if bi < 2 {
+                        let (ca, _, _, next_mem, trace) = net.sample_action_mem_with_trace(
+                            &obs,
+                            &self.arena.benders[bi].mem,
+                            &mut rng,
+                        );
+                        self.arena.benders[bi].mem = next_mem;
+                        trace_opt = Some(trace);
+                        self.arena.unmirror_action(bi, ca)
                     } else {
                         let (ca, _, _, next_mem) = net.sample_action_mem(&obs, &self.arena.benders[bi].mem, &mut rng);
                         self.arena.benders[bi].mem = next_mem;
@@ -1056,7 +1078,7 @@ impl ElementaApp {
                     };
                     self.held_actions[bi] = act;
                     if bi < 2 {
-                        let trace = net.forward_trace(&obs);
+                        let trace = trace_opt.unwrap_or_else(|| net.forward_trace(&obs));
                         self.last_probs[bi] = trace.probs.clone();
                         self.last_traces[bi] = trace;
                     }
@@ -1070,11 +1092,12 @@ impl ElementaApp {
 
             self.hold_ticks_left = self.hold_ticks_left.saturating_sub(1);
             let out = self.arena.step_multi(&self.held_actions[..nb]);
-            if !lightweight_probe && self.arena.step_count % 2 == 0 {
+            let replay_stride = if self.speed == SimSpeed::Fast20x { 8 } else { 2 };
+            if !lightweight_probe && self.arena.step_count % replay_stride == 0 {
                 if self.replay_buf.len() >= 220 {
                     self.replay_buf.pop_front();
                 }
-                self.replay_buf.push_back(self.arena.clone());
+                self.replay_buf.push_back(Arc::new(self.arena.clone()));
             }
             if !lightweight_probe {
                 for ev in self.arena.sfx_events.drain(..) {
@@ -1096,7 +1119,8 @@ impl ElementaApp {
                             "KO HIGHLIGHT"
                         };
                         let label = format!("{} ({} vs {})", tag, self.p1_elem.bender_name(), self.p2_elem.bender_name());
-                        let clip: Vec<Arena> = self.replay_buf.iter().rev().take(140).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+                        let skip = self.replay_buf.len().saturating_sub(140);
+                        let clip: Vec<Arc<Arena>> = self.replay_buf.iter().skip(skip).cloned().collect();
                         if self.highlights.len() >= 5 {
                             self.highlights.pop_front();
                         }
@@ -1302,14 +1326,10 @@ impl ElementaApp {
             egui::pos2(x, rect.top() + pad_top + frac * usable_h)
         };
 
-        let in_pos: Vec<egui::Pos2> = (0..sensor_nodes.len())
-            .map(|i| pos_col(x0, i, sensor_nodes.len()))
-            .collect();
-        let h1_pos: Vec<egui::Pos2> = (0..H_VIS).map(|i| pos_col(x1, i, H_VIS)).collect();
-        let h2_pos: Vec<egui::Pos2> = (0..H_VIS).map(|i| pos_col(x2, i, H_VIS)).collect();
-        let out_pos: Vec<egui::Pos2> = (0..output_nodes.len())
-            .map(|i| pos_col(x3, i, output_nodes.len()))
-            .collect();
+        let in_pos: [egui::Pos2; 20] = std::array::from_fn(|i| pos_col(x0, i, sensor_nodes.len()));
+        let h1_pos: [egui::Pos2; H_VIS] = std::array::from_fn(|i| pos_col(x1, i, H_VIS));
+        let h2_pos: [egui::Pos2; H_VIS] = std::array::from_fn(|i| pos_col(x2, i, H_VIS));
+        let out_pos: [egui::Pos2; 13] = std::array::from_fn(|i| pos_col(x3, i, output_nodes.len()));
 
         // Draw Synaptic Edges: Input -> H1 (strongest active connections)
         for (hi, &hp) in h1_pos.iter().enumerate() {
@@ -2312,9 +2332,9 @@ impl eframe::App for ElementaApp {
                         );
                     } else {
                         let replay_frame = if let Some((hi, fi)) = self.active_highlight {
-                            self.highlights.get(hi).and_then(|(_, clip)| clip.get(fi))
+                            self.highlights.get(hi).and_then(|(_, clip)| clip.get(fi)).map(|a| a.as_ref())
                         } else if self.replay_playing {
-                            self.replay_buf.get(self.replay_idx)
+                            self.replay_buf.get(self.replay_idx).map(|a| a.as_ref())
                         } else {
                             None
                         };

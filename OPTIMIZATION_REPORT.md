@@ -181,3 +181,30 @@ Before finalizing Stage 3, we benchmarked activation kernels and GEMM backends h
 - **Smoke Train Check (`train --device auto --steps 65536 --envs 16 --horizon 1024 --minibatch 512 --fresh`):**
   - Completed `+81,859` env steps cleanly in `1.37s` (`61,741 steps/s`, `85.0 MB` peak RSS) with finite, healthy metrics (`Loss(P/V): -0.0149/0.7747 | Ent: 16.663 | KL: 0.0049`), Elo differentiation (`Winter 1051`, `Avian 1006`, `Everest 1001`, `Fenix 977`, `Aaizen 965`), and zero NaNs.
 - Verified `cargo test --release` (32/32 passed), `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets` under `RUSTFLAGS="-C target-cpu=native -D warnings"` (0 warnings).
+
+---
+
+## Stage 4: GUI, Graphics Rendering & Turbo Training Inspector
+
+### 1. Optimizations Implemented
+- **Zero-Alloc Metaball Grid Scratch, Y-Bounds Culling & SIMD Row Skip (`src/ui/renderer.rs`):**
+  - Replaced per-frame allocation of 6 × `240×135` metaball grids (`~778 KB/frame`) with thread-local [`RenderScratch`](src/ui/renderer.rs) (`[MetaLayer; 6]`), tracking active `[y_min, y_max]` row bounds per layer so `prepare()` only zeroes dirty slices and [`draw_metaball_layer_4`](src/ui/renderer.rs) only scans active rows.
+  - Added a `wide::f32x8` empty-row check inside [`draw_metaball_layer_4`](src/ui/renderer.rs) and slice-based inner loops in [`splat_field`](src/ui/renderer.rs), and switched metaball run emission to single batched `egui::Mesh` draw calls (`Shape::mesh`).
+- **Mesh Batching & Draw-Call Reduction (`src/ui/renderer.rs`):**
+  - Batched atmospheric sky bands + twinkling stars (`sky_mesh`), drifting clouds (`cloud_mesh`), terrain strata + grass + bedrock (`terrain_mesh` / podium `stage_mesh`), EarthShards + rotated EarthBlocks + damage cracks (`rock_mesh`), celebratory VFX / weather particles (`fx_mesh`), electrified water highlights (`elec_mesh`), and 4.2 Dynamic Lighting halos (`light_mesh` via precomputed 12-gon [`mesh_disc`](src/ui/renderer.rs)) into unified `egui::Mesh` submissions.
+  - Eliminated per-frame `Vec` allocations in dead [`draw_bender`](src/ui/renderer.rs) bodies (`mesh_quad` + `mesh_segment`), Left Hand diamond crosshairs, podium blocks, and lightning bolt point buffers (`RenderScratch::pts`).
+- **Single-Pass Watch Loop & Zero-Copy Instant Replay (`src/rl/nn.rs`, `src/ui/app.rs`):**
+  - Added [`ActorCriticNet::sample_action_mem_with_trace`](src/rl/nn.rs) so live Arena + Neural Brain Inspector frames compute sampled actions and layer activations in **1 forward pass** instead of calling `sample_action_mem` + `forward_trace` back-to-back, and paired it with `Arena::observe_both_with_memory()` in [`step_watched_arena`](src/ui/app.rs).
+  - Converted `replay_buf` and `highlights` in [`ElementaApp`](src/ui/app.rs) to `Arc<Arena>` (`Fast20x` stride `8`), eliminating deep `Arena` clones on highlight capture and reducing `Fast20x` replay snapshot cloning by `4×`.
+  - Replaced `Vec<Pos2>` heap allocations in [`draw_neural_visualizer`](src/ui/app.rs) with stack arrays (`[Pos2; 20]`, `[Pos2; H_VIS]`, `[Pos2; 13]`).
+
+### 2. Measured Stage 4 Results
+
+| Metric | Stage 0 Baseline | Stage 4 Optimized | Speedup vs Baseline |
+|---|---:|---:|---:|
+| `gui_frame/arena_heavy_night_tessellate` (Criterion) | 1,256.0 µs | **294.61 µs** | **4.26×** (`-76.5%`) |
+| `gui_frame/podium_ceremony_tessellate` (Criterion) | 382.57 µs | **110.19 µs** | **3.47×** (`-71.2%`) |
+| `gui_frame/arena_heavy_night` (CLI `perf`) | 1.05 ms (`955.2 FPS_cpu`) | **0.48 ms** (`2,093.3 FPS_cpu`) | **2.19×** |
+| `gui_frame/podium_ceremony` (CLI `perf`) | 0.35 ms (`2,833.4 FPS_cpu`) | **0.13 ms** (`7,614.0 FPS_cpu`) | **2.69×** |
+
+- All visual modes (Day / Evening / Night lighting, translucent white AirWave rendering, Podium Ceremony, Dual Cursors) verified via [`gui_rendering_day_evening_night_air_and_podium`](tests/simulation_tests.rs); all 32/32 integration tests and all feature/target checks pass with `0` warnings.

@@ -471,6 +471,72 @@ impl ActorCriticNet {
         )
     }
 
+    /// Sample action, update recurrent memory, AND capture the full `ForwardTrace` in ONE pass
+    /// (avoids duplicate forward + softmax calls in live GUI Arena/Brain Inspector!).
+    pub fn sample_action_mem_with_trace(
+        &self,
+        obs: &[f32; NET_IN],
+        prev_mem: &[f32; MEM_DIM],
+        rng: &mut impl Rng,
+    ) -> (Action, f32, f32, [f32; MEM_DIM], ForwardTrace) {
+        let cache = self.forward(obs);
+        let mut probs = PolicyProbs {
+            value: cache.value,
+            ..Default::default()
+        };
+        softmax_into(&cache.logits[0..3], &mut probs.move_probs);
+        softmax_into(&cache.logits[3..5], &mut probs.jump_probs);
+        softmax_into(&cache.logits[5..17], &mut probs.angle_probs);
+        softmax_into(&cache.logits[17..21], &mut probs.range_probs);
+        softmax_into(&cache.logits[21..24], &mut probs.power_probs);
+        softmax_into(&cache.logits[24..31], &mut probs.mode_probs);
+        softmax_into(&cache.logits[31..43], &mut probs.left_angle_probs);
+        softmax_into(&cache.logits[43..47], &mut probs.left_range_probs);
+        softmax_into(&cache.logits[47..50], &mut probs.left_power_probs);
+        softmax_into(&cache.logits[50..57], &mut probs.left_mode_probs);
+        softmax_into(&cache.logits[57..60], &mut probs.shape_probs);
+
+        let (m, lp0) = sample_from_probs(&probs.move_probs, rng);
+        let (j, lp1) = sample_from_probs(&probs.jump_probs, rng);
+        let (ang, lp2) = sample_from_probs(&probs.angle_probs, rng);
+        let (rng_i, lp3) = sample_from_probs(&probs.range_probs, rng);
+        let (pwr_i, lp4) = sample_from_probs(&probs.power_probs, rng);
+        let (mode, lp5) = sample_from_probs(&probs.mode_probs, rng);
+        let (lang, lp6) = sample_from_probs(&probs.left_angle_probs, rng);
+        let (lrng, lp7) = sample_from_probs(&probs.left_range_probs, rng);
+        let (lpwr, lp8) = sample_from_probs(&probs.left_power_probs, rng);
+        let (lmode, lp9) = sample_from_probs(&probs.left_mode_probs, rng);
+        let (shp, lp10) = sample_from_probs(&probs.shape_probs, rng);
+        let next_mem = Self::update_memory(prev_mem, &cache.h2);
+
+        let action = Action {
+            move_dir: m,
+            jump: j,
+            cursor_angle: ang,
+            cursor_range: rng_i,
+            cursor_power: pwr_i,
+            bend_mode: mode,
+            left_angle: lang,
+            left_range: lrng,
+            left_power: lpwr,
+            left_mode: lmode,
+            shape_mode: shp,
+        };
+        let trace = ForwardTrace {
+            obs: *obs,
+            h1: cache.h1,
+            h2: cache.h2,
+            probs,
+        };
+        (
+            action,
+            lp0 + lp1 + lp2 + lp3 + lp4 + lp5 + lp6 + lp7 + lp8 + lp9 + lp10,
+            cache.value,
+            next_mem,
+            trace,
+        )
+    }
+
     pub fn new_grads(&self) -> NetGrads {
         NetGrads {
             fc1: LayerGrads::zeros(&self.fc1),
@@ -1027,14 +1093,13 @@ fn argmax(logits: &[f32]) -> usize {
     best_i
 }
 
-fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
-    let mut probs = [0.0f32; 12];
-    let n = logits.len();
-    softmax_into(logits, &mut probs[..n]);
+#[inline]
+fn sample_from_probs(probs: &[f32], rng: &mut impl Rng) -> (usize, f32) {
+    let n = probs.len();
     let mut r: f32 = rng.gen();
     let mut chosen = n - 1;
-    for i in 0..n {
-        r -= probs[i];
+    for (i, &p) in probs.iter().enumerate() {
+        r -= p;
         if r <= 0.0 {
             chosen = i;
             break;
@@ -1042,4 +1107,11 @@ fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
     }
     let lp = probs[chosen].max(1e-8).ln();
     (chosen, lp)
+}
+
+fn sample_categorical(logits: &[f32], rng: &mut impl Rng) -> (usize, f32) {
+    let mut probs = [0.0f32; 12];
+    let n = logits.len();
+    softmax_into(logits, &mut probs[..n]);
+    sample_from_probs(&probs[..n], rng)
 }

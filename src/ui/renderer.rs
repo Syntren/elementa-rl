@@ -2,12 +2,144 @@ use crate::sim::{
     Arena, BattleMode, Bender, CursorDir, Element, MapBiome, ParticleKind, Vec2, Weather, BEDROCK_Y, BENDER_H, BENDER_W, FLOOR_Y, MAX_DIG_DEPTH, STAGE_RIGHT,
     STAGE_LEFT, TERRAIN_COLS, TERRAIN_COL_W, WORLD_H, WORLD_W,
 };
-use egui::{Color32, FontId, Painter, Pos2, Rect as EguiRect, Rounding, Shape, Stroke, Vec2 as EguiVec2};
+use egui::epaint::{Vertex, WHITE_UV};
+use egui::{Color32, FontId, Mesh, Painter, Pos2, Rect as EguiRect, Rounding, Shape, Stroke, Vec2 as EguiVec2};
+use std::cell::RefCell;
 
-/// High-res pixel-art metaball grid (240 x 135 cells of ~5.33 world px) for crisp 4-tier elemental rendering!
+/// High-res pixel-art metaball grid (240 x 135 cells of ~8 world px) for crisp 4-tier elemental rendering!
 const META_W: usize = 240;
 const META_H: usize = 135;
 const META_CELL: f32 = WORLD_W / META_W as f32;
+const META_CELLS: usize = META_W * META_H;
+
+struct MetaLayer {
+    grid: Vec<f32>,
+    y_min: usize,
+    y_max: usize,
+    dirty: bool,
+}
+
+impl MetaLayer {
+    fn new() -> Self {
+        Self {
+            grid: vec![0.0f32; META_CELLS],
+            y_min: META_H,
+            y_max: 0,
+            dirty: false,
+        }
+    }
+
+    fn prepare(&mut self) {
+        if self.dirty {
+            if self.y_min <= self.y_max && self.y_max < META_H {
+                let start = self.y_min * META_W;
+                let end = (self.y_max + 1) * META_W;
+                self.grid[start..end].fill(0.0);
+            } else {
+                self.grid.fill(0.0);
+            }
+            self.y_min = META_H;
+            self.y_max = 0;
+            self.dirty = false;
+        }
+    }
+}
+
+struct RenderScratch {
+    layers: [MetaLayer; 6], // 0:water, 1:ice, 2:fire, 3:bfire, 4:air, 5:steam
+    pts: Vec<Pos2>,
+}
+
+impl RenderScratch {
+    fn new() -> Self {
+        Self {
+            layers: std::array::from_fn(|_| MetaLayer::new()),
+            pts: Vec::with_capacity(32),
+        }
+    }
+
+    fn prepare(&mut self) {
+        for layer in &mut self.layers {
+            layer.prepare();
+        }
+    }
+}
+
+thread_local! {
+    static RENDER_SCRATCH: RefCell<RenderScratch> = RefCell::new(RenderScratch::new());
+}
+
+const DISC12: [(f32, f32); 12] = [
+    (1.0000000, 0.0000000),
+    (0.8660254, 0.5000000),
+    (0.5000000, 0.8660254),
+    (0.0000000, 1.0000000),
+    (-0.5000000, 0.8660254),
+    (-0.8660254, 0.5000000),
+    (-1.0000000, 0.0000000),
+    (-0.8660254, -0.5000000),
+    (-0.5000000, -0.8660254),
+    (0.0000000, -1.0000000),
+    (0.5000000, -0.8660254),
+    (0.8660254, -0.5000000),
+];
+
+#[inline(always)]
+fn mesh_disc(mesh: &mut Mesh, c: Pos2, r: f32, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: c, uv: WHITE_UV, color });
+    for &(dx, dy) in &DISC12 {
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(c.x + dx * r, c.y + dy * r),
+            uv: WHITE_UV,
+            color,
+        });
+    }
+    for k in 0..12u32 {
+        let next = if k == 11 { 1 } else { k + 2 };
+        mesh.indices.extend_from_slice(&[base, base + k + 1, base + next]);
+    }
+}
+
+#[inline(always)]
+fn mesh_quad(mesh: &mut Mesh, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: p0, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex { pos: p1, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex { pos: p2, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex { pos: p3, uv: WHITE_UV, color });
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[inline(always)]
+fn mesh_segment(mesh: &mut Mesh, a: Pos2, b: Pos2, width: f32, color: Color32) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-4 {
+        return;
+    }
+    let inv = (width * 0.5) / len2.sqrt();
+    let nx = -dy * inv;
+    let ny = dx * inv;
+    mesh_quad(
+        mesh,
+        Pos2::new(a.x + nx, a.y + ny),
+        Pos2::new(b.x + nx, b.y + ny),
+        Pos2::new(b.x - nx, b.y - ny),
+        Pos2::new(a.x - nx, a.y - ny),
+        color,
+    );
+}
+
+#[inline(always)]
+fn mesh_rect_outline(mesh: &mut Mesh, r: EguiRect, width: f32, color: Color32) {
+    let hw = width * 0.5;
+    mesh.add_colored_rect(EguiRect::from_min_max(Pos2::new(r.min.x - hw, r.min.y - hw), Pos2::new(r.max.x + hw, r.min.y + hw)), color);
+    mesh.add_colored_rect(EguiRect::from_min_max(Pos2::new(r.min.x - hw, r.max.y - hw), Pos2::new(r.max.x + hw, r.max.y + hw)), color);
+    mesh.add_colored_rect(EguiRect::from_min_max(Pos2::new(r.min.x - hw, r.min.y + hw), Pos2::new(r.min.x + hw, r.max.y - hw)), color);
+    mesh.add_colored_rect(EguiRect::from_min_max(Pos2::new(r.max.x - hw, r.min.y + hw), Pos2::new(r.max.x + hw, r.max.y - hw)), color);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeOfDay {
@@ -61,11 +193,24 @@ fn draw_scenic_background(
             (900.0, 180.0, Color32::from_rgb(16, 22, 44)),
         ],
     };
+    let mut sky_mesh = Mesh::default();
     for (y0, h, col) in sky_bands {
-        painter.rect_filled(rect_s(0.0, y0, WORLD_W, h + 1.5), Rounding::ZERO, col);
+        sky_mesh.add_colored_rect(rect_s(0.0, y0, WORLD_W, h + 1.5), col);
     }
+    if time_of_day == TimeOfDay::Night {
+        // 54 deterministic twinkling pixel stars batched into sky_mesh
+        for i in 0..54usize {
+            let sx = ((i * 197 + 73) % 1880) as f32 + 20.0;
+            let sy = ((i * 113 + 31) % 440) as f32 + 18.0;
+            let tw = (time_sec as f32 * (1.8 + (i % 5) as f32 * 0.5) + i as f32).sin() * 0.5 + 0.5;
+            let alpha = (90.0 + tw * 160.0) as u8;
+            let sz = if i % 6 == 0 { 3.5 } else { 2.2 };
+            sky_mesh.add_colored_rect(rect_s(sx, sy, sz, sz), Color32::from_rgba_unmultiplied(226, 238, 255, alpha));
+        }
+    }
+    painter.add(Shape::mesh(sky_mesh));
 
-    // 2. Celestial body: Bright Sun (Day), Low Sunset Sun (Evening), or Twinkling Stars + Crescent Moon (Night)
+    // 2. Celestial body: Bright Sun (Day), Low Sunset Sun (Evening), or Crescent Moon (Night)
     match time_of_day {
         TimeOfDay::Day => {
             let sun_c = to_s(Vec2::new(1020.0, 185.0));
@@ -80,19 +225,6 @@ fn draw_scenic_background(
             painter.circle_filled(sun_c, 86.0 * scale, Color32::from_rgba_unmultiplied(255, 220, 128, 195));
         }
         TimeOfDay::Night => {
-            // 54 deterministic twinkling pixel stars
-            for i in 0..54usize {
-                let sx = ((i * 197 + 73) % 1880) as f32 + 20.0;
-                let sy = ((i * 113 + 31) % 440) as f32 + 18.0;
-                let tw = (time_sec as f32 * (1.8 + (i % 5) as f32 * 0.5) + i as f32).sin() * 0.5 + 0.5;
-                let alpha = (90.0 + tw * 160.0) as u8;
-                let sz = if i % 6 == 0 { 3.5 } else { 2.2 };
-                painter.rect_filled(
-                    rect_s(sx, sy, sz, sz),
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(226, 238, 255, alpha),
-                );
-            }
             let moon_c = to_s(Vec2::new(1420.0, 180.0));
             painter.circle_filled(moon_c, 128.0 * scale, Color32::from_rgba_unmultiplied(164, 196, 255, 20));
             painter.circle_filled(moon_c, 74.0 * scale, Color32::from_rgba_unmultiplied(206, 226, 255, 38));
@@ -106,12 +238,13 @@ fn draw_scenic_background(
         }
     }
 
-    // 3. Multi-layer drifting pixel clouds
+    // 3. Multi-layer drifting pixel clouds batched in a single Mesh
     let (cloud_col, cloud_shadow) = match time_of_day {
         TimeOfDay::Day => (Color32::from_rgb(238, 244, 252), Color32::from_rgb(190, 208, 228)),
         TimeOfDay::Evening => (Color32::from_rgb(252, 184, 134), Color32::from_rgb(154, 84, 108)),
         TimeOfDay::Night => (Color32::from_rgba_unmultiplied(64, 82, 122, 130), Color32::from_rgba_unmultiplied(30, 42, 72, 140)),
     };
+    let mut cloud_mesh = Mesh::default();
     for (cx, cy, cw, spd) in [
         (140.0, 110.0, 210.0, 5.2),
         (580.0, 175.0, 165.0, 3.4),
@@ -121,10 +254,11 @@ fn draw_scenic_background(
     ] {
         let drift = ((time_sec as f32 * spd) % (WORLD_W + 320.0)) - 160.0;
         let x = (cx + drift * 0.25).rem_euclid(WORLD_W - 100.0);
-        painter.rect_filled(rect_s(x, cy, cw, 22.0), Rounding::ZERO, cloud_col);
-        painter.rect_filled(rect_s(x + 32.0, cy - 16.0, cw * 0.54, 16.0), Rounding::ZERO, cloud_col);
-        painter.rect_filled(rect_s(x, cy + 22.0, cw, 7.0), Rounding::ZERO, cloud_shadow);
+        cloud_mesh.add_colored_rect(rect_s(x, cy, cw, 22.0), cloud_col);
+        cloud_mesh.add_colored_rect(rect_s(x + 32.0, cy - 16.0, cw * 0.54, 16.0), cloud_col);
+        cloud_mesh.add_colored_rect(rect_s(x, cy + 22.0, cw, 7.0), cloud_shadow);
     }
+    painter.add(Shape::mesh(cloud_mesh));
 
     // 4. Three Layered Alpine Mountain Ranges + Snowy Peaks + Distant Temple Pagoda Silhouette
     let (far_col, snow_col, mid_col, near_col) = match time_of_day {
@@ -241,9 +375,9 @@ fn rot_pt(center: Vec2, lx: f32, ly: f32, cos_a: f32, sin_a: f32) -> Vec2 {
     )
 }
 
-/// Safe bounded scalar splat onto the `META_W x META_H` metaball grid (zero underflow!).
+/// Safe bounded scalar splat onto the `META_W x META_H` metaball grid (zero underflow!) + Y-bounds tracking.
 #[inline]
-fn splat_field(grid: &mut [f32], pos: Vec2, radius: f32, weight: f32) {
+fn splat_field(layer: &mut MetaLayer, pos: Vec2, radius: f32, weight: f32) {
     let cx = pos.x / META_CELL;
     let cy = pos.y / META_CELL;
     let r_cells = (radius / META_CELL).ceil() as i32;
@@ -262,29 +396,34 @@ fn splat_field(grid: &mut [f32], pos: Vec2, radius: f32, weight: f32) {
     let x1 = x1_i as usize;
     let y0 = y0_i as usize;
     let y1 = y1_i as usize;
+    layer.dirty = true;
+    layer.y_min = layer.y_min.min(y0);
+    layer.y_max = layer.y_max.max(y1);
 
+    let x0_world = (x0 as f32 + 0.5) * META_CELL - pos.x;
     for gy in y0..=y1 {
         let wy = (gy as f32 + 0.5) * META_CELL;
         let dy = wy - pos.y;
         let dy2 = dy * dy;
         let row = gy * META_W;
-        for gx in x0..=x1 {
-            let wx = (gx as f32 + 0.5) * META_CELL;
-            let dx = wx - pos.x;
+        let row_slice = &mut layer.grid[row + x0..=row + x1];
+        let mut dx = x0_world;
+        for cell in row_slice.iter_mut() {
             let d2 = dx * dx + dy2;
             let t = 1.0 - d2 * inv_r2;
             if t > 0.0 {
-                grid[row + gx] += t * t * weight;
+                *cell += t * t * weight;
             }
+            dx += META_CELL;
         }
     }
 }
 
-/// 4-tier horizontal run-length merged pixel-art metaball renderer (crisp 60 FPS!).
+/// 4-tier horizontal run-length merged pixel-art metaball renderer batched into a single `egui::Mesh`!
 #[allow(clippy::too_many_arguments)]
 fn draw_metaball_layer_4(
     painter: &Painter,
-    grid: &[f32],
+    layer: &MetaLayer,
     ox: f32,
     oy: f32,
     scale: f32,
@@ -297,6 +436,10 @@ fn draw_metaball_layer_4(
     c3: Color32,
     c4: Color32,
 ) {
+    if !layer.dirty || layer.y_min > layer.y_max || layer.y_max >= META_H {
+        return;
+    }
+    let grid = &layer.grid;
     let cs = META_CELL * scale;
     let classify = |v: f32| -> u8 {
         if v >= t4 {
@@ -311,19 +454,37 @@ fn draw_metaball_layer_4(
             0
         }
     };
-    for gy in 0..META_H {
+    let mut mesh = Mesh::default();
+    let v_t1 = wide::f32x8::splat(t1);
+    for gy in layer.y_min..=layer.y_max {
         let row = gy * META_W;
+        let row_slice = &grid[row..row + META_W];
+        // Fast SIMD empty-row skip (META_W = 240 = 30 x f32x8)
+        let mut row_active = false;
+        for chunk in row_slice.chunks_exact(8) {
+            let v = wide::f32x8::new([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+                chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if v.simd_ge(v_t1).any() {
+                row_active = true;
+                break;
+            }
+        }
+        if !row_active {
+            continue;
+        }
         let py = oy + gy as f32 * cs;
         let mut gx = 0;
         while gx < META_W {
-            let tier = classify(grid[row + gx]);
+            let tier = classify(row_slice[gx]);
             if tier == 0 {
                 gx += 1;
                 continue;
             }
             let start = gx;
             gx += 1;
-            while gx < META_W && classify(grid[row + gx]) == tier {
+            while gx < META_W && classify(row_slice[gx]) == tier {
                 gx += 1;
             }
             let col = match tier {
@@ -336,8 +497,11 @@ fn draw_metaball_layer_4(
                 Pos2::new(ox + start as f32 * cs, py),
                 EguiVec2::new((gx - start) as f32 * cs + 0.35, cs + 0.35),
             );
-            painter.rect_filled(rect, Rounding::ZERO, col);
+            mesh.add_colored_rect(rect, col);
         }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
 }
 
@@ -409,6 +573,18 @@ pub fn draw_arena(
         ),
     };
 
+    let mut terrain_mesh = Mesh::default();
+    let cliff_col = Color32::from_rgb(30, 24, 22);
+    let basalt_line_col = Color32::from_rgb(18, 20, 28);
+    let slate_cap_col = Color32::from_rgb(84, 96, 118);
+    let fleck_col = Color32::from_rgb(76, 118, 146);
+    let ember_col = Color32::from_rgb(255, 118, 32);
+    let flower_col = Color32::from_rgb(248, 220, 96);
+    let inv_scale = 1.0 / scale.max(0.1);
+    let brick_t = 1.2 * inv_scale;
+    let basalt_t = 1.4 * inv_scale;
+    let cliff_t = 2.0 * inv_scale;
+
     for col in 0..TERRAIN_COLS {
         let depth = arena.terrain_depth[col].min(MAX_DIG_DEPTH);
         let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
@@ -417,11 +593,10 @@ pub fn draw_arena(
         // Excavatable soil down to BEDROCK_Y
         let soil_h = (BEDROCK_Y - top_y).max(0.0);
         if soil_h > 0.5 {
-            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, soil_h), Rounding::ZERO, dirt_top_col);
+            terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, soil_h), dirt_top_col);
             if soil_h > 64.0 {
-                painter.rect_filled(
+                terrain_mesh.add_colored_rect(
                     rect_s(x, top_y + 64.0, TERRAIN_COL_W + 0.6, soil_h - 64.0),
-                    Rounding::ZERO,
                     dirt_deep_col,
                 );
             }
@@ -429,15 +604,12 @@ pub fn draw_arena(
             let mut ty = top_y + 14.0;
             let mut row_i = 0;
             while ty < BEDROCK_Y {
-                painter.line_segment(
-                    [to_s(Vec2::new(x, ty)), to_s(Vec2::new(x + TERRAIN_COL_W, ty))],
-                    Stroke::new(1.2_f32, brick_line_col),
-                );
+                terrain_mesh.add_colored_rect(rect_s(x, ty - brick_t * 0.5, TERRAIN_COL_W, brick_t), brick_line_col);
                 let vx = x + if (col + row_i) % 2 == 0 { TERRAIN_COL_W * 0.5 } else { TERRAIN_COL_W * 0.25 };
-                painter.line_segment(
-                    [to_s(Vec2::new(vx, ty)), to_s(Vec2::new(vx, (ty + tile_h).min(BEDROCK_Y)))],
-                    Stroke::new(1.2_f32, brick_line_col),
-                );
+                let vh = (ty + tile_h).min(BEDROCK_Y) - ty;
+                if vh > 0.0 {
+                    terrain_mesh.add_colored_rect(rect_s(vx - brick_t * 0.5, ty, brick_t, vh), brick_line_col);
+                }
                 ty += tile_h;
                 row_i += 1;
             }
@@ -445,25 +617,22 @@ pub fn draw_arena(
 
         // Indestructible Basalt Bedrock Layer (BEDROCK_Y .. WORLD_H) — Earthbender CANNOT dig through this!
         let bed_h = WORLD_H - BEDROCK_Y;
-        painter.rect_filled(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, bed_h), Rounding::ZERO, bedrock_col);
-        painter.rect_filled(rect_s(x, BEDROCK_Y + 42.0, TERRAIN_COL_W + 0.6, (bed_h - 42.0).max(0.0)), Rounding::ZERO, bedrock_dark);
+        terrain_mesh.add_colored_rect(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, bed_h), bedrock_col);
+        terrain_mesh.add_colored_rect(rect_s(x, BEDROCK_Y + 42.0, TERRAIN_COL_W + 0.6, (bed_h - 42.0).max(0.0)), bedrock_dark);
         // Metallic slate cap line showing bedrock boundary
-        painter.rect_filled(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, 5.0), Rounding::ZERO, Color32::from_rgb(84, 96, 118));
+        terrain_mesh.add_colored_rect(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, 5.0), slate_cap_col);
         // Heavy basalt blocks + subtle mineral flecks
         for r_i in 0..4usize {
             let by = BEDROCK_Y + 5.0 + r_i as f32 * 30.0;
-            painter.line_segment(
-                [to_s(Vec2::new(x, by)), to_s(Vec2::new(x + TERRAIN_COL_W, by))],
-                Stroke::new(1.4_f32, Color32::from_rgb(18, 20, 28)),
-            );
+            terrain_mesh.add_colored_rect(rect_s(x, by - basalt_t * 0.5, TERRAIN_COL_W, basalt_t), basalt_line_col);
             let bvx = x + if (col + r_i) % 2 == 0 { TERRAIN_COL_W * 0.6 } else { TERRAIN_COL_W * 0.3 };
-            painter.line_segment(
-                [to_s(Vec2::new(bvx, by)), to_s(Vec2::new(bvx, (by + 30.0).min(WORLD_H)))],
-                Stroke::new(1.4_f32, Color32::from_rgb(18, 20, 28)),
-            );
+            let bvh = (by + 30.0).min(WORLD_H) - by;
+            if bvh > 0.0 {
+                terrain_mesh.add_colored_rect(rect_s(bvx - basalt_t * 0.5, by, basalt_t, bvh), basalt_line_col);
+            }
         }
         if col % 3 == 0 {
-            painter.rect_filled(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.0, 4.0), Rounding::ZERO, Color32::from_rgb(76, 118, 146));
+            terrain_mesh.add_colored_rect(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.0, 4.0), fleck_col);
         }
 
         // Lush grass + Scorched (charred by Fire) / Frosted (iced by Water/Snow) overlay!
@@ -492,33 +661,29 @@ pub fn draw_arena(
             } else {
                 grass_hi
             };
-            painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), Rounding::ZERO, g_col);
-            painter.rect_filled(rect_s(x, top_y + 10.0, TERRAIN_COL_W + 0.6, 4.5), Rounding::ZERO, grass_lo);
+            terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), g_col);
+            terrain_mesh.add_colored_rect(rect_s(x, top_y + 10.0, TERRAIN_COL_W + 0.6, 4.5), grass_lo);
             if sc > 0.45 {
-                // Glowing ember flecks on charred earth
-                painter.rect_filled(rect_s(x + 12.0, top_y + 2.0, 6.0, 3.0), Rounding::ZERO, Color32::from_rgb(255, 118, 32));
+                terrain_mesh.add_colored_rect(rect_s(x + 12.0, top_y + 2.0, 6.0, 3.0), ember_col);
             }
-            painter.rect_filled(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), Rounding::ZERO, grass_hi);
-            painter.rect_filled(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), Rounding::ZERO, grass_hi);
+            terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), grass_hi);
+            terrain_mesh.add_colored_rect(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), grass_hi);
             if col % 5 == 2 && time_of_day != TimeOfDay::Night {
-                painter.rect_filled(rect_s(x + 17.0, top_y - 5.0, 3.5, 3.5), Rounding::ZERO, Color32::from_rgb(248, 220, 96));
+                terrain_mesh.add_colored_rect(rect_s(x + 17.0, top_y - 5.0, 3.5, 3.5), flower_col);
             }
         }
 
         let left_open = col == 0 || arena.terrain_depth[col - 1] > depth + 10.0;
         let right_open = col + 1 == TERRAIN_COLS || arena.terrain_depth[col + 1] > depth + 10.0;
         if left_open {
-            painter.line_segment(
-                [to_s(Vec2::new(x, top_y)), to_s(Vec2::new(x, WORLD_H))],
-                Stroke::new(2.0_f32, Color32::from_rgb(30, 24, 22)),
-            );
+            terrain_mesh.add_colored_rect(rect_s(x - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
         }
         if right_open {
-            painter.line_segment(
-                [to_s(Vec2::new(x + TERRAIN_COL_W, top_y)), to_s(Vec2::new(x + TERRAIN_COL_W, WORLD_H))],
-                Stroke::new(2.0_f32, Color32::from_rgb(30, 24, 22)),
-            );
+            terrain_mesh.add_colored_rect(rect_s(x + TERRAIN_COL_W - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
         }
+    }
+    if !terrain_mesh.indices.is_empty() {
+        painter.add(Shape::mesh(terrain_mesh));
     }
 
     // 3b. Air Temple Floating Stone Platforms
@@ -572,208 +737,195 @@ pub fn draw_arena(
         );
     }
 
-    // 4. High-Res 240x135 4-Tier Pixel-Art Metaball Rasterization
-    let n_cells = META_W * META_H;
-    let mut f_water = vec![0.0f32; n_cells];
-    let mut f_ice = vec![0.0f32; n_cells];
-    let mut f_fire = vec![0.0f32; n_cells];
-    let mut f_bfire = vec![0.0f32; n_cells];
-    let mut f_air = vec![0.0f32; n_cells];
-    let mut f_steam = vec![0.0f32; n_cells];
+    // 4. High-Res 240x135 4-Tier Pixel-Art Metaball Rasterization (zero-alloc reused layers)
+    RENDER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare();
+        let [ref mut f_water, ref mut f_ice, ref mut f_fire, ref mut f_bfire, ref mut f_air, ref mut f_steam] =
+            scratch.layers;
 
-    let mut has_water = false;
-    let mut has_ice = false;
-    let mut has_fire = false;
-    let mut has_bfire = false;
-    let mut has_air = false;
-    let mut has_steam = false;
-
-    for p in &arena.particles {
-        match p.kind {
-            ParticleKind::Water => {
-                has_water = true;
-                splat_field(&mut f_water, p.pos, 22.0, 1.05);
-            }
-            ParticleKind::Ice => {
-                has_ice = true;
-                splat_field(&mut f_ice, p.pos, 21.0, 1.15);
-            }
-            ParticleKind::Fire => {
-                has_fire = true;
-                splat_field(&mut f_fire, p.pos, 20.0, 1.10);
-            }
-            ParticleKind::BlueFire => {
-                has_bfire = true;
-                splat_field(&mut f_bfire, p.pos, 20.0, 1.15);
-            }
-            ParticleKind::AirWave => {
-                has_air = true;
-                if p.shield_orbit > 0.0 {
-                    let center = arena.benders[p.owner].pos;
-                    let orbit_r = 45.0;
-                    for d_ang in [-0.26f32, -0.13, 0.0, 0.13, 0.26] {
-                        let a = p.orbit_angle + d_ang;
-                        let pt = center + Vec2::new(a.cos() * orbit_r, a.sin() * orbit_r);
-                        splat_field(&mut f_air, pt, 16.0, 0.62);
-                    }
-                } else {
-                    // Exact same metaball fluid splatting as Water, rendered as translucent white air!
-                    splat_field(&mut f_air, p.pos, 22.0, 1.05);
-                }
-            }
-            ParticleKind::Steam => {
-                has_steam = true;
-                splat_field(&mut f_steam, p.pos, 19.0, 0.82);
-            }
-            ParticleKind::EarthShard | ParticleKind::Mud => {} // Drawn as crisp boulders / mud blobs below!
-        }
-    }
-
-    // Splat 6-arm Air Vortex (or blazing FIRE TORNADO!) tentacles into the metaball grids!
-    for v in &arena.vortices {
-        has_air = true;
-        if v.on_fire {
-            has_fire = true;
-        }
-        let spin = time_sec as f32 * if v.pull { -6.5 } else { 6.5 };
-        for arm in 0..6 {
-            let base_a = spin + arm as f32 * (std::f32::consts::TAU / 6.0);
-            for seg in 1..=6 {
-                let frac = seg as f32 / 6.0;
-                let a = base_a + frac * 1.15 * if v.pull { 1.0 } else { -1.0 };
-                let r = v.radius * frac;
-                let pt = v.pos + Vec2::new(a.cos() * r, a.sin() * r);
-                if v.on_fire {
-                    splat_field(&mut f_fire, pt, 18.0, 1.05);
-                } else {
-                    splat_field(&mut f_air, pt, 14.0, 0.78);
-                }
-            }
-        }
-    }
-
-    if has_steam {
-        draw_metaball_layer_4(
-            painter, &f_steam, ox, oy, scale,
-            0.32, 0.68, 1.15, 1.75,
-            Color32::from_rgba_unmultiplied(186, 198, 212, 95),
-            Color32::from_rgba_unmultiplied(210, 220, 232, 145),
-            Color32::from_rgba_unmultiplied(228, 236, 246, 185),
-            Color32::from_rgba_unmultiplied(244, 248, 254, 210),
-        );
-    }
-
-    if has_air {
-        draw_metaball_layer_4(
-            painter, &f_air, ox, oy, scale,
-            0.38, 0.74, 1.32, 2.05,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 95),  // bright translucent white crest (water-style)
-            Color32::from_rgba_unmultiplied(242, 248, 255, 135), // translucent white rim
-            Color32::from_rgba_unmultiplied(226, 236, 248, 165), // translucent white body
-            Color32::from_rgba_unmultiplied(208, 222, 238, 190), // denser translucent white core
-        );
-    }
-
-    if has_water {
-        draw_metaball_layer_4(
-            painter, &f_water, ox, oy, scale,
-            0.38, 0.74, 1.32, 2.05,
-            Color32::from_rgb(122, 216, 255), // bright aqua surface crest
-            Color32::from_rgb(46, 162, 250),  // vivid liquid rim
-            Color32::from_rgb(24, 114, 228),  // rich ocean blue body
-            Color32::from_rgb(14, 78, 178),   // deep dense core
-        );
         for p in &arena.particles {
-            if p.kind == ParticleKind::Water && p.electrified > 0.0 {
-                let c = to_s(p.pos);
-                painter.rect_filled(
-                    EguiRect::from_center_size(c, EguiVec2::splat(6.0 * scale)),
-                    Rounding::ZERO,
-                    Color32::from_rgb(255, 244, 96),
+            match p.kind {
+                ParticleKind::Water => splat_field(f_water, p.pos, 22.0, 1.05),
+                ParticleKind::Ice => splat_field(f_ice, p.pos, 21.0, 1.15),
+                ParticleKind::Fire => splat_field(f_fire, p.pos, 20.0, 1.10),
+                ParticleKind::BlueFire => splat_field(f_bfire, p.pos, 20.0, 1.15),
+                ParticleKind::AirWave => {
+                    if p.shield_orbit > 0.0 {
+                        let center = arena.benders[p.owner].pos;
+                        let orbit_r = 45.0;
+                        for d_ang in [-0.26f32, -0.13, 0.0, 0.13, 0.26] {
+                            let a = p.orbit_angle + d_ang;
+                            let pt = center + Vec2::new(a.cos() * orbit_r, a.sin() * orbit_r);
+                            splat_field(f_air, pt, 16.0, 0.62);
+                        }
+                    } else {
+                        // Exact same metaball fluid splatting as Water, rendered as translucent white air!
+                        splat_field(f_air, p.pos, 22.0, 1.05);
+                    }
+                }
+                ParticleKind::Steam => splat_field(f_steam, p.pos, 19.0, 0.82),
+                ParticleKind::EarthShard | ParticleKind::Mud => {} // Drawn as crisp boulders / mud blobs below!
+            }
+        }
+
+        // Splat 6-arm Air Vortex (or blazing FIRE TORNADO!) tentacles into the metaball grids!
+        for v in &arena.vortices {
+            let spin = time_sec as f32 * if v.pull { -6.5 } else { 6.5 };
+            for arm in 0..6 {
+                let base_a = spin + arm as f32 * (std::f32::consts::TAU / 6.0);
+                for seg in 1..=6 {
+                    let frac = seg as f32 / 6.0;
+                    let a = base_a + frac * 1.15 * if v.pull { 1.0 } else { -1.0 };
+                    let r = v.radius * frac;
+                    let pt = v.pos + Vec2::new(a.cos() * r, a.sin() * r);
+                    if v.on_fire {
+                        splat_field(f_fire, pt, 18.0, 1.05);
+                    } else {
+                        splat_field(f_air, pt, 14.0, 0.78);
+                    }
+                }
+            }
+        }
+
+        if f_steam.dirty {
+            draw_metaball_layer_4(
+                painter, f_steam, ox, oy, scale,
+                0.32, 0.68, 1.15, 1.75,
+                Color32::from_rgba_unmultiplied(186, 198, 212, 95),
+                Color32::from_rgba_unmultiplied(210, 220, 232, 145),
+                Color32::from_rgba_unmultiplied(228, 236, 246, 185),
+                Color32::from_rgba_unmultiplied(244, 248, 254, 210),
+            );
+        }
+
+        if f_air.dirty {
+            draw_metaball_layer_4(
+                painter, f_air, ox, oy, scale,
+                0.38, 0.74, 1.32, 2.05,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 95),  // bright translucent white crest (water-style)
+                Color32::from_rgba_unmultiplied(242, 248, 255, 135), // translucent white rim
+                Color32::from_rgba_unmultiplied(226, 236, 248, 165), // translucent white body
+                Color32::from_rgba_unmultiplied(208, 222, 238, 190), // denser translucent white core
+            );
+        }
+
+        if f_water.dirty {
+            draw_metaball_layer_4(
+                painter, f_water, ox, oy, scale,
+                0.38, 0.74, 1.32, 2.05,
+                Color32::from_rgb(122, 216, 255), // bright aqua surface crest
+                Color32::from_rgb(46, 162, 250),  // vivid liquid rim
+                Color32::from_rgb(24, 114, 228),  // rich ocean blue body
+                Color32::from_rgb(14, 78, 178),   // deep dense core
+            );
+            let mut elec_mesh = Mesh::default();
+            let sz = EguiVec2::splat(6.0 * scale);
+            let elec_col = Color32::from_rgb(255, 244, 96);
+            for p in &arena.particles {
+                if p.kind == ParticleKind::Water && p.electrified > 0.0 {
+                    elec_mesh.add_colored_rect(EguiRect::from_center_size(to_s(p.pos), sz), elec_col);
+                }
+            }
+            if !elec_mesh.indices.is_empty() {
+                painter.add(Shape::mesh(elec_mesh));
+            }
+        }
+
+        if f_ice.dirty {
+            draw_metaball_layer_4(
+                painter, f_ice, ox, oy, scale,
+                0.36, 0.72, 1.30, 1.95,
+                Color32::from_rgb(236, 250, 255),
+                Color32::from_rgb(164, 228, 255),
+                Color32::from_rgb(104, 192, 242),
+                Color32::from_rgb(66, 152, 216),
+            );
+        }
+
+        // 4.2 DYNAMIC LIGHTING PASS (batched into 1 Mesh with precomputed 12-gon discs!)
+        let light_boost = match time_of_day {
+            TimeOfDay::Day => 0.35f32,
+            TimeOfDay::Evening => 0.72f32,
+            TimeOfDay::Night => 1.15f32,
+        };
+        let mut light_mesh = Mesh::default();
+        let fire_outer_a = (30.0 * light_boost) as u8;
+        let fire_inner_a = (42.0 * light_boost) as u8;
+        let bfire_outer_a = (34.0 * light_boost) as u8;
+        let bfire_inner_a = (48.0 * light_boost) as u8;
+        let fire_outer_c = Color32::from_rgba_unmultiplied(255, 118, 28, fire_outer_a);
+        let fire_inner_c = Color32::from_rgba_unmultiplied(255, 186, 62, fire_inner_a);
+        let bfire_outer_c = Color32::from_rgba_unmultiplied(44, 178, 255, bfire_outer_a);
+        let bfire_inner_c = Color32::from_rgba_unmultiplied(142, 232, 255, bfire_inner_a);
+        let lava_c = Color32::from_rgba_unmultiplied(255, 96, 24, (36.0 * light_boost) as u8);
+        let bolt_c = Color32::from_rgba_unmultiplied(255, 238, 120, (46.0 * light_boost) as u8);
+        for (idx, p) in arena.particles.iter().enumerate() {
+            if idx % 2 != 0 && arena.particles.len() > 80 {
+                continue;
+            }
+            match p.kind {
+                ParticleKind::Fire => {
+                    let c = to_s(p.pos);
+                    mesh_disc(&mut light_mesh, c, 58.0 * scale, fire_outer_c);
+                    mesh_disc(&mut light_mesh, c, 28.0 * scale, fire_inner_c);
+                }
+                ParticleKind::BlueFire => {
+                    let c = to_s(p.pos);
+                    mesh_disc(&mut light_mesh, c, 64.0 * scale, bfire_outer_c);
+                    mesh_disc(&mut light_mesh, c, 30.0 * scale, bfire_inner_c);
+                }
+                ParticleKind::EarthShard if p.temp > 220.0 => {
+                    mesh_disc(&mut light_mesh, to_s(p.pos), 42.0 * scale, lava_c);
+                }
+                _ => {}
+            }
+        }
+        for blk in &arena.blocks {
+            if blk.heat > 0.35 {
+                let a = (blk.heat.clamp(0.0, 1.0) * 48.0 * light_boost) as u8;
+                mesh_disc(
+                    &mut light_mesh,
+                    to_s(blk.pos),
+                    (blk.w.max(blk.h) * 1.4) * scale,
+                    Color32::from_rgba_unmultiplied(255, 112, 24, a),
                 );
             }
         }
-    }
+        for bolt in &arena.bolts {
+            for pt in bolt.points.iter().step_by(2) {
+                mesh_disc(&mut light_mesh, to_s(*pt), 82.0 * scale, bolt_c);
+            }
+        }
+        if !light_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(light_mesh));
+        }
 
-    if has_ice {
-        draw_metaball_layer_4(
-            painter, &f_ice, ox, oy, scale,
-            0.36, 0.72, 1.30, 1.95,
-            Color32::from_rgb(236, 250, 255),
-            Color32::from_rgb(164, 228, 255),
-            Color32::from_rgb(104, 192, 242),
-            Color32::from_rgb(66, 152, 216),
-        );
-    }
-
-    // 4.2 DYNAMIC LIGHTING PASS (Fire, BlueFire, Molten Lava, Lightning & Avatar glow — dramatic at Evening/Night!)
-    let light_boost = match time_of_day {
-        TimeOfDay::Day => 0.35f32,
-        TimeOfDay::Evening => 0.72f32,
-        TimeOfDay::Night => 1.15f32,
-    };
-    for (idx, p) in arena.particles.iter().enumerate() {
-        if idx % 2 != 0 && arena.particles.len() > 80 {
-            continue;
-        }
-        match p.kind {
-            ParticleKind::Fire => {
-                let c = to_s(p.pos);
-                painter.circle_filled(c, 58.0 * scale, Color32::from_rgba_unmultiplied(255, 118, 28, (30.0 * light_boost) as u8));
-                painter.circle_filled(c, 28.0 * scale, Color32::from_rgba_unmultiplied(255, 186, 62, (42.0 * light_boost) as u8));
-            }
-            ParticleKind::BlueFire => {
-                let c = to_s(p.pos);
-                painter.circle_filled(c, 64.0 * scale, Color32::from_rgba_unmultiplied(44, 178, 255, (34.0 * light_boost) as u8));
-                painter.circle_filled(c, 30.0 * scale, Color32::from_rgba_unmultiplied(142, 232, 255, (48.0 * light_boost) as u8));
-            }
-            ParticleKind::EarthShard if p.temp > 220.0 => {
-                let c = to_s(p.pos);
-                painter.circle_filled(c, 42.0 * scale, Color32::from_rgba_unmultiplied(255, 96, 24, (36.0 * light_boost) as u8));
-            }
-            _ => {}
-        }
-    }
-    for blk in &arena.blocks {
-        if blk.heat > 0.35 {
-            let c = to_s(blk.pos);
-            let a = (blk.heat.clamp(0.0, 1.0) * 48.0 * light_boost) as u8;
-            painter.circle_filled(c, (blk.w.max(blk.h) * 1.4) * scale, Color32::from_rgba_unmultiplied(255, 112, 24, a));
-        }
-    }
-    for bolt in &arena.bolts {
-        for pt in bolt.points.iter().step_by(2) {
-            painter.circle_filled(
-                to_s(*pt),
-                82.0 * scale,
-                Color32::from_rgba_unmultiplied(255, 238, 120, (46.0 * light_boost) as u8),
+        if f_fire.dirty {
+            draw_metaball_layer_4(
+                painter, f_fire, ox, oy, scale,
+                0.36, 0.70, 1.22, 1.85,
+                Color32::from_rgb(198, 46, 16),   // dark crimson outline
+                Color32::from_rgb(255, 128, 20),  // vivid orange flame
+                Color32::from_rgb(255, 214, 58),  // bright yellow inner
+                Color32::from_rgb(255, 250, 196), // white-hot core
             );
         }
-    }
 
-    if has_fire {
-        draw_metaball_layer_4(
-            painter, &f_fire, ox, oy, scale,
-            0.36, 0.70, 1.22, 1.85,
-            Color32::from_rgb(198, 46, 16),   // dark crimson outline
-            Color32::from_rgb(255, 128, 20),  // vivid orange flame
-            Color32::from_rgb(255, 214, 58),  // bright yellow inner
-            Color32::from_rgb(255, 250, 196), // white-hot core
-        );
-    }
+        if f_bfire.dirty {
+            draw_metaball_layer_4(
+                painter, f_bfire, ox, oy, scale,
+                0.36, 0.70, 1.22, 1.85,
+                Color32::from_rgb(18, 86, 212),
+                Color32::from_rgb(48, 186, 255),
+                Color32::from_rgb(156, 236, 255),
+                Color32::from_rgb(240, 252, 255),
+            );
+        }
+    });
 
-    if has_bfire {
-        draw_metaball_layer_4(
-            painter, &f_bfire, ox, oy, scale,
-            0.36, 0.70, 1.22, 1.85,
-            Color32::from_rgb(18, 86, 212),
-            Color32::from_rgb(48, 186, 255),
-            Color32::from_rgb(156, 236, 255),
-            Color32::from_rgb(240, 252, 255),
-        );
-    }
-
-    // 4.5 Physical Earth Shards (shattered rock chunks & orbiting rock armor!)
+    // 4.5 Physical Earth Shards + Rotated Rigid-Body Earth Blocks batched into one Mesh!
+    let mut rock_mesh = Mesh::default();
     for p in &arena.particles {
         if p.kind == ParticleKind::EarthShard {
             let r = p.radius * scale;
@@ -784,11 +936,10 @@ pub fn draw_arena(
             } else {
                 (Color32::from_rgb(138, 100, 68), Color32::from_rgb(56, 38, 26), Color32::from_rgb(174, 134, 96))
             };
-            painter.rect_filled(rect, Rounding::same(1.5), s_fill);
-            painter.rect_stroke(rect, Rounding::same(1.5), Stroke::new(1.6_f32, s_stroke));
-            painter.rect_filled(
+            rock_mesh.add_colored_rect(rect, s_fill);
+            mesh_rect_outline(&mut rock_mesh, rect, 1.6_f32, s_stroke);
+            rock_mesh.add_colored_rect(
                 EguiRect::from_min_size(rect.min + EguiVec2::splat(1.5), EguiVec2::splat((r * 0.65).max(2.0))),
-                Rounding::ZERO,
                 s_hi,
             );
         } else if p.kind == ParticleKind::Mud {
@@ -799,7 +950,7 @@ pub fn draw_arena(
         }
     }
 
-    // 5. True Rotated Rigid-Body Earth Blocks (beveled shading, damage cracks, molten glow!)
+    // 5. True Rotated Rigid-Body Earth Blocks (batched fill quad, borders, bevels & cracks!)
     for blk in &arena.blocks {
         let h_t = blk.heat.clamp(0.0, 1.0);
         let (fill, hi, border) = if blk.is_obsidian {
@@ -825,21 +976,22 @@ pub fn draw_arena(
         let (sin_a, cos_a) = blk.angle.sin_cos();
         let hw = blk.w * 0.5;
         let hh = blk.h * 0.5;
-        let corners = vec![
-            to_s(rot_pt(blk.pos, -hw, -hh, cos_a, sin_a)),
-            to_s(rot_pt(blk.pos, hw, -hh, cos_a, sin_a)),
-            to_s(rot_pt(blk.pos, hw, hh, cos_a, sin_a)),
-            to_s(rot_pt(blk.pos, -hw, hh, cos_a, sin_a)),
-        ];
-        painter.add(Shape::convex_polygon(corners, fill, Stroke::new(2.0_f32, border)));
+        let q0 = to_s(rot_pt(blk.pos, -hw, -hh, cos_a, sin_a));
+        let q1 = to_s(rot_pt(blk.pos, hw, -hh, cos_a, sin_a));
+        let q2 = to_s(rot_pt(blk.pos, hw, hh, cos_a, sin_a));
+        let q3 = to_s(rot_pt(blk.pos, -hw, hh, cos_a, sin_a));
+        mesh_quad(&mut rock_mesh, q0, q1, q2, q3, fill);
+        mesh_segment(&mut rock_mesh, q0, q1, 2.0, border);
+        mesh_segment(&mut rock_mesh, q1, q2, 2.0, border);
+        mesh_segment(&mut rock_mesh, q2, q3, 2.0, border);
+        mesh_segment(&mut rock_mesh, q3, q0, 2.0, border);
 
         let inner_tl = to_s(rot_pt(blk.pos, -hw + 3.0, -hh + 3.0, cos_a, sin_a));
         let inner_tr = to_s(rot_pt(blk.pos, hw - 3.0, -hh + 3.0, cos_a, sin_a));
         let inner_bl = to_s(rot_pt(blk.pos, -hw + 3.0, hh - 3.0, cos_a, sin_a));
-        painter.line_segment([inner_tl, inner_tr], Stroke::new(2.0_f32, hi));
-        painter.line_segment([inner_tl, inner_bl], Stroke::new(2.0_f32, hi));
+        mesh_segment(&mut rock_mesh, inner_tl, inner_tr, 2.0, hi);
+        mesh_segment(&mut rock_mesh, inner_tl, inner_bl, 2.0, hi);
 
-        // Crack lines when damaged or superheated
         if blk.hp < blk.max_hp * 0.65 || h_t > 0.4 {
             let crack_col = if h_t > 0.4 {
                 Color32::from_rgb(255, 224, 88)
@@ -849,19 +1001,28 @@ pub fn draw_arena(
             let c0 = to_s(rot_pt(blk.pos, -hw * 0.4, -hh * 0.35, cos_a, sin_a));
             let c1 = to_s(rot_pt(blk.pos, 0.0, 2.0, cos_a, sin_a));
             let c2 = to_s(rot_pt(blk.pos, hw * 0.45, hh * 0.3, cos_a, sin_a));
-            painter.line_segment([c0, c1], Stroke::new(1.6_f32, crack_col));
-            painter.line_segment([c1, c2], Stroke::new(1.6_f32, crack_col));
+            mesh_segment(&mut rock_mesh, c0, c1, 1.6, crack_col);
+            mesh_segment(&mut rock_mesh, c1, c2, 1.6, crack_col);
         }
+    }
+    if !rock_mesh.indices.is_empty() {
+        painter.add(Shape::mesh(rock_mesh));
     }
 
     // 6. Jagged Golden-Yellow Lightning Bolts
-    for bolt in &arena.bolts {
-        if bolt.points.len() >= 2 {
-            let pts: Vec<Pos2> = bolt.points.iter().map(|&p| to_s(p)).collect();
-            painter.add(Shape::line(pts.clone(), Stroke::new(6.5_f32, Color32::from_rgba_unmultiplied(190, 128, 12, 160))));
-            painter.add(Shape::line(pts.clone(), Stroke::new(3.6_f32, Color32::from_rgb(255, 226, 56))));
-            painter.add(Shape::line(pts, Stroke::new(1.6_f32, Color32::from_rgb(255, 254, 220))));
-        }
+    if !arena.bolts.is_empty() {
+        RENDER_SCRATCH.with(|cell| {
+            let pts = &mut cell.borrow_mut().pts;
+            for bolt in &arena.bolts {
+                if bolt.points.len() >= 2 {
+                    pts.clear();
+                    pts.extend(bolt.points.iter().map(|&p| to_s(p)));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(6.5_f32, Color32::from_rgba_unmultiplied(190, 128, 12, 160))));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(3.6_f32, Color32::from_rgb(255, 226, 56))));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(1.6_f32, Color32::from_rgb(255, 254, 220))));
+                }
+            }
+        });
     }
 
     // 6b. Solar Beams (Plasma Lasers), Fire Mines & Mist / Sandstorm Clouds
@@ -905,15 +1066,12 @@ pub fn draw_arena(
         draw_bender(painter, b, scale, &to_s, &rect_s, time_sec);
     }
 
-    // 8. VFX Sparks, Droplets, Embers & Rock Dust!
+    // 8. VFX Sparks & Dynamic Weather Batched in a Single Mesh
+    let mut fx_mesh = Mesh::default();
     for sp in &arena.vfx {
         let a = ((sp.life / sp.max_life.max(0.01)).clamp(0.0, 1.0) * 235.0) as u8;
         let sz = sp.size * scale;
-        painter.rect_filled(
-            EguiRect::from_center_size(to_s(sp.pos), EguiVec2::splat(sz)),
-            Rounding::ZERO,
-            rgb(sp.color, a),
-        );
+        fx_mesh.add_colored_rect(EguiRect::from_center_size(to_s(sp.pos), EguiVec2::splat(sz)), rgb(sp.color, a));
     }
 
     // 9. Floating Damage Numbers
@@ -936,32 +1094,36 @@ pub fn draw_arena(
         );
     }
 
-    // 9b. Dynamic Weather Visual Overlay (Rain, Snow, Storm)
+    // 9b. Dynamic Weather Visual Overlay (Rain, Snow, Storm) batched into fx_mesh
     match arena.weather {
         Weather::Rain | Weather::Storm => {
             let count = if arena.weather == Weather::Storm { 95 } else { 55 };
             let slant = if arena.weather == Weather::Storm { 14.0 } else { 5.0 };
+            let rcol = Color32::from_rgba_unmultiplied(178, 216, 255, 115);
             for i in 0..count {
                 let rx = (i as f32 * 97.3 + time_sec as f32 * (260.0 + slant * 25.0)) % WORLD_W;
                 let ry = (i as f32 * 131.7 + time_sec as f32 * 820.0) % WORLD_H;
-                painter.line_segment(
-                    [to_s(Vec2::new(rx, ry)), to_s(Vec2::new(rx + slant, ry + 20.0))],
-                    Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(178, 216, 255, 115)),
+                mesh_segment(
+                    &mut fx_mesh,
+                    to_s(Vec2::new(rx, ry)),
+                    to_s(Vec2::new(rx + slant, ry + 20.0)),
+                    1.3_f32,
+                    rcol,
                 );
             }
         }
         Weather::Snow => {
+            let scol = Color32::from_rgba_unmultiplied(240, 248, 255, 195);
             for i in 0..65 {
                 let sx = (i as f32 * 113.1 + (time_sec as f32 * 45.0) + (time_sec as f32 * 2.0 + i as f32).sin() * 22.0).rem_euclid(WORLD_W);
                 let sy = (i as f32 * 89.7 + time_sec as f32 * 110.0) % WORLD_H;
-                painter.rect_filled(
-                    rect_s(sx, sy, 4.0, 4.0),
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(240, 248, 255, 195),
-                );
+                fx_mesh.add_colored_rect(rect_s(sx, sy, 4.0, 4.0), scol);
             }
         }
         Weather::Clear => {}
+    }
+    if !fx_mesh.indices.is_empty() {
+        painter.add(Shape::mesh(fx_mesh));
     }
 
     // 10. Top-Right HUD Overlay
@@ -1045,14 +1207,16 @@ pub fn draw_podium_ceremony(
 
     draw_scenic_background(painter, time_of_day, time_sec, scale, &to_s, &rect_s);
 
-    // 2. Grass Island Stage
-    for col in 0..TERRAIN_COLS {
-        let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
+    // 2. Grass Island Stage (batched into 1 Mesh)
+    {
+        let mut stage_mesh = Mesh::default();
+        let w = TERRAIN_COLS as f32 * TERRAIN_COL_W + 0.5;
         let top_y = FLOOR_Y;
         let h = WORLD_H - top_y;
-        painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.5, h), Rounding::ZERO, Color32::from_rgb(110, 80, 56));
-        painter.rect_filled(rect_s(x, top_y, TERRAIN_COL_W + 0.5, 9.0), Rounding::ZERO, Color32::from_rgb(94, 174, 62));
-        painter.rect_filled(rect_s(x, top_y + 9.0, TERRAIN_COL_W + 0.5, 4.0), Rounding::ZERO, Color32::from_rgb(64, 126, 44));
+        stage_mesh.add_colored_rect(rect_s(STAGE_LEFT, top_y, w, h), Color32::from_rgb(110, 80, 56));
+        stage_mesh.add_colored_rect(rect_s(STAGE_LEFT, top_y, w, 9.0), Color32::from_rgb(94, 174, 62));
+        stage_mesh.add_colored_rect(rect_s(STAGE_LEFT, top_y + 9.0, w, 4.0), Color32::from_rgb(64, 126, 44));
+        painter.add(Shape::mesh(stage_mesh));
     }
 
     // 3. The 3 Stepped Championship Pedestals (#2 Silver, #1 Gold, #3 Bronze)
@@ -1076,58 +1240,63 @@ pub fn draw_podium_ceremony(
         );
     }
 
-    // 4. Real 240x135 Elemental Metaballs (Water waves, Blue Fire jets, Air gusts, Ice!)
-    let n_cells = META_W * META_H;
-    let mut f_water = vec![0.0f32; n_cells];
-    let mut f_fire = vec![0.0f32; n_cells];
-    let mut f_bfire = vec![0.0f32; n_cells];
-    let mut f_air = vec![0.0f32; n_cells];
-    let (mut hw, mut hf, mut hb, mut ha) = (false, false, false, false);
-    for p in &fx_arena.particles {
-        match p.kind {
-            ParticleKind::Water => { hw = true; splat_field(&mut f_water, p.pos, 22.0, 1.05); }
-            ParticleKind::Fire => { hf = true; splat_field(&mut f_fire, p.pos, 20.0, 1.10); }
-            ParticleKind::BlueFire => { hb = true; splat_field(&mut f_bfire, p.pos, 20.0, 1.15); }
-            ParticleKind::AirWave => { ha = true; splat_field(&mut f_air, p.pos, 18.0, 0.90); }
-            _ => {}
+    // 4. Real 240x135 Elemental Metaballs (zero-alloc reused layers)
+    RENDER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare();
+        let [ref mut f_water, _, ref mut f_fire, ref mut f_bfire, ref mut f_air, _] = scratch.layers;
+        for p in &fx_arena.particles {
+            match p.kind {
+                ParticleKind::Water => splat_field(f_water, p.pos, 22.0, 1.05),
+                ParticleKind::Fire => splat_field(f_fire, p.pos, 20.0, 1.10),
+                ParticleKind::BlueFire => splat_field(f_bfire, p.pos, 20.0, 1.15),
+                ParticleKind::AirWave => splat_field(f_air, p.pos, 18.0, 0.90),
+                _ => {}
+            }
         }
-    }
-    if ha {
-        draw_metaball_layer_4(
-            painter, &f_air, ox, oy, scale, 0.32, 0.65, 1.12, 1.70,
-            Color32::from_rgba_unmultiplied(162, 190, 214, 110),
-            Color32::from_rgba_unmultiplied(196, 222, 242, 165),
-            Color32::from_rgba_unmultiplied(226, 242, 254, 205),
-            Color32::from_rgba_unmultiplied(246, 252, 255, 235),
-        );
-    }
-    if hw {
-        draw_metaball_layer_4(
-            painter, &f_water, ox, oy, scale, 0.38, 0.74, 1.32, 2.05,
-            Color32::from_rgb(122, 216, 255), Color32::from_rgb(46, 162, 250),
-            Color32::from_rgb(24, 114, 228), Color32::from_rgb(14, 78, 178),
-        );
-    }
-    if hf {
-        draw_metaball_layer_4(
-            painter, &f_fire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
-            Color32::from_rgb(198, 46, 16), Color32::from_rgb(255, 128, 20),
-            Color32::from_rgb(255, 214, 58), Color32::from_rgb(255, 250, 196),
-        );
-    }
-    if hb {
-        draw_metaball_layer_4(
-            painter, &f_bfire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
-            Color32::from_rgb(18, 86, 212), Color32::from_rgb(48, 186, 255),
-            Color32::from_rgb(156, 236, 255), Color32::from_rgb(240, 252, 255),
-        );
-    }
+        if f_air.dirty {
+            draw_metaball_layer_4(
+                painter, f_air, ox, oy, scale, 0.32, 0.65, 1.12, 1.70,
+                Color32::from_rgba_unmultiplied(162, 190, 214, 110),
+                Color32::from_rgba_unmultiplied(196, 222, 242, 165),
+                Color32::from_rgba_unmultiplied(226, 242, 254, 205),
+                Color32::from_rgba_unmultiplied(246, 252, 255, 235),
+            );
+        }
+        if f_water.dirty {
+            draw_metaball_layer_4(
+                painter, f_water, ox, oy, scale, 0.38, 0.74, 1.32, 2.05,
+                Color32::from_rgb(122, 216, 255), Color32::from_rgb(46, 162, 250),
+                Color32::from_rgb(24, 114, 228), Color32::from_rgb(14, 78, 178),
+            );
+        }
+        if f_fire.dirty {
+            draw_metaball_layer_4(
+                painter, f_fire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
+                Color32::from_rgb(198, 46, 16), Color32::from_rgb(255, 128, 20),
+                Color32::from_rgb(255, 214, 58), Color32::from_rgb(255, 250, 196),
+            );
+        }
+        if f_bfire.dirty {
+            draw_metaball_layer_4(
+                painter, f_bfire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
+                Color32::from_rgb(18, 86, 212), Color32::from_rgb(48, 186, 255),
+                Color32::from_rgb(156, 236, 255), Color32::from_rgb(240, 252, 255),
+            );
+        }
+    });
 
-    // 5. Rising Earth Pillars / Blocks during Earthbender ascent
-    for blk in &fx_arena.blocks {
-        let r = rect_s(blk.pos.x - blk.w * 0.5, blk.pos.y - blk.h * 0.5, blk.w, blk.h);
-        painter.rect_filled(r, Rounding::same(2.0), Color32::from_rgb(136, 98, 68));
-        painter.rect_stroke(r, Rounding::same(2.0), Stroke::new(2.0_f32, Color32::from_rgb(58, 38, 24)));
+    // 5. Rising Earth Pillars / Blocks during Earthbender ascent (batched Mesh)
+    if !fx_arena.blocks.is_empty() {
+        let mut blk_mesh = Mesh::default();
+        let fill = Color32::from_rgb(136, 98, 68);
+        let stroke_col = Color32::from_rgb(58, 38, 24);
+        for blk in &fx_arena.blocks {
+            let r = rect_s(blk.pos.x - blk.w * 0.5, blk.pos.y - blk.h * 0.5, blk.w, blk.h);
+            blk_mesh.add_colored_rect(r, fill);
+            mesh_rect_outline(&mut blk_mesh, r, 2.0, stroke_col);
+        }
+        painter.add(Shape::mesh(blk_mesh));
     }
 
     // 6. Draw all 3 Medalists!
@@ -1135,14 +1304,19 @@ pub fn draw_podium_ceremony(
         draw_bender(painter, b, scale, &to_s, &rect_s, time_sec);
     }
 
-    // 7. Celebratory VFX Fireworks & Elemental Sparks!
-    for sp in &fx_arena.vfx {
-        let a = ((sp.life / sp.max_life.max(0.01)).clamp(0.0, 1.0) * 245.0) as u8;
-        painter.rect_filled(
-            EguiRect::from_center_size(to_s(sp.pos), EguiVec2::splat(sp.size * scale)),
-            Rounding::ZERO,
-            rgb(sp.color, a),
-        );
+    // 7. Celebratory VFX Fireworks & Elemental Sparks! (batched Mesh)
+    if !fx_arena.vfx.is_empty() {
+        let mut vfx_mesh = Mesh::default();
+        for sp in &fx_arena.vfx {
+            let a = ((sp.life / sp.max_life.max(0.01)).clamp(0.0, 1.0) * 245.0) as u8;
+            vfx_mesh.add_colored_rect(
+                EguiRect::from_center_size(to_s(sp.pos), EguiVec2::splat(sp.size * scale)),
+                rgb(sp.color, a),
+            );
+        }
+        if !vfx_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(vfx_mesh));
+        }
     }
 
     // 8. Champion Title Banner
@@ -1173,24 +1347,23 @@ fn draw_bender(
         let (sin_a, cos_a) = b.ko_angle.sin_cos();
         let hw = BENDER_W * 0.5;
         let hh = BENDER_H * 0.5;
-        let body = vec![
-            to_s(rot_pt(b.pos, -hw, -hh, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, hw, -hh, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, hw, hh, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, -hw, hh, cos_a, sin_a)),
-        ];
-        painter.add(Shape::convex_polygon(
-            body,
-            Color32::from_rgb(128, 132, 138),
-            Stroke::new(2.0_f32, Color32::from_rgb(28, 30, 36)),
-        ));
-        let face = vec![
-            to_s(rot_pt(b.pos, -hw + 2.0, -hh + 2.0, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, hw - 2.0, -hh + 2.0, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, hw - 2.0, -hh + 20.0, cos_a, sin_a)),
-            to_s(rot_pt(b.pos, -hw + 2.0, -hh + 20.0, cos_a, sin_a)),
-        ];
-        painter.add(Shape::convex_polygon(face, Color32::from_rgb(178, 182, 188), Stroke::NONE));
+        let b0 = to_s(rot_pt(b.pos, -hw, -hh, cos_a, sin_a));
+        let b1 = to_s(rot_pt(b.pos, hw, -hh, cos_a, sin_a));
+        let b2 = to_s(rot_pt(b.pos, hw, hh, cos_a, sin_a));
+        let b3 = to_s(rot_pt(b.pos, -hw, hh, cos_a, sin_a));
+        let f0 = to_s(rot_pt(b.pos, -hw + 2.0, -hh + 2.0, cos_a, sin_a));
+        let f1 = to_s(rot_pt(b.pos, hw - 2.0, -hh + 2.0, cos_a, sin_a));
+        let f2 = to_s(rot_pt(b.pos, hw - 2.0, -hh + 20.0, cos_a, sin_a));
+        let f3 = to_s(rot_pt(b.pos, -hw + 2.0, -hh + 20.0, cos_a, sin_a));
+        let mut mesh = Mesh::default();
+        mesh_quad(&mut mesh, b0, b1, b2, b3, Color32::from_rgb(128, 132, 138));
+        let border = Color32::from_rgb(28, 30, 36);
+        mesh_segment(&mut mesh, b0, b1, 2.0, border);
+        mesh_segment(&mut mesh, b1, b2, 2.0, border);
+        mesh_segment(&mut mesh, b2, b3, 2.0, border);
+        mesh_segment(&mut mesh, b3, b0, 2.0, border);
+        mesh_quad(&mut mesh, f0, f1, f2, f3, Color32::from_rgb(178, 182, 188));
+        painter.add(Shape::mesh(mesh));
         return;
     }
 
@@ -1313,13 +1486,15 @@ fn draw_bender(
         }
         // Diamond crosshair for Left Cursor so it never visually blends into the circular Right Cursor!
         let dr = (7.2 * pwr2.sqrt()) * scale;
-        let diamond = vec![
-            Pos2::new(cur2_s.x, cur2_s.y - dr),
-            Pos2::new(cur2_s.x + dr, cur2_s.y),
-            Pos2::new(cur2_s.x, cur2_s.y + dr),
-            Pos2::new(cur2_s.x - dr, cur2_s.y),
-        ];
-        painter.add(Shape::closed_line(diamond, Stroke::new(2.0_f32, l_col)));
+        let top = Pos2::new(cur2_s.x, cur2_s.y - dr);
+        let right = Pos2::new(cur2_s.x + dr, cur2_s.y);
+        let bottom = Pos2::new(cur2_s.x, cur2_s.y + dr);
+        let left = Pos2::new(cur2_s.x - dr, cur2_s.y);
+        let d_stroke = Stroke::new(2.0_f32, l_col);
+        painter.line_segment([top, right], d_stroke);
+        painter.line_segment([right, bottom], d_stroke);
+        painter.line_segment([bottom, left], d_stroke);
+        painter.line_segment([left, top], d_stroke);
         painter.text(
             Pos2::new(cur2_s.x, cur2_s.y - dr - 7.0 * scale),
             egui::Align2::CENTER_CENTER,
