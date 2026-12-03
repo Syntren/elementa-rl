@@ -481,7 +481,7 @@ impl PodiumCeremony {
                             max_hp: 100.0,
                             heat: 0.0,
                             ttl: 1.0,
-                                                    is_ice: false, wet: 0.0, is_obsidian: false,
+                                                    is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
                         });
                     }
                     Element::Fire => {
@@ -959,6 +959,10 @@ impl ElementaApp {
                 // Dedicated ergonomic key for Fire Sustain & Blue Fire Compression
                 act.bend_mode = 2;
                 act.cursor_power = 2;
+            } else if i.key_down(egui::Key::X) {
+                // Dedicated ergonomic key for EarthBlock Cleave (split in half) / Precise Phase Melt
+                act.bend_mode = 3;
+                act.cursor_power = 0;
             } else if pointer_in_arena && i.pointer.primary_down() {
                 // Hold LMB inside arena viewport to magnetize / sustain element at mouse cursor
                 act.bend_mode = 2;
@@ -2029,7 +2033,7 @@ impl eframe::App for ElementaApp {
                                 if ui.small_button("+Earth").clicked() {
                                     self.arena.blocks.push(EarthBlock {
                                         owner: 0, pos: Vec2::new(960.0, 720.0), vel: Vec2::ZERO, w: 54.0, h: 52.0,
-                                        angle: 0.0, ang_vel: 0.0, hp: 55.0, max_hp: 55.0, heat: 0.0, ttl: 30.0, is_ice: false, wet: 0.0, is_obsidian: false,
+                                        angle: 0.0, ang_vel: 0.0, hp: 180.0, max_hp: 180.0, heat: 0.0, ttl: 30.0, is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
                                     });
                                 }
                                 if ui.small_button("+Fire").clicked() {
@@ -2041,7 +2045,7 @@ impl eframe::App for ElementaApp {
                         }
                         if self.human_p1 {
                             ui.label(
-                                egui::RichText::new("A/D Move • W/Space Jump • Mouse Aim + LMB Sustain • B Blue Compress • Shift Overdrive • 1-6/JKLUI Bend • G/H Shape • RMB Dual")
+                                egui::RichText::new("A/D Move • W/Space Jump • Mouse Aim + LMB Sustain • B Blue/Basalt • X Cleave • Shift Overdrive • 1-6/JKLUI Bend • G/H Shape • RMB Dual")
                                     .color(TEXT_MUTED)
                                     .size(10.5),
                             );

@@ -382,7 +382,7 @@ fn earth_shards_are_persistent_and_earth_bender_collides_with_own_block() {
         max_hp: 50.0,
         heat: 0.0,
         ttl: 10.0,
-        is_ice: false, wet: 0.0, is_obsidian: false,
+        is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
     });
     let blk_left = arena.blocks.last().unwrap().pos.x - 22.0;
     for _ in 0..8 {
@@ -616,7 +616,7 @@ fn v014_steam_persistence_condense_wet_ground_melt_and_heat_drain_work() {
         max_hp: 60.0,
         heat: 0.9,
         ttl: 8.0,
-        is_ice: false, wet: 0.0, is_obsidian: false,
+        is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
     });
     let drain_act = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
     f_arena.step([drain_act, Action::default()]);
@@ -637,7 +637,7 @@ fn v015_mud_wet_block_obsidian_storm_cloud_meteor_and_batch4_work() {
     arena.blocks.push(EarthBlock {
         owner: 1, pos: cpos + Vec2::new(140.0, -40.0), vel: Vec2::ZERO,
         w: 44.0, h: 44.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
-        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.85, is_obsidian: false,
+        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.85, is_obsidian: false, is_basalt: false,
     });
     let pull = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
     arena.step([pull, Action::default()]);
@@ -649,7 +649,7 @@ fn v015_mud_wet_block_obsidian_storm_cloud_meteor_and_batch4_work() {
     q_arena.blocks.push(EarthBlock {
         owner: 1, pos: Vec2::new(960.0, 740.0), vel: Vec2::ZERO,
         w: 50.0, h: 50.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
-        heat: 0.90, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false,
+        heat: 0.90, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
     });
     q_arena.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(960.0, 740.0), Vec2::ZERO, 9.0, 5.0));
     q_arena.step([Action::default(), Action::default()]);
@@ -713,7 +713,7 @@ fn v016_flick_dual_synergy_counter_bend_shape_and_tilt_work() {
     t_arena.blocks.push(EarthBlock {
         owner: 1, pos: target_pt, vel: Vec2::ZERO,
         w: 44.0, h: 44.0, angle: 0.0, ang_vel: 0.0, hp: 60.0, max_hp: 60.0,
-        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false,
+        heat: 0.0, ttl: 8.0, is_ice: false, wet: 0.0, is_obsidian: false, is_basalt: false,
     });
     let hijack_tilt = Action {
         move_dir: 1, jump: 0,
@@ -899,6 +899,7 @@ fn particle_shields_intercept_projectiles_and_blocks() {
         is_ice: false,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     });
     b.step([Action::default(), Action::default()]);
     assert_eq!(b.blocks[0].owner, 0, "BlueFire shield must deflect & reclaim enemy EarthBlock");
@@ -953,6 +954,7 @@ fn controlled_water_lift_no_bounce_pit_ejection_and_no_debris_dupe() {
         is_ice: false,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     });
     ae.step([Action::default(), Action::default()]);
     assert!(ae.blocks.is_empty(), "Small debris EarthBlock (w<=30) must not spawn duplicate sub-blocks on shatter");
@@ -1188,6 +1190,7 @@ fn v018_blue_fire_compression_melts_ice_shatters_blocks_pierces_fire_and_recoils
         is_ice: true,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     });
     for _ in 0..3 {
         arena2.particles.push(ElemParticle::new(
@@ -1230,6 +1233,7 @@ fn v018_water_hydrodynamics_slows_objects_sweeps_fighters_and_preserves_owner_su
         is_ice: false,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     };
     a_air.blocks.push(blk_template.clone());
 
@@ -1365,6 +1369,7 @@ fn v018_ice_brittle_stress_fractures_into_shards_solid_collision_and_melts() {
         is_ice: true,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     });
     ab.benders[0].pos = Vec2::new(b0.x, FLOOR_Y - 28.0 - 26.0);
     ab.benders[0].vel = Vec2::new(0.0, 20.0);
@@ -1442,6 +1447,7 @@ fn v018_swept_anti_tunneling_sensors_sensei_and_checkpoint_compat() {
         is_ice: false,
         wet: 0.0,
         is_obsidian: false,
+        is_basalt: false,
     });
     // Positioned right before wall at 1150 px/s -> would step ~19.2px cleanly past an 18px wall without swept check!
     arena.particles.push(ElemParticle::new(
@@ -1689,4 +1695,136 @@ fn v018_air_sustain_containment_vortex_and_deflection() {
         arena.particles.iter().any(|p| p.kind == ParticleKind::AirWave && p.owner == 0 && p.vel.x > 400.0),
         "Mode 1 launch must flick sustained AirWaves forward at high velocity"
     );
+}
+
+#[test]
+fn v018_earth_massive_boulder_cleave_spike_basalt_shockwave_and_shrapnel() {
+    use elementa_rl::sim::{FLOOR_Y, ParticleKind, TERRAIN_COLS};
+
+    // 1. Massive Boulder (Mode 1 Overdrive) + Block Cleave (Mode 3 Precise / X)
+    let mut arena = Arena::new(Element::Earth, Element::Fire, false);
+    arena.particles.clear();
+    arena.step([
+        Action { bend_mode: 1, cursor_range: 5, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert_eq!(arena.blocks.len(), 1, "Mode 1 Overdrive should carve a Massive Boulder");
+    let big_mass = arena.blocks[0].mass();
+    let orig_area = arena.blocks[0].w * arena.blocks[0].h;
+    assert!(orig_area >= 6000.0 && big_mass >= 4.0, "Massive boulder area/mass too small: area={}, mass={}", orig_area, big_mass);
+    assert!(arena.terrain_depth.iter().any(|&d| d > 50.0), "Massive boulder should leave deep crater");
+
+    // Cleave it in half using Mode 3 Precise (power=0, Play P1 'X')
+    let bpos = arena.blocks[0].pos;
+    arena.benders[0].pos = bpos + Vec2::new(-75.0, 0.0);
+    arena.benders[0].chi = 100.0;
+    arena.step([
+        Action { bend_mode: 3, cursor_range: 0, cursor_angle: 0, cursor_power: 0, ..Default::default() },
+        Action::default(),
+    ]);
+    assert_eq!(arena.blocks.len(), 2, "Block Cleave must split 1 boulder into 2 halves");
+    let total_area: f32 = arena.blocks.iter().map(|b| b.w * b.h).sum();
+    assert!((total_area - orig_area).abs() < 20.0, "Cleave must conserve total area ({} vs {})", total_area, orig_area);
+    let sep_vx = (arena.blocks[0].vel.x - arena.blocks[1].vel.x).abs();
+    let sep_vy = (arena.blocks[0].vel.y - arena.blocks[1].vel.y).abs();
+    assert!(sep_vx + sep_vy > 150.0, "Cleaved halves must receive diverging separation impulse");
+
+    // 2. Seismic Spike (Mode 4 Near Overdrive) launches nearby enemy & interrupts Fire Sustain
+    let mut sp_arena = Arena::new(Element::Earth, Element::Fire, false);
+    sp_arena.particles.clear();
+    sp_arena.benders[0].pos.x = 700.0;
+    sp_arena.benders[1].pos.x = 810.0;
+    sp_arena.benders[1].fire_sustain_active = true;
+    sp_arena.step([
+        Action { bend_mode: 4, cursor_range: 1, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert!(
+        sp_arena.blocks.iter().any(|b| b.h >= 95.0 && b.w <= 36.0 && b.vel.y < -200.0),
+        "Seismic Spike should erupt a tall spire rapidly upward"
+    );
+    assert!(sp_arena.benders[0].seismic_spike_cd > 0.0);
+    assert!(sp_arena.benders[1].vel.y < -150.0, "Seismic Spike should launch nearby enemy");
+    assert!(!sp_arena.benders[1].fire_sustain_active, "Seismic Spike should interrupt active sustain");
+
+    // 3. Compressed Basalt Fusion (Mode 2 Overdrive on >=6 EarthShards and >=2 EarthBlocks) + Fire resistance
+    let mut ba = Arena::new(Element::Earth, Element::Fire, false);
+    ba.particles.clear();
+    let p0 = ba.benders[0].pos;
+    let cur = p0 + Vec2::new(225.0, 0.0);
+    for k in 0..6 {
+        ba.particles.push(ElemParticle::new(0, ParticleKind::EarthShard, cur + Vec2::new(k as f32 * 4.0, 0.0), Vec2::ZERO, 7.5, 9999.0));
+    }
+    ba.step([
+        Action { bend_mode: 2, cursor_range: 3, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert_eq!(ba.blocks.len(), 1);
+    assert!(ba.blocks[0].is_basalt, "Mode 2 Overdrive over >=6 shards must forge a Compressed Basalt boulder");
+    assert!(ba.blocks[0].mass() >= 3.0 && ba.blocks[0].hp >= 400.0);
+    // Also verify fusing >=2 EarthBlocks produces a Basalt boulder!
+    let mut b2 = Arena::new(Element::Earth, Element::Fire, false);
+    b2.particles.clear();
+    let cur2 = b2.benders[0].pos + Vec2::new(155.0, 0.0);
+    b2.blocks.push(EarthBlock::new(0, cur2 + Vec2::new(-18.0, 0.0), Vec2::ZERO, 48.0, 42.0, 180.0, false, false));
+    b2.blocks.push(EarthBlock::new(0, cur2 + Vec2::new(18.0, 0.0), Vec2::ZERO, 48.0, 42.0, 180.0, false, false));
+    b2.step([
+        Action { bend_mode: 2, cursor_range: 2, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert_eq!(b2.blocks.len(), 1);
+    assert!(b2.blocks[0].is_basalt, "Mode 2 Overdrive over >=2 clustered EarthBlocks must compress into Basalt");
+    let b_hp0 = ba.blocks[0].hp;
+    for k in 0..8 {
+        ba.particles.push(ElemParticle::new(
+            1,
+            ParticleKind::Fire,
+            ba.blocks[0].pos + Vec2::new(-32.0 - k as f32 * 2.0, 0.0),
+            Vec2::new(500.0, 0.0),
+            9.0,
+            2.0,
+        ));
+    }
+    for _ in 0..5 {
+        ba.step([Action::default(), Action::default()]);
+    }
+    assert!((ba.blocks[0].hp - b_hp0).abs() < 1.0, "Compressed Basalt must resist normal Fire completely");
+
+    // 4. Heavy slam triggers Ground Shockwave knocking up grounded enemy & breaking low Ice
+    let mut sw = Arena::new(Element::Earth, Element::Water, false);
+    sw.particles.clear();
+    sw.benders[1].pos = Vec2::new(830.0, FLOOR_Y - 29.0);
+    sw.benders[1].on_ground = true;
+    let mut ice = ElemParticle::new(1, ParticleKind::Ice, Vec2::new(660.0, FLOOR_Y - 12.0), Vec2::ZERO, 9.0, 6.0);
+    ice.temp = -25.0;
+    sw.particles.push(ice);
+    let mut heavy = EarthBlock::new(0, Vec2::new(760.0, FLOOR_Y - 38.0), Vec2::new(0.0, 420.0), 84.0, 72.0, 420.0, false, true);
+    heavy.ttl = 10.0;
+    sw.blocks.push(heavy);
+    sw.step([Action::default(), Action::default()]);
+    assert!(sw.benders[1].vel.y < -120.0, "Heavy boulder ground slam shockwave must launch grounded enemy");
+    assert!(
+        sw.particles.iter().any(|p| matches!(p.kind, ParticleKind::Ice | ParticleKind::IceShard) && (p.vel.y < -80.0 || p.stress > 0.3)),
+        "Shockwave must disrupt/launch low resting Ice"
+    );
+
+    // 5. Stone Orbit Armor + Shrapnel Burst (Mode 3 near -> Mode 5)
+    let mut oa = Arena::new(Element::Earth, Element::Water, false);
+    oa.particles.clear();
+    let o_pos = oa.benders[0].pos;
+    oa.step([
+        Action { bend_mode: 3, cursor_range: 0, cursor_angle: 0, cursor_power: 1, ..Default::default() },
+        Action::default(),
+    ]);
+    assert!(oa.benders[0].crystal_armor > 0.0, "Near Mode 3 must activate Stone Orbit Armor");
+    assert!(oa.particles.iter().any(|p| p.kind == ParticleKind::EarthShard && p.shield_orbit > 0.0 && (p.pos - o_pos).len() < 120.0));
+    oa.step([
+        Action { bend_mode: 5, cursor_range: 5, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert!(
+        oa.particles.iter().any(|p| p.kind == ParticleKind::EarthShard && p.shield_orbit == 0.0 && p.vel.x > 650.0),
+        "Mode 5 must fire orbiting stone armor as a fast shotgun Shrapnel Burst"
+    );
+    let _ = TERRAIN_COLS;
 }

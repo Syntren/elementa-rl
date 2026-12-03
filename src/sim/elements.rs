@@ -141,11 +141,11 @@ impl Element {
             ],
             Element::Earth => [
                 "Rest",
-                "Earth Block >",
-                "Magnet / Lift <",
-                "Shatter Shards",
-                "Earth Pillar",
-                "Hurl All >",
+                "Block / Monolith >",
+                "Lift / Basalt <",
+                "Shards / Cleave (X)",
+                "Spike / Ripple",
+                "Hurl / Shrapnel >",
                 "Rock Stream >>>",
             ],
             Element::Fire => [

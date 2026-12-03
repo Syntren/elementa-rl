@@ -1026,7 +1026,13 @@ pub fn draw_arena(
     // 5. True Rotated Rigid-Body Earth Blocks (batched fill quad, borders, bevels & cracks!)
     for blk in &arena.blocks {
         let h_t = blk.heat.clamp(0.0, 1.0);
-        let (fill, hi, border) = if blk.is_obsidian {
+        let (fill, hi, border) = if blk.is_basalt {
+            (
+                Color32::from_rgb(lerp_u8(54, 210, h_t), lerp_u8(62, 102, h_t), lerp_u8(76, 46, h_t)),
+                Color32::from_rgb(lerp_u8(122, 255, h_t), lerp_u8(146, 174, h_t), lerp_u8(176, 86, h_t)),
+                Color32::from_rgb(20, 24, 34),
+            )
+        } else if blk.is_obsidian {
             (
                 Color32::from_rgb(36, 26, 56),
                 Color32::from_rgb(138, 92, 224),
