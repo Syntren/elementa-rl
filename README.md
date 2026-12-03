@@ -2,6 +2,13 @@
 
 Pure-Rust physical elemental bending Deep RL (PPO) combat simulation with `wgpu` GPU compute shaders, `egui` Live Neural Lab, and procedural audio.
 
+## What's New in v0.17.0 (Full-Stack Performance Edition)
+- **Zero-Alloc SoA Physics & AVX2 SIMD SPH (`src/sim/`)**: Replaced hot-loop heap allocations with thread-local `SimScratch`, CSR spatial uniform grids with row bitmasks, `wide::f32x8` vectorized Water/Air SPH + wind updates, lazy wind stepping, and bitmask-filtered elemental interactions.
+- **Single-Pass 84-Dim Vision & LPT Vectorized Stepping (`src/sim/`, `src/rl/trainer.rs`)**: Fused 84-dim `observe` and shared 1v1 `observe_both_with_memory()`, zero-copy `Arc` Hall-of-Fame snapshots, 20-task Sensei pretraining, and Longest-Processing-Time-first Rayon scheduling.
+- **Padé SIMD `tanh` & Batched `faer` GEMM PPO/BC (`src/rl/`)**: Vectorized 4-row/4-sample FMA inference, `(7,6)` Padé `f32x8` `tanh`, contiguous batched `faer::linalg::matmul` forward/backward passes in PPO & Sensei BC, zero-alloc Muon orthogonalization, and hardware-aware `ComputeDevice::Auto` selection.
+- **Batched `egui::Mesh` Rendering & Zero-Copy UI (`src/ui/`)**: Per-layer Y-bounds metaball culling (`RenderScratch`) with SIMD empty-row skip, batched sky/terrain/rock/VFX/lighting meshes, single-pass `sample_action_mem_with_trace`, and `Arc<Arena>` instant replay/highlights.
+- See [`OPTIMIZATION_REPORT.md`](OPTIMIZATION_REPORT.md) for the complete Stage 0 → Stage 5 benchmark table (zero mechanical/JSON/visual regressions; all 32 regression tests passing).
+
 ## What's New in v0.16.0
 - **Cursor Flick / Gesture Inertia (`v_cursor`)**: Pulled water, fire, air, and earth blocks inherit the bender's cursor velocity vector, allowing fluid telekinetic arcs and whip-flings.
 - **Dual-Hand Synergy Compression**: Converging Right (`R`) and Left (`L`) cursors within `62px` while both hands are active compresses the element into a signature technique — **Hydro Lance**, **Solar Sphere**, **Grav Orb**, **Monolith**, or **Elemental Nova**.

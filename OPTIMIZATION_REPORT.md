@@ -208,3 +208,54 @@ Before finalizing Stage 3, we benchmarked activation kernels and GEMM backends h
 | `gui_frame/podium_ceremony` (CLI `perf`) | 0.35 ms (`2,833.4 FPS_cpu`) | **0.13 ms** (`7,614.0 FPS_cpu`) | **2.69×** |
 
 - All visual modes (Day / Evening / Night lighting, translucent white AirWave rendering, Podium Ceremony, Dual Cursors) verified via [`gui_rendering_day_evening_night_air_and_podium`](tests/simulation_tests.rs); all 32/32 integration tests and all feature/target checks pass with `0` warnings.
+
+---
+
+## Stage 5: Compilation Profile Audit & Final `v0.17.0` Release Summary
+
+### 1. Build Profile & Release Alignment
+- Audited `[profile.release]` in [`Cargo.toml`](Cargo.toml) (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) alongside [`.cargo/config.toml`](.cargo/config.toml) (`rustflags = ["-C", "target-cpu=native"]`), keeping symbol tables intact for `criterion` / `perf` profiling while enabling native AVX2/FMA/AVX-512 code generation.
+- Updated crate version to **`0.17.0`** in [`Cargo.toml`](Cargo.toml) and aligned version banners/docs across [`src/main.rs`](src/main.rs), [`src/ui/app.rs`](src/ui/app.rs), [`scripts/build_pgo.sh`](scripts/build_pgo.sh), [`notebooks/ElementaRL_Colab_Trainer.ipynb`](notebooks/ElementaRL_Colab_Trainer.ipynb), and [`README.md`](README.md). Saved brain JSON schema (`SavedBrain`, `84+16 -> 192 -> 192`, `60` logits) and Weight Surgery compatibility remain 100% preserved.
+
+### 2. Complete End-to-End Comparison: `v0.16.0` Baseline → `v0.17.0` Final
+
+*(All `v0.17.0` metrics below measured directly on the final `v0.17.0` binary/harness using Criterion and CLI `/usr/bin/time -v` on Intel Core i7-1165G7; earlier stage peaks on less-loaded thermal headroom are noted where informative.)*
+
+| Subsystem / Metric | Tool | `v0.16.0` Baseline | `v0.17.0` Final | Speedup |
+|---|---|---:|---:|---:|
+| `sim_step/idle` | Criterion | 7.33 µs | **602.41 ns** *(Stage 1 peak: 400.9 ns)* | **12.17×** *(up to 18.28×)* |
+| `sim_step/idle` | CLI `perf` | 6.63 µs/step | **0.06 µs/step** (`17.29M steps/s`) | **~110×** |
+| `sim_step/heavy_combat` | Criterion | 178.60 µs | **92.69 µs** *(Stage 1 peak: 85.06 µs)* | **1.93×** *(up to 2.10×)* |
+| `sim_step/heavy_combat` | CLI `perf` | 463.50 µs/step | **177.93 µs/step** (`5,620 steps/s`) | **2.60×** |
+| `observe_84/heavy_84` | Criterion | 1,393.1 ns | **970.85 ns** *(Stage 2 peak: 609.1 ns)* | **1.43×** *(up to 2.29×)* |
+| `observe_84/heavy` | CLI `perf` | 1,358.1 ns | **762.8 ns/obs** (`1.31M obs/s`) | **1.78×** |
+| `observe_100_mem/heavy` | CLI `perf` | 1,264.8 ns *(Crit)* | **690.7 ns/obs** (`1.45M obs/s`) | **1.83×** |
+| `vec_env/parallel_heavy/16` | Criterion | 131.47 ms | **81.76 ms** | **1.61×** |
+| `vec_env/16x1024` | CLI `perf` | 325.91 ms (50.3k/s) | **193.98 ms** (`84,462 arena-steps/s`) | **1.68×** |
+| `rl_inference/single_forward` | Criterion | 44.02 µs | **6.75 µs** *(Stage 3 peak: 4.39 µs)* | **6.52×** *(up to 10.03×)* |
+| `rl_inference/single_sample_action_mem` | Criterion | 37.52 µs | **7.72 µs** *(Stage 3 peak: 5.79 µs)* | **4.86×** *(up to 6.48×)* |
+| `rl_inference/single_sample_mem` | CLI `perf` | 46.01 µs | **4.83 µs** (`207,096 inf/s`) | **9.53×** |
+| `rl_inference/batch4_forward` | Criterion | 111.18 µs | **18.07 µs** *(Stage 3 peak: 12.61 µs)* | **6.15×** *(up to 8.82×)* |
+| `rl_inference/batch4_sample_action_mem` | Criterion | 138.10 µs | **21.27 µs** *(Stage 3 peak: 16.59 µs)* | **6.49×** *(up to 8.32×)* |
+| `rl_inference/batch4_sample_mem` | CLI `perf` | 26.49 µs/inf | **3.65 µs/inf** (`273,651 inf/s`) | **7.25×** |
+| `rl_update/ppo_cpu_2048x4` | Criterion | 25.38 ms | **3.86 ms** (`2.12M trans/s`, Stage 3: 2.77 ms) | **6.58×** *(up to 9.15×)* |
+| `rl_ppo_update/cpu_2048x4` | CLI `perf` | 24.59 ms (`333k/s`) | **9.45 ms** (`866,477 trans/s`) | **2.60×** |
+| `rl_update/sensei_bc_1024x4` | Criterion | 245.20 ms | **26.08 ms** (`157k trans/s`, Stage 3: 19.84 ms) | **9.40×** *(up to 12.36×)* |
+| `rl_sensei_bc/1024x5x4ep` | CLI `perf` | 1,512.36 ms (`13.5k/s`) | **330.52 ms** (`61,963 trans/s`) | **4.58×** |
+| `e2e_train/cpu_16x1024` | CLI `perf` | 1,145.58 ms (14.3k/s) | **312.25 ms** (`52,435 steps/s`) | **3.67×** |
+| `gui_frame/arena_heavy_night_tessellate` | Criterion | 1,256.0 µs | **324.21 µs** *(Stage 4 peak: 294.61 µs)* | **3.87×** *(up to 4.26×)* |
+| `gui_frame/podium_ceremony_tessellate` | Criterion | 382.57 µs | **111.42 µs** *(Stage 4 peak: 99.64 µs)* | **3.43×** *(up to 3.84×)* |
+| `gui_frame/arena_heavy_night` | CLI `perf` | 1.05 ms (955.2 FPS) | **0.50 ms** (`2,011.7 FPS_cpu`) | **2.10×** |
+| `gui_frame/podium_ceremony` | CLI `perf` | 0.35 ms (2,833.4 FPS) | **0.11 ms** (`8,826.1 FPS_cpu`) | **3.18×** |
+| `train --device auto` (CLI E2E) | `/usr/bin/time -v` | 6.56 s (`7,574 steps/s`) | **1.78 s** (`48,191 steps/s`, `450% CPU`) | **6.36× throughput** |
+| `train --device auto` Peak RSS | `/usr/bin/time -v` | 127.6 MB | **84.7 MB** | **-33.6% RAM** |
+| `pretrain --samples 4096 --epochs 10` | `/usr/bin/time -v` | 9.25 s | **1.43 s wall / 1.37 s BC** (Acc `91.0%`) | **6.47×** |
+| `tournament --load models/` | `/usr/bin/time -v` | 1.71 s | **1.01 s** (`42.4 MB` RSS) | **1.69×** |
+| `benchmark --load models/ --games 4` | `/usr/bin/time -v` | 1.58 s | **0.63 s wall / 0.45 s** (`42.8 MB` RSS) | **2.51× wall / 3.51×** |
+
+### 3. Final Verification Checklist
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --no-default-features --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --no-default-features --features gpu --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo test --release`: **32 / 32 integration tests passed**
+- CLI smoke training, Sensei pretraining, tournament, and balance benchmark verified clean with zero NaNs and identical mechanics/visuals.
