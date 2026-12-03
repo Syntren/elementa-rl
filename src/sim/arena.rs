@@ -1175,6 +1175,57 @@ impl Arena {
         ]
     }
 
+    /// Rich deterministic v0.18.0 combat fixture exercising sustain fields, Basalt boulders, brittle Ice, craters & hydrodynamics.
+    pub fn v018_heavy_fixture(visual_fx: bool) -> Self {
+        let mut a = Self::heavy_combat_fixture(visual_fx);
+        a.benders[0].element = Element::Air;
+        a.benders[0].air_sustain_active = true;
+        a.benders[0].air_sustain_pos = a.benders[0].pos + Vec2::new(110.0, -30.0);
+        a.benders[0].air_sustain_radius = 100.0;
+        a.benders[1].fire_sustain_active = true;
+        a.benders[1].fire_sustain_pos = a.benders[1].pos + Vec2::new(-100.0, -25.0);
+        a.benders[1].fire_sustain_radius = 105.0;
+        a.benders[1].fire_compress_charge = 0.65;
+        a.weather = Weather::Storm;
+        let mut basalt = EarthBlock::new(0, Vec2::new(910.0, FLOOR_Y - 62.0), Vec2::new(-90.0, -30.0), 86.0, 72.0, 520.0, false, true);
+        basalt.hp = 210.0;
+        a.blocks.push(basalt);
+        a.carve_crater(960.0, 1.45, 110.0, CraterStyle::Thermal);
+        a
+    }
+
+    /// Dual-cursor actions exercising v0.18.0 Air Sustain + Fire Blue Compression + Earth/Water stress.
+    pub fn v018_heavy_actions() -> [Action; 2] {
+        [
+            Action {
+                move_dir: 2,
+                jump: 0,
+                cursor_angle: 0,
+                cursor_range: 1,
+                cursor_power: 2,
+                bend_mode: 2,
+                left_angle: 11,
+                left_range: 2,
+                left_power: 1,
+                left_mode: 1,
+                shape_mode: 2,
+            },
+            Action {
+                move_dir: 0,
+                jump: 0,
+                cursor_angle: 6,
+                cursor_range: 1,
+                cursor_power: 2,
+                bend_mode: 2,
+                left_angle: 5,
+                left_range: 2,
+                left_power: 1,
+                left_mode: 5,
+                shape_mode: 2,
+            },
+        ]
+    }
+
     pub fn setup_biome(&mut self) {
         self.terrain_depth = [0.0; TERRAIN_COLS];
         self.surface_scorch = [0.0; TERRAIN_COLS];

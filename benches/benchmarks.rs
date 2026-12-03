@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use elementa_rl::rl::ppo::{bc_supervised_update, ppo_update, BcSample, PpoConfig, Transition};
 use elementa_rl::rl::ActorCriticNet;
-use elementa_rl::sim::{Action, Arena, Element, MEM_DIM, NET_IN};
+use elementa_rl::sim::{Action, Arena, CraterStyle, EarthBlock, Element, Vec2, FLOOR_Y, MEM_DIM, NET_IN};
 use rayon::prelude::*;
 use std::hint::black_box;
 
@@ -46,6 +46,43 @@ fn bench_sim_step(c: &mut Criterion) {
         b.iter_batched(
             || Arena::heavy_combat_fixture(false),
             |mut arena| black_box(arena.step(heavy_actions)),
+            BatchSize::SmallInput,
+        );
+    });
+
+    let v018_actions = Arena::v018_heavy_actions();
+    group.bench_function("v018_sustain_earth_hydro", |b| {
+        b.iter_batched(
+            || Arena::v018_heavy_fixture(false),
+            |mut arena| black_box(arena.step(v018_actions)),
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.bench_function("v018_earth_cleave_spike", |b| {
+        b.iter_batched(
+            || {
+                let mut a = Arena::new(Element::Earth, Element::Fire, false);
+                a.blocks.push(EarthBlock::new(0, Vec2::new(720.0, FLOOR_Y - 50.0), Vec2::ZERO, 92.0, 74.0, 480.0, false, false));
+                a
+            },
+            |mut a| {
+                a.cleave_earth_block(0, 0, Vec2::new(1.0, 0.2));
+                black_box(a.trigger_seismic_spike(0, 820.0));
+                black_box(a.trigger_ground_shockwave(0, 720.0, 1.1));
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.bench_function("v018_crater_smooth", |b| {
+        b.iter_batched(
+            || Arena::new(Element::Fire, Element::Earth, false),
+            |mut a| {
+                a.carve_crater(960.0, 1.5, 115.0, CraterStyle::Thermal);
+                a.smooth_terrain_spikes();
+                black_box(a.terrain_depth[18])
+            },
             BatchSize::SmallInput,
         );
     });
@@ -227,6 +264,29 @@ fn bench_gui_frame(c: &mut Criterion) {
                         2,
                         1,
                         Some("LIVE BENCH"),
+                        TimeOfDay::Night,
+                    );
+                });
+            });
+            black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+        });
+    });
+
+    let v018_arena = Arena::v018_heavy_fixture(true);
+    group.bench_function("arena_v018_night_tessellate", |b| {
+        b.iter(|| {
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    draw_arena(
+                        ui.painter(),
+                        rect,
+                        &v018_arena,
+                        2.5,
+                        1.2,
+                        2,
+                        1,
+                        Some("V018 BENCH"),
                         TimeOfDay::Night,
                     );
                 });

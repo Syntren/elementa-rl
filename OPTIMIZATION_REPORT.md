@@ -259,3 +259,26 @@ Before finalizing Stage 3, we benchmarked activation kernels and GEMM backends h
 - `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --all-targets`: **0 warnings, pass**
 - `RUSTFLAGS="-C target-cpu=native -D warnings" cargo test --release`: **32 / 32 integration tests passed**
 - CLI smoke training, Sensei pretraining, tournament, and balance benchmark verified clean with zero NaNs and identical mechanics/visuals.
+
+---
+
+## Stage 6: `v0.18.0-pre` Physics & Visuals Benchmarks Baseline
+
+Following completion of the `v0.18.0` mechanics and visuals overhaul (Fire sustain quota & priority-FIFO buffer management, hardened `EarthBlock`s, Air Sustain containment vortex, Massive Boulders / Block Cleave / Seismic Spike / Basalt Fusion / Ground Shockwave / Stone Orbit Armor & Shrapnel Burst, multi-layer parallax mountains, stratified terrain & rocks, and upgraded elemental shaders), the expanded Criterion + CLI `perf` suite recorded the following `v0.18.0-pre` baseline on calm CPU:
+
+| Subsystem / Metric | Tool | `v0.18.0-pre` Baseline | Notes |
+|---|---|---:|---|
+| `sim_step/idle` | Criterion / CLI `perf` | **369.46 ns** / **0.05 µs** (`18.61M/s`) | Fast idle short-circuit |
+| `sim_step/heavy_combat` | Criterion / CLI `perf` | **77.29 µs** / **237.81 µs** (`4,205/s`) | Classic heavy combat fixture |
+| `sim_step/v018_sustain_earth_hydro` | Criterion / CLI `perf` | **63.53 µs** / **143.28 µs** (`6,979/s`) | Air+Fire sustain, Basalt, Ice, Hydro, craters |
+| `sim_step/v018_earth_cleave_spike` | Criterion | **668.60 ns** | Block cleave + Seismic Spike + Shockwave |
+| `sim_step/v018_crater_smooth` | Criterion | **659.00 ns** | `carve_crater` + `smooth_terrain_spikes` |
+| `observe_84/heavy_84` | Criterion / CLI `perf` | **820.01 ns** / **962.0 ns** (`1.04M/s`) | 84-dim + sustain sensors |
+| `observe_84/heavy_100_mem` | Criterion / CLI `perf` | **672.66 ns** / **963.2 ns** (`1.04M/s`) | 100-dim fused w/ memory |
+| `vec_env/parallel_heavy/16` | Criterion / CLI `perf` | **59.88 ms** (`17.10k/s`) / **297.88 ms** (`55.0k/s`) | Rayon 16-env stepping |
+| `rl_ppo_update/cpu_2048x4` | CLI `perf` | **2.73 ms** (`3.00M trans/s`) | AVX2/FMA minibatch GEMM |
+| `e2e_train/cpu_16x1024` | CLI `perf` | **345.54 ms** (`47,355 steps/s`) | Full rollout + 5-element PPO |
+| `gui_frame/arena_heavy_night_tessellate` | Criterion / CLI `perf` | **254.31 µs** / **0.35 ms** (`2,861.6 FPS`) | Parallax + strata + metaballs + lights |
+| `gui_frame/arena_v018_night_tessellate` | Criterion / CLI `perf` | **266.95 µs** / **0.21 ms** (`4,721.4 FPS`) | v0.18 Storm, Basalt/Cracks, Sustain rings, Beams |
+| `gui_frame/podium_ceremony_tessellate` | Criterion / CLI `perf` | **75.33 µs** / **0.07 ms** (`13,805.7 FPS`) | Upgraded parallax podium |
+| `train --device auto` (`32768`, `--fresh`) | `/usr/bin/time -v` | **1.22 s wall** (`43,226 steps/s`, **73.6 MB** RSS) | `523%` CPU, healthy finite PPO losses |

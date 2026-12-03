@@ -459,6 +459,29 @@ fn run_perf_suite(envs: usize, steps: usize) {
             (dt * 1e6) / total_steps as f64,
             total_steps as f64 / dt
         );
+
+        let v018_tmpl = Arena::v018_heavy_fixture(false);
+        let v018_acts = Arena::v018_heavy_actions();
+        let mut v018_elapsed = Duration::ZERO;
+        for _ in 0..rounds {
+            for a in &mut arenas {
+                *a = v018_tmpl.clone();
+            }
+            let t0 = Instant::now();
+            for a in &mut arenas {
+                for _ in 0..steps_per_arena {
+                    black_box(a.step(v018_acts));
+                }
+            }
+            v018_elapsed += t0.elapsed();
+        }
+        let dt_v18 = v018_elapsed.as_secs_f64();
+        println!(
+            "{:<34} {:>10.2} us/step  | {:>11.0} steps/s",
+            "sim_step/v018_sustain_earth_hydro",
+            (dt_v18 * 1e6) / total_steps as f64,
+            total_steps as f64 / dt_v18
+        );
     }
 
     // 3. 84-dim & 100-dim observations
@@ -691,6 +714,35 @@ fn run_perf_suite(envs: usize, steps: usize) {
             "gui_frame/arena_heavy_night",
             (dt0 * 1e3) / frames as f64,
             frames as f64 / dt0
+        );
+
+        let v018_arena = Arena::v018_heavy_fixture(true);
+        let t_v18 = Instant::now();
+        for f in 0..frames {
+            let out = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    draw_arena(
+                        ui.painter(),
+                        rect,
+                        &v018_arena,
+                        f as f64 * 0.016,
+                        1.5,
+                        2,
+                        1,
+                        Some("V018 BENCH"),
+                        TimeOfDay::Night,
+                    );
+                });
+            });
+            black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+        }
+        let dt_v18 = t_v18.elapsed().as_secs_f64();
+        println!(
+            "{:<34} {:>10.2} ms/frame | {:>11.1} FPS_cpu",
+            "gui_frame/arena_v018_night",
+            (dt_v18 * 1e3) / frames as f64,
+            frames as f64 / dt_v18
         );
 
         let medalists = [
