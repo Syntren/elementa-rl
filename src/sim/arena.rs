@@ -1332,7 +1332,8 @@ impl Arena {
         obs[k] = if me.riding_element { 1.0 } else { 0.0 }; k += 1;
         obs[k] = (me.stuck_ice * 0.125).clamp(0.0, 1.0); k += 1;
         obs[k] = (self_orbit * (1.0 / 6.0)).clamp(0.0, 1.0); k += 1;
-        obs[k] = if me.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
+        let self_sustain = (if me.fire_sustain_active { 0.4 } else { 0.0 } + me.fire_compress_charge * 0.6).clamp(0.0, 1.0);
+        obs[k] = self_sustain.max(if me.avatar_state > 0.0 { 1.0 } else { 0.0 }); k += 1;
         obs[k] = ((mx - STAGE_LEFT) * INV_500).clamp(-0.6, 2.0); k += 1;
         obs[k] = ((STAGE_RIGHT - mx) * INV_500).clamp(-0.6, 2.0); k += 1;
         obs[k + me.element.index()] = 1.0;
@@ -1355,7 +1356,8 @@ impl Arena {
         obs[k] = if opp.on_ground || opp.riding_element { 1.0 } else { -1.0 }; k += 1;
         obs[k] = (opp.stuck_ice * 0.125).clamp(0.0, 1.0); k += 1;
         obs[k] = (opp_orbit * (1.0 / 6.0)).clamp(0.0, 1.0); k += 1;
-        obs[k] = if opp.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
+        let opp_sustain = (if opp.fire_sustain_active { 0.4 } else { 0.0 } + opp.fire_compress_charge * 0.6).clamp(0.0, 1.0);
+        obs[k] = opp_sustain.max(if opp.avatar_state > 0.0 { 1.0 } else { 0.0 }); k += 1;
         obs[k] = (((opp.cursor_pos.x - opp.pos.x) * sx) * INV_200).clamp(-1.5, 1.5); k += 1;
         obs[k] = ((opp.cursor_pos.y - opp.pos.y) * INV_200).clamp(-1.5, 1.5); k += 1;
         obs[k] = match opp.cursor_dir {
@@ -1933,7 +1935,13 @@ impl Arena {
             let bend_mode = match me.element {
                 Element::Water => if rng.gen_bool(0.30) { 6 } else if dist < 260.0 && rng.gen_bool(0.35) { 3 } else { 1 },
                 Element::Earth => if dist < 240.0 && rng.gen_bool(0.28) { 4 } else if rng.gen_bool(0.32) { 3 } else { 1 },
-                Element::Fire => if me.chi > 28.0 && dist < 420.0 && rng.gen_bool(0.22) { 4 } else if rng.gen_bool(0.28) { 6 } else { 1 },
+                Element::Fire => {
+                    let own_fire = self.particles.iter().filter(|p| p.owner == idx && p.kind == ParticleKind::Fire && (p.pos - me.pos).len_sq() < 260.0 * 260.0).count();
+                    if own_fire >= 5 && me.chi > 22.0 {
+                        return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 2, shape_mode: 0 };
+                    }
+                    if me.chi > 28.0 && dist < 420.0 && rng.gen_bool(0.22) { 4 } else if rng.gen_bool(0.28) { 6 } else { 1 }
+                }
                 Element::Air => if dist < 240.0 { 3 } else if rng.gen_bool(0.30) { 6 } else { 1 },
                 Element::Avatar => if me.chi > 28.0 && rng.gen_bool(0.20) { 5 } else { rng.gen_range(1..=6) },
             };
@@ -1996,9 +2004,32 @@ impl Arena {
                 Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Fire => {
-                if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
+                let mut own_fire = 0usize;
+                let mut own_blue = 0usize;
+                for p in &self.particles {
+                    if p.owner == idx && (p.pos - me.pos).len_sq() < 260.0 * 260.0 {
+                        if p.kind == ParticleKind::Fire {
+                            own_fire += 1;
+                        } else if p.kind == ParticleKind::BlueFire {
+                            own_blue += 1;
+                        }
+                    }
+                }
+                if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 && own_fire < 5 {
                     // Blue Fire Shield (Overdrive Mode 2 near)!
                     return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                }
+                if own_blue >= 3 && dist < 440.0 {
+                    // Launch compressed Blue Fire barrage toward target!
+                    return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 5, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                }
+                if own_fire >= 5 && me.chi > 22.0 && rng.gen_bool(0.68) {
+                    // Compress gathered regular Fire into Blue Fire!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 2, shape_mode: 0 };
+                }
+                if own_fire >= 1 && own_fire < 5 && me.chi > 18.0 && dist > 180.0 && rng.gen_bool(0.35) {
+                    // Sustain & grow orbiting fire mass!
+                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 1, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
                 if enemy_shield && me.chi > 20.0 && dist < 520.0 {
                     // Solar Beam pierces shields!
@@ -5546,10 +5577,12 @@ impl Arena {
             }
 
             let p_owner = p.owner;
-            let p_pos = p.pos;
+            let mut p_pos = p.pos;
             let p_vel = p.vel;
             let p_kind = p.kind;
             let p_rad = p.radius;
+            let fast_swept = p_vel.len_sq() > 480.0 * 480.0;
+            let p_mid = if fast_swept { (p_pos_init + p_pos) * 0.5 } else { p_pos };
 
             let (target, t_pos, t_iframes) = if p_owner < nb {
                 (b_opp[p_owner], b_opp_pos[p_owner], b_opp_iframes[p_owner])
@@ -5558,20 +5591,33 @@ impl Arena {
                 (opp, self.benders[opp].pos, self.benders[opp].dash_iframes)
             };
 
-            // EarthBlocks physically block ALL enemy projectiles (fast AABB coarse reject + cached trig)!
+            // EarthBlocks physically block ALL enemy projectiles (swept anti-tunneling midpoint check + cached trig)!
             let mut hit_block = false;
+            let min_px = p_pos.x.min(p_mid.x);
+            let max_px = p_pos.x.max(p_mid.x);
+            let min_py = p_pos.y.min(p_mid.y);
+            let max_py = p_pos.y.max(p_mid.y);
             if !self.blocks.is_empty()
                 && !matches!(p_kind, ParticleKind::Mud)
-                && p_pos.x >= blk_min_x
-                && p_pos.x <= blk_max_x
-                && p_pos.y >= blk_min_y
-                && p_pos.y <= blk_max_y
+                && max_px >= blk_min_x
+                && min_px <= blk_max_x
+                && max_py >= blk_min_y
+                && min_py <= blk_max_y
             {
                 for (bi, blk) in self.blocks.iter_mut().enumerate() {
-                    let dx = p_pos.x - blk.pos.x;
-                    let dy = p_pos.y - blk.pos.y;
+                    let dx_end = p_pos.x - blk.pos.x;
+                    let dy_end = p_pos.y - blk.pos.y;
                     let bound = if bi < n_blocks { blk_cache[bi].bound } else { blk.w.max(blk.h) * 0.62 } + p_rad;
-                    if dx.abs() < bound && dy.abs() < bound {
+                    let (dx, dy) = if dx_end.abs() < bound && dy_end.abs() < bound {
+                        (dx_end, dy_end)
+                    } else if fast_swept && (p_mid.x - blk.pos.x).abs() < bound && (p_mid.y - blk.pos.y).abs() < bound {
+                        p_pos = p_mid;
+                        self.particles[i].pos = p_mid;
+                        (p_mid.x - blk.pos.x, p_mid.y - blk.pos.y)
+                    } else {
+                        continue;
+                    };
+                    {
                         match p_kind {
                             ParticleKind::Fire | ParticleKind::BlueFire => {
                                 if blk.is_ice {
@@ -5855,10 +5901,19 @@ impl Arena {
                         }
                     }
                 }
-            } else if t_iframes <= 0.0
-                && (p_pos.x - t_pos.x).abs() < BENDER_W * 0.5 + p_rad
-                && (p_pos.y - t_pos.y).abs() < BENDER_H * 0.5 + p_rad
-            {
+            } else if t_iframes <= 0.0 {
+                let b_hw = BENDER_W * 0.5 + p_rad;
+                let b_hh = BENDER_H * 0.5 + p_rad;
+                let hit_bender = if (p_pos.x - t_pos.x).abs() < b_hw && (p_pos.y - t_pos.y).abs() < b_hh {
+                    true
+                } else if fast_swept && (p_mid.x - t_pos.x).abs() < b_hw && (p_mid.y - t_pos.y).abs() < b_hh {
+                    p_pos = p_mid;
+                    self.particles[i].pos = p_mid;
+                    true
+                } else {
+                    false
+                };
+                if hit_bender {
                 let speed = p_vel.len();
                 let inv_spd = if speed > 1e-6 { 1.0 / speed } else { 0.0 };
                 let p_dir = if speed > 1e-6 { p_vel * inv_spd } else { Vec2::new(1.0, 0.0) };
@@ -5926,6 +5981,7 @@ impl Arena {
                     }
                     part_alive[i] = false;
                     continue;
+                }
                 }
             }
 

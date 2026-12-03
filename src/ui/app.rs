@@ -1,7 +1,7 @@
 use crate::rl::{ActorCriticNet, BrainPool, ComputeDevice, ElementStats, ForwardTrace, PolicyProbs, UpdateMetrics};
 use crate::sim::{
     Action, Arena, BattleMode, Bender, CursorDir, EarthBlock, ElemParticle, Element, MapBiome, ParticleKind, TeacherLevel, Vec2, Weather,
-    VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY,
+    VfxSpark, ACTION_REPEAT, BENDER_H, DT, FLOOR_Y, GRAVITY, WORLD_H, WORLD_W,
 };
 use crate::tournament::{run_video_tournament, SeriesResult, VideoTournamentSummary};
 use crate::ui::audio::ProceduralAudio;
@@ -615,6 +615,7 @@ pub struct ElementaApp {
     model_dir: PathBuf,
     theme_applied: bool,
     time_of_day: TimeOfDay,
+    last_arena_rect: Option<egui::Rect>,
 }
 
 impl ElementaApp {
@@ -695,6 +696,7 @@ impl ElementaApp {
             model_dir,
             theme_applied: false,
             time_of_day: TimeOfDay::Day,
+            last_arena_rect: None,
         }
     }
 
@@ -906,11 +908,41 @@ impl ElementaApp {
             if i.key_down(egui::Key::S) {
                 act.cursor_angle = 9;
             } else {
-                let d = self.arena.benders[1].pos - self.arena.benders[0].pos;
+                let mut ptr_world: Option<Vec2> = None;
+                if let (Some(rect), Some(pos)) = (self.last_arena_rect, i.pointer.latest_pos()) {
+                    if rect.contains(pos) && rect.width() > 20.0 && rect.height() > 20.0 {
+                        let scale = (rect.width() / WORLD_W).min(rect.height() / WORLD_H);
+                        let ox = rect.center().x - WORLD_W * scale * 0.5;
+                        let oy = rect.center().y - WORLD_H * scale * 0.5;
+                        ptr_world = Some(Vec2::new((pos.x - ox) / scale, (pos.y - oy) / scale));
+                    }
+                }
+                let p1_pos = self.arena.benders[0].pos;
+                let d = if let Some(wp) = ptr_world {
+                    if i.pointer.primary_down() || i.pointer.secondary_down() {
+                        let dist = (wp - p1_pos).len();
+                        act.cursor_range = if dist < 90.0 {
+                            0
+                        } else if dist < 180.0 {
+                            1
+                        } else if dist < 275.0 {
+                            2
+                        } else {
+                            3
+                        };
+                    }
+                    wp - p1_pos
+                } else {
+                    self.arena.benders[1].pos - p1_pos
+                };
                 let deg = (-d.y.atan2(d.x).to_degrees()).rem_euclid(360.0);
                 act.cursor_angle = ((deg + 15.0) / 30.0).floor() as usize % 12;
             }
 
+            let pointer_in_arena = matches!(
+                (self.last_arena_rect, i.pointer.latest_pos()),
+                (Some(r), Some(p)) if r.contains(p)
+            );
             if i.key_down(egui::Key::Num1) || i.key_down(egui::Key::J) {
                 act.bend_mode = 1;
             } else if i.key_down(egui::Key::Num2) || i.key_down(egui::Key::K) {
@@ -923,10 +955,17 @@ impl ElementaApp {
                 act.bend_mode = 5;
             } else if i.key_down(egui::Key::Num6) || i.key_down(egui::Key::O) {
                 act.bend_mode = 6;
+            } else if i.key_down(egui::Key::B) {
+                // Dedicated ergonomic key for Fire Sustain & Blue Fire Compression
+                act.bend_mode = 2;
+                act.cursor_power = 2;
+            } else if pointer_in_arena && i.pointer.primary_down() {
+                // Hold LMB inside arena viewport to magnetize / sustain element at mouse cursor
+                act.bend_mode = 2;
             }
             // Full Symmetrical Left-Hand controls: Q/E/R/F/C/V = Modes 1..6, RMB = Dual-Cast (mirrors right mode or Mode 4)!
             act.left_angle = act.cursor_angle;
-            act.left_range = self.human_cursor_range;
+            act.left_range = act.cursor_range;
             act.left_power = act.cursor_power;
             if i.key_down(egui::Key::Q) {
                 act.left_mode = 1;
@@ -940,7 +979,7 @@ impl ElementaApp {
                 act.left_mode = 5;
             } else if i.key_down(egui::Key::V) {
                 act.left_mode = 6;
-            } else if i.pointer.secondary_down() {
+            } else if pointer_in_arena && i.pointer.secondary_down() {
                 act.left_mode = if act.bend_mode > 0 { act.bend_mode } else { 4 };
             }
             if i.key_down(egui::Key::G) {
@@ -1258,7 +1297,7 @@ impl ElementaApp {
             ("Self Chi", obs[5], 5),
             ("Ground/Ride", (obs[6] + obs[7]).clamp(0.0, 1.0), 6),
             ("Own Shield", obs[9], 9),
-            ("Avatar State", obs[10], 10),
+            ("Sustain/Blue", obs[10], 10),
             ("Cliff Dist", (obs[11] - obs[12]).clamp(-1.0, 1.0), 11),
             ("Opp Rel X/Y", obs[18].clamp(-1.0, 1.0), 18),
             ("Opp Dist", obs[22], 22),
@@ -2002,7 +2041,7 @@ impl eframe::App for ElementaApp {
                         }
                         if self.human_p1 {
                             ui.label(
-                                egui::RichText::new("A/D Move • W/Space Jump • Q/E Cursor Zoom • Shift Power/BlueShield/Crystal • 1-6 Bend")
+                                egui::RichText::new("A/D Move • W/Space Jump • Mouse Aim + LMB Sustain • B Blue Compress • Shift Overdrive • 1-6/JKLUI Bend • G/H Shape • RMB Dual")
                                     .color(TEXT_MUTED)
                                     .size(10.5),
                             );
@@ -2318,6 +2357,7 @@ impl eframe::App for ElementaApp {
                 ActiveTab::Arena if self.show_arena_sim => {
                     let avail = ui.available_size();
                     let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                    self.last_arena_rect = Some(rect);
                     let t_sec = ui.input(|i| i.time);
                     if let Some(ceremony) = &self.podium_ceremony {
                         draw_podium_ceremony(

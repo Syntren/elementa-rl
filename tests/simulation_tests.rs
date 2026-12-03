@@ -1042,3 +1042,454 @@ fn fused_observe_both_matches_single_observe() {
         assert!((s1[i] - f1[i]).abs() < 1e-6, "obs1 mismatch at {}: {} vs {}", i, s1[i], f1[i]);
     }
 }
+
+#[test]
+fn v018_fire_sustain_keeps_alive_moves_with_cursor_and_shields() {
+    use elementa_rl::sim::FLOOR_Y;
+    let mut arena = Arena::new(Element::Fire, Element::Water, false);
+    arena.particles.clear();
+    let p0 = arena.benders[0].pos;
+    // Place short-lived Fire mass (0.08s TTL) near P1 cursor (angle 0, range 1 => ~110px right)
+    for k in 0..4 {
+        arena.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Fire,
+            p0 + Vec2::new(98.0 + (k as f32) * 5.0, -8.0 + (k as f32) * 3.0),
+            Vec2::ZERO,
+            9.5,
+            0.08,
+        ));
+    }
+    let sustain_right = Action {
+        cursor_angle: 0,
+        cursor_range: 1,
+        cursor_power: 1,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    for _ in 0..6 {
+        arena.step([sustain_right, Action::default()]);
+    }
+    assert!(arena.benders[0].fire_sustain_active, "Fire sustain magnetic field should be active");
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::Fire && p.sustained && p.ttl > 0.08),
+        "Sustained fire must stay alive well past its initial 0.08s lifetime"
+    );
+
+    // Move sustained fire cloud upward by aiming cursor up-right (angle 2) & incoming Water bolt hits thermal shield
+    let sustain_up = Action {
+        cursor_angle: 2,
+        cursor_range: 1,
+        cursor_power: 1,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        arena.step([sustain_up, Action::default()]);
+    }
+    let shield_pt = arena
+        .particles
+        .iter()
+        .find(|p| p.kind == ParticleKind::Fire && p.sustained)
+        .expect("Sustained Fire particle must remain tracked at new cursor height")
+        .pos;
+    assert!(shield_pt.y < p0.y - 25.0, "Sustained fire orb should move smoothly upward with cursor (y={} vs p0.y={})", shield_pt.y, p0.y);
+    arena.particles.push(ElemParticle::new(
+        1,
+        ParticleKind::Water,
+        shield_pt + Vec2::new(12.0, 0.0),
+        Vec2::new(-180.0, 0.0),
+        8.2,
+        4.0,
+    ));
+    arena.step([sustain_up, Action::default()]);
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::Steam),
+        "Sustained Fire magnetic field should act as a moving thermal shield vaporizing incoming Water"
+    );
+    let _ = FLOOR_Y;
+}
+
+#[test]
+fn v018_blue_fire_compression_melts_ice_shatters_blocks_pierces_fire_and_recoils() {
+    let mut arena = Arena::new(Element::Fire, Element::Water, false);
+    arena.particles.clear();
+    let p0 = arena.benders[0].pos;
+    for k in 0..8 {
+        arena.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Fire,
+            p0 + Vec2::new(95.0 + ((k % 3) as f32) * 8.0, ((k / 3) as f32 - 1.0) * 8.0),
+            Vec2::ZERO,
+            9.5,
+            2.5,
+        ));
+    }
+    let compress_act = Action {
+        cursor_angle: 0,
+        cursor_range: 1,
+        cursor_power: 2,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        arena.step([compress_act, Action::default()]);
+    }
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::BlueFire),
+        "Compressing accumulated regular Fire must form BlueFire"
+    );
+
+    // Throwing compressed BlueFire downward imparts crisp upward recoil
+    arena.step([
+        Action {
+            cursor_angle: 9,
+            cursor_range: 1,
+            cursor_power: 1,
+            bend_mode: 5,
+            ..Default::default()
+        },
+        Action::default(),
+    ]);
+    assert!(
+        arena.benders[0].vel.y < -30.0 || !arena.benders[0].on_ground,
+        "Launching BlueFire downward must apply upward physical recoil (vy={})",
+        arena.benders[0].vel.y
+    );
+
+    // BlueFire pierces & extinguishes enemy regular Fire AND rapidly fractures Ice walls
+    let mut arena2 = Arena::new(Element::Fire, Element::Fire, false);
+    arena2.particles.clear();
+    let pos = arena2.benders[0].pos + Vec2::new(140.0, -20.0);
+    arena2.particles.push(ElemParticle::new(0, ParticleKind::BlueFire, pos, Vec2::new(620.0, 0.0), 11.0, 2.5));
+    arena2.particles.push(ElemParticle::new(1, ParticleKind::Fire, pos + Vec2::new(12.0, 0.0), Vec2::new(-300.0, 0.0), 9.5, 2.0));
+    arena2.step([Action::default(), Action::default()]);
+    assert!(
+        arena2.particles.iter().any(|p| p.kind == ParticleKind::BlueFire),
+        "BlueFire must pierce through enemy regular Fire"
+    );
+    assert!(
+        !arena2.particles.iter().any(|p| p.kind == ParticleKind::Fire && p.owner == 1),
+        "BlueFire must extinguish colliding enemy regular Fire"
+    );
+
+    arena2.blocks.push(EarthBlock {
+        owner: 1,
+        pos: pos + Vec2::new(120.0, 0.0),
+        vel: Vec2::ZERO,
+        w: 28.0,
+        h: 88.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 36.0,
+        max_hp: 46.0,
+        heat: 0.25,
+        ttl: 8.0,
+        is_ice: true,
+        wet: 0.0,
+        is_obsidian: false,
+    });
+    for _ in 0..3 {
+        arena2.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::BlueFire,
+            pos + Vec2::new(108.0, 0.0),
+            Vec2::new(420.0, 0.0),
+            11.0,
+            2.5,
+        ));
+    }
+    for _ in 0..3 {
+        arena2.step([Action::default(), Action::default()]);
+    }
+    assert!(arena2.blocks.is_empty(), "BlueFire barrage must fracture & melt Ice wall");
+    assert!(
+        arena2.particles.iter().any(|p| matches!(p.kind, ParticleKind::IceShard | ParticleKind::Water)),
+        "Fractured/melted Ice wall must yield crystal IceShards and meltwater"
+    );
+}
+
+#[test]
+fn v018_water_hydrodynamics_slows_objects_sweeps_fighters_and_preserves_owner_surfing() {
+    use elementa_rl::sim::FLOOR_Y;
+    // Compare EarthBlock horizontal slowdown in Air vs dense Water pool
+    let mut a_air = Arena::new(Element::Water, Element::Earth, false);
+    a_air.particles.clear();
+    let blk_template = EarthBlock {
+        owner: 1,
+        pos: Vec2::new(920.0, FLOOR_Y - 26.0),
+        vel: Vec2::new(360.0, 0.0),
+        w: 38.0,
+        h: 38.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 60.0,
+        max_hp: 60.0,
+        heat: 0.0,
+        ttl: 10.0,
+        is_ice: false,
+        wet: 0.0,
+        is_obsidian: false,
+    };
+    a_air.blocks.push(blk_template.clone());
+
+    let mut a_wat = Arena::new(Element::Water, Element::Earth, false);
+    a_wat.particles.clear();
+    a_wat.blocks.push(blk_template);
+    for k in 0..16 {
+        let px = 935.0 + (k % 4) as f32 * 10.0;
+        let py = FLOOR_Y - 12.0 - (k / 4) as f32 * 10.0;
+        a_wat.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(px, py), Vec2::ZERO, 8.2, 20.0));
+    }
+    for _ in 0..4 {
+        a_air.step([Action::default(), Action::default()]);
+        a_wat.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        a_wat.blocks[0].vel.x < a_air.blocks[0].vel.x - 45.0,
+        "Hydrodynamic drag in Water must slow EarthBlock substantially (water vx={} vs air vx={})",
+        a_wat.blocks[0].vel.x,
+        a_air.blocks[0].vel.x
+    );
+    assert_eq!(
+        a_wat.particles.iter().filter(|p| p.kind == ParticleKind::Water).count(),
+        16,
+        "Water droplets must splash & remain conserved instead of vanishing on impact"
+    );
+
+    // Hydraulic wave sweeps enemy fighter AND conserves water
+    let mut wave = Arena::new(Element::Water, Element::Fire, false);
+    wave.particles.clear();
+    let tpos = wave.benders[1].pos;
+    for k in 0..12 {
+        wave.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Water,
+            tpos + Vec2::new(-18.0 - (k % 3) as f32 * 6.0, ((k / 3) as f32 - 1.5) * 8.0),
+            Vec2::new(560.0, 0.0),
+            8.2,
+            10.0,
+        ));
+    }
+    wave.step([Action::default(), Action::default()]);
+    assert!(
+        wave.benders[1].vel.x > 140.0,
+        "Fast hydraulic wave must sweep opponent cleanly (opp vx={})",
+        wave.benders[1].vel.x
+    );
+    assert!(
+        wave.particles.iter().filter(|p| p.kind == ParticleKind::Water).count() >= 10,
+        "Water wave droplets must splash around opponent without disappearing"
+    );
+
+    // Owner lifting Water stays responsive and elevates smoothly
+    let mut surf = Arena::new(Element::Water, Element::Fire, false);
+    surf.particles.clear();
+    surf.benders[0].pos = Vec2::new(760.0, 620.0);
+    surf.benders[0].vel = Vec2::ZERO;
+    let s0 = surf.benders[0].pos;
+    let fy = surf.benders[0].foot_y();
+    for k in 0..8 {
+        surf.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Water,
+            Vec2::new(742.0 + (k as f32) * 5.0, fy + 8.0),
+            Vec2::new(0.0, -260.0),
+            8.2,
+            15.0,
+        ));
+    }
+    let lift_up = Action {
+        cursor_angle: 3,
+        cursor_range: 1,
+        cursor_power: 1,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        surf.step([lift_up, Action::default()]);
+    }
+    assert!(surf.benders[0].riding_element, "Owner water surfing/lift must remain responsive");
+    assert!(
+        surf.benders[0].pos.y < s0.y - 4.0 && surf.benders[0].vel.y < -15.0,
+        "Waterbender should smoothly rise with lifted water (y={} vs start={}, vy={})",
+        surf.benders[0].pos.y,
+        s0.y,
+        surf.benders[0].vel.y
+    );
+}
+
+#[test]
+fn v018_ice_brittle_stress_fractures_into_shards_solid_collision_and_melts() {
+    use elementa_rl::sim::FLOOR_Y;
+    // 1. Progressive thermal stress/melting on Ice particle (does not insta-pop in 1 regular fire hit!)
+    let mut arena = Arena::new(Element::Water, Element::Fire, false);
+    arena.particles.clear();
+    let pt = Vec2::new(960.0, 620.0);
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Ice, pt, Vec2::ZERO, 9.0, 6.0));
+    arena.particles.push(ElemParticle::new(1, ParticleKind::Fire, pt + Vec2::new(3.0, 0.0), Vec2::ZERO, 9.0, 2.0));
+    arena.step([Action::default(), Action::default()]);
+    let ice_after_one = arena.particles.iter().find(|p| p.kind == ParticleKind::Ice);
+    assert!(ice_after_one.is_some(), "Single regular Fire spark must heat & stress cold Ice (-25C) rather than instantly erasing it");
+    assert!(ice_after_one.unwrap().stress > 0.2, "Thermal shock must accumulate visible crack stress on Ice");
+
+    // Heat two more times -> melts into Water!
+    for _ in 0..3 {
+        let ipt = arena.particles.iter().find(|p| p.kind == ParticleKind::Ice).map(|p| p.pos);
+        if let Some(p) = ipt {
+            arena.particles.push(ElemParticle::new(1, ParticleKind::Fire, p + Vec2::new(2.0, 0.0), Vec2::ZERO, 9.0, 2.0));
+        }
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::Water),
+        "Sustained heating must melt Ice back into liquid Water"
+    );
+
+    // 2. Ice block fracturing yields physical crystal IceShards + standing on Ice block sets on_ice = true
+    let mut ab = Arena::new(Element::Water, Element::Earth, false);
+    ab.particles.clear();
+    let b0 = ab.benders[0].pos;
+    ab.blocks.push(EarthBlock {
+        owner: 0,
+        pos: Vec2::new(b0.x, FLOOR_Y - 14.0),
+        vel: Vec2::ZERO,
+        w: 60.0,
+        h: 28.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 40.0,
+        max_hp: 40.0,
+        heat: 0.0,
+        ttl: 10.0,
+        is_ice: true,
+        wet: 0.0,
+        is_obsidian: false,
+    });
+    ab.benders[0].pos = Vec2::new(b0.x, FLOOR_Y - 28.0 - 26.0);
+    ab.benders[0].vel = Vec2::new(0.0, 20.0);
+    ab.step([Action::default(), Action::default()]);
+    assert!(ab.benders[0].on_ice, "Standing atop Ice block must grant low-friction on_ice physics");
+
+    ab.blocks[0].hp = -1.0;
+    ab.blocks[0].vel = Vec2::new(220.0, 0.0);
+    ab.step([Action::default(), Action::default()]);
+    assert!(
+        ab.particles.iter().filter(|p| p.kind == ParticleKind::IceShard).count() >= 6,
+        "Shattered brittle Ice block must fracture into physical IceShard crystals"
+    );
+}
+
+#[test]
+fn v018_terrain_craters_respect_threshold_bedrock_and_smooth_needles() {
+    use elementa_rl::sim::{CraterStyle, BEDROCK_Y, FLOOR_Y, MAX_DIG_DEPTH, TERRAIN_COLS};
+    let mut arena = Arena::new(Element::Fire, Element::Earth, false);
+
+    // Weak energy < 1.0 must NOT chew terrain
+    arena.carve_crater(960.0, 0.45, 90.0, CraterStyle::Thermal);
+    assert!(
+        arena.terrain_depth.iter().all(|&d| d == 0.0),
+        "Impacts below energy threshold (<1.0) must never deform terrain"
+    );
+
+    // High-energy blasts carve craters strictly above BEDROCK_Y and populate style overlays
+    for _ in 0..8 {
+        arena.carve_crater(960.0, 2.0, 120.0, CraterStyle::Thermal);
+    }
+    assert!(arena.terrain_depth.iter().any(|&d| d > 50.0), "Thermal crater must excavate terrain bowl");
+    assert!(arena.surface_scorch.iter().any(|&s| s > 0.5) && arena.crater_glow.iter().any(|&g| g > 0.5));
+    arena.carve_crater(720.0, 1.4, 85.0, CraterStyle::Hydraulic);
+    assert!(arena.surface_wet.iter().any(|&w| w > 0.5), "Hydraulic crater must soak washed terrain furrow");
+    for col in 0..TERRAIN_COLS {
+        assert!(
+            arena.terrain_depth[col] <= MAX_DIG_DEPTH && FLOOR_Y + arena.terrain_depth[col] <= BEDROCK_Y,
+            "Crater depth must never pierce indestructible bedrock layer!"
+        );
+    }
+
+    // Needle smoothing collapses sharp protruding 1-column spikes so fighters don't snag
+    arena.terrain_depth = [84.0; TERRAIN_COLS];
+    arena.terrain_depth[19] = 0.0;
+    arena.smooth_terrain_spikes();
+    assert!(
+        arena.terrain_depth[19] > 40.0,
+        "Isolated protruding 1-column needle must slump cleanly (depth={})",
+        arena.terrain_depth[19]
+    );
+}
+
+#[test]
+fn v018_swept_anti_tunneling_sensors_sensei_and_checkpoint_compat() {
+    use elementa_rl::rl::nn::{ACTION_HEADS, TOTAL_LOGITS};
+    use elementa_rl::rl::trainer::SavedBrain;
+    use elementa_rl::sim::{OBS_DIM, TeacherLevel};
+
+    // 1. High-speed BlueFire cannot tunnel through an 18px thin block wall
+    let mut arena = Arena::new(Element::Fire, Element::Earth, false);
+    arena.particles.clear();
+    arena.blocks.push(EarthBlock {
+        owner: 1,
+        pos: Vec2::new(980.0, 740.0),
+        vel: Vec2::ZERO,
+        w: 18.0,
+        h: 96.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 80.0,
+        max_hp: 80.0,
+        heat: 0.0,
+        ttl: 10.0,
+        is_ice: false,
+        wet: 0.0,
+        is_obsidian: false,
+    });
+    // Positioned right before wall at 1150 px/s -> would step ~19.2px cleanly past an 18px wall without swept check!
+    arena.particles.push(ElemParticle::new(
+        0,
+        ParticleKind::BlueFire,
+        Vec2::new(968.0, 740.0),
+        Vec2::new(1150.0, 0.0),
+        9.0,
+        2.0,
+    ));
+    arena.step([Action::default(), Action::default()]);
+    assert!(arena.blocks[0].hp < 80.0, "Swept midpoint check must prevent fast projectile tunneling past thin walls");
+
+    // 2. 84-dim sensor repurposing (obs[10]) + canonical mirroring + SavedBrain compat
+    arena.particles.clear();
+    arena.benders[0].fire_sustain_active = true;
+    arena.benders[0].fire_compress_charge = 0.5;
+    let obs = arena.observe_with_memory(0);
+    assert_eq!(OBS_DIM, 84);
+    assert_eq!(TOTAL_LOGITS, 60);
+    assert_eq!(ACTION_HEADS.iter().sum::<usize>(), 60);
+    assert!((obs[10] - 0.7).abs() < 1e-3, "obs[10] should encode fire sustain / compression charge (got {})", obs[10]);
+
+    let pool = BrainPool::new();
+    let brain = SavedBrain {
+        element: Element::Fire,
+        net: pool.nets[Element::Fire.index()].clone(),
+        stats: Default::default(),
+    };
+    let json = serde_json::to_string(&brain).expect("serialize SavedBrain");
+    let loaded: SavedBrain = serde_json::from_str(&json).expect("deserialize SavedBrain");
+    assert_eq!(loaded.element, Element::Fire);
+
+    // 3. Fire Sensei actively compresses gathered regular Fire into Blue Fire!
+    let mut sa = Arena::new(Element::Fire, Element::Water, false);
+    sa.particles.clear();
+    let p0 = sa.benders[0].pos;
+    for k in 0..6 {
+        sa.particles.push(ElemParticle::new(0, ParticleKind::Fire, p0 + Vec2::new(80.0 + k as f32 * 5.0, 0.0), Vec2::ZERO, 9.0, 3.0));
+    }
+    let mut rng = rand::thread_rng();
+    let mut saw_compress = false;
+    for _ in 0..8 {
+        let act = sa.teacher_action(0, TeacherLevel::Tactician, &mut rng);
+        if act.bend_mode == 2 && act.cursor_power == 2 {
+            saw_compress = true;
+            break;
+        }
+    }
+    assert!(saw_compress, "Fire Tactician Sensei should actively compress gathered regular Fire into Blue Fire");
+}
