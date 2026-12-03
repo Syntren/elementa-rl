@@ -282,3 +282,51 @@ Following completion of the `v0.18.0` mechanics and visuals overhaul (Fire susta
 | `gui_frame/arena_v018_night_tessellate` | Criterion / CLI `perf` | **266.95 µs** / **0.21 ms** (`4,721.4 FPS`) | v0.18 Storm, Basalt/Cracks, Sustain rings, Beams |
 | `gui_frame/podium_ceremony_tessellate` | Criterion / CLI `perf` | **75.33 µs** / **0.07 ms** (`13,805.7 FPS`) | Upgraded parallax podium |
 | `train --device auto` (`32768`, `--fresh`) | `/usr/bin/time -v` | **1.22 s wall** (`43,226 steps/s`, **73.6 MB** RSS) | `523%` CPU, healthy finite PPO losses |
+
+---
+
+## Stage 7: Final `v0.18.0` Physics, Sensor & Rendering Optimizations
+
+### 1. Key Changes (`src/sim/arena.rs`, `src/ui/renderer.rs`, Version `0.18.0`)
+- **Physics & Spatial Filtering (`src/sim/arena.rs`):**
+  - Replaced repeated divisions in terrain/wind indexing with precomputed reciprocals `INV_TERRAIN_COL_W` and `INV_WIND_CELL`.
+  - Scoped needle/spike smoothing to crater neighborhoods via `smooth_terrain_range` and clamped `carve_crater`, `carve_earth_block`, and `trigger_ground_shockwave` column loops strictly to affected radii.
+  - Guarded sustain field capture with `fs_any` / `ar_any`, deferred `WindField::sample` past early exits (`captured_by`, `Mud`, `AirWave`), and hoisted block-AABB bounds checks inside `!self.blocks.is_empty()`.
+  - Split `ParticleKind::BlueFire` into bit `1 << 7` in `pack_meta` / `compat_mask` so Pass C skips `Fire`-vs-`Fire` and `BlueFire`-vs-`BlueFire` pairs at bitmask level while keeping sequential cache streaming over `pass_c_tmp`.
+- **Zero-Copy Sensors (`src/sim/arena.rs`):**
+  - Extracted shared `observe_into` and switched `build_obs_into` to `&mut [f32; OBS_DIM]`, writing `observe_with_memory` and `observe_both_with_memory` directly into `[f32; NET_IN]` without intermediate `[f32; OBS_DIM]` buffer copies or slice bounds checks.
+- **Cached Backdrop, Bedrock & Batched Metaball Rendering (`src/ui/renderer.rs`):**
+  - Added `BgCache` (`sky_mesh`, `mtn_mesh`), `BedrockCache` (`bedrock_mesh`), and `SoilCache` (`soil_mesh`) in `RenderScratch`, eliminating per-frame `Vec` allocations and polygon feathering across parallax mountain ridges, snow caps, fog, pagoda, evergreen pines, and the 39-column basalt bedrock layer using `mesh_ridge` and `mesh_tri`.
+  - Tracked horizontal metaball span `x_min..x_max` in `MetaLayer` / `splat_field` / `draw_metaball_layer_4` to restrict SIMD empty-row checks and RLE scans to occupied columns, batched `Steam`/`Air`/`Water`/`Ice` into one `cool_mesh` and `Fire`/`BlueFire` into one `fire_mesh`, and pre-sized meshes with `alloc_mesh`.
+- **Release Alignment:** Bumped crate version and banners to **`0.18.0`** across `Cargo.toml`, `src/main.rs`, `src/ui/app.rs`, `scripts/build_pgo.sh`, `notebooks/ElementaRL_Colab_Trainer.ipynb`, `README.md`, and this report.
+
+### 2. Measured `v0.18.0-pre` → `v0.18.0` Final Comparison
+
+*(CLI `perf` and isolated `gui_frame` Criterion runs reflect cool-CPU operation; the full 3-minute continuous `cargo bench` run includes Intel Core i7-1165G7 sustained PL1 thermal throttling toward later groups.)*
+
+| Subsystem / Metric | Tool | `v0.18.0-pre` Baseline | `v0.18.0` Final | Notes / Delta |
+|---|---|---:|---:|---|
+| `sim_step/idle` | CLI `perf` | `0.05 µs` (`18.61M/s`) | **`0.05 µs`** (`20.48M/s`) | `+10.1%` steps/s |
+| `sim_step/heavy_combat` | CLI `perf` | `237.81 µs` (`4,205/s`) | **`201.91 µs`** (`4,953/s`) | **`-15.1%`** (`+17.8%` steps/s) |
+| `sim_step/v018_sustain_earth_hydro` | CLI `perf` | `143.28 µs` (`6,979/s`) | **`106.90 µs`** (`9,355/s`) | **`-25.4%`** (`+34.0%` steps/s) |
+| `sim_step/v018_crater_smooth` | Criterion *(Stage 2.2)* | `659.00 ns` | **`417.18 ns–696.09 ns`** | `-36.7%` cool peak (`696.09 ns` under full-suite heat) |
+| `sim_step/v018_earth_cleave_spike` | Criterion *(Stage 2.2)* | `668.60 ns` | **`529.10 ns–705.01 ns`** | `-20.9%` cool peak (`705.01 ns` under full-suite heat) |
+| `observe_84/heavy` | CLI `perf` | `962.0 ns` (`1.04M/s`) | **`957.5 ns`** (`1.04M/s`) | Parity |
+| `observe_100_mem/heavy` | CLI `perf` | `963.2 ns` (`1.04M/s`) | **`829.9 ns`** (`1.20M/s`) | **`-13.8%`** (`+16.1%` obs/s) |
+| `rl_update/ppo_cpu_2048x4` | Criterion | `3.86 ms` *(v0.17)* | **`3.5031 ms`** (`2.34M trans/s`) | **`-9.3%`** vs v0.17 (`-14.6%` vs Criterion base) |
+| `rl_update/ppo_gpu_2048x4` | Criterion | — | **`365.91 ms`** (`22.39k trans/s`) | **`-10.2%`** vs Criterion base |
+| `rl_update/sensei_bc_1024x4` | Criterion | `26.08 ms` *(v0.17)* | **`23.199 ms`** (`176.6k trans/s`) | **`-11.0%`** vs v0.17 (`-10.9%` vs Criterion base) |
+| `gui_frame/arena_heavy_night_tessellate` | Criterion | `254.31 µs` | **`154.22 µs`** *(full-suite: `232.53 µs`)* | **`-39.4%`** cool (`-8.6%` hot) |
+| `gui_frame/arena_v018_night_tessellate` | Criterion | `266.95 µs` | **`200.30 µs`** *(full-suite: `249.60 µs`)* | **`-25.0%`** cool (`-6.5%` hot) |
+| `gui_frame/podium_ceremony_tessellate` | Criterion | `75.33 µs` | **`55.77 µs`** *(full-suite: `70.91 µs`)* | **`-26.0%`** cool (`-5.9%` hot) |
+| `train --device auto` (`32768`, `--fresh`) | `/usr/bin/time -v` | `1.22 s` (`43,226/s`, `73.6 MB`) | **`1.34 s`** (`38,616/s`, `78.2 MiB` / `80,044 KB`) | `485%` CPU, `Loss -0.0142/1.4866` |
+| `pretrain --samples 4096 --epochs 10` | `/usr/bin/time -v` | — | **`1.29 s`** (`1.23 s` BC, `87.2%` acc, `64.3 MiB`) | `542%` CPU, loss `2.0467` |
+| `tournament --load models/` | `/usr/bin/time -v` | — | **`1.77 s`** (`40.9 MiB` / `41,892 KB`) | Podium: `#1 Winter`, `#2 Aaizen`, `#3 Everest` |
+| `benchmark --load models/ --games 4` | `/usr/bin/time -v` | — | **`1.19 s`** (`1.02 s` compute, `40.9 MiB`) | Balanced M0–M6 across all 5 elements |
+
+### 3. Final `v0.18.0` Verification Matrix
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --no-default-features --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --no-default-features --features gpu --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo check --all-targets`: **0 warnings, pass**
+- `RUSTFLAGS="-C target-cpu=native -D warnings" cargo test --release`: **42 / 42 tests passed, 0 failed, 0 skipped**
+- Release CLI smoke verification (`perf`, `train --fresh`, `pretrain`, `tournament`, `benchmark`): **all passed cleanly with zero NaNs**.

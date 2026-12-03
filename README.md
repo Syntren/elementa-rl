@@ -2,6 +2,13 @@
 
 Pure-Rust physical elemental bending Deep RL (PPO) combat simulation with `wgpu` GPU compute shaders, `egui` Live Neural Lab, and procedural audio.
 
+## What's New in v0.18.0 (Combat Overhaul, Earth Arsenal & Rendering Cache Edition)
+- **Fire Sustain Quota & Chi Resilience (`src/sim/arena.rs`)**: Added priority-FIFO particle eviction (`trim_particles_keep`), `MAX_SUSTAINED_PER_BENDER = 16`, and proper Chi/compression gating so prolonged Fire/BlueFire duels never exhaust particle slots or Chi.
+- **Air Sustain Containment Vortex (`src/sim/arena.rs`, `src/ui/renderer.rs`)**: Added swirling orbital containment around the cursor with radius/velocity tracking, active projectile deflection, and magnetic containment ring visuals.
+- **Hardened `EarthBlock`s & 6 Earthbender Techniques (`src/sim/arena.rs`, `src/ui/app.rs`)**: Scaled block HP (`w * h * 0.095`, clamped `75..480`) and velocity thresholds (`-sep > 220`) for durable cover & block stacking, alongside **Massive Boulders** (`92x74` Overdrive Mode 1 + `88x84` Dual-Hand Monolith), **Block Cleave** (`cleave_earth_block`, Mode 3 Precise/`X`, dual-hand cut, Air scythe), **Seismic Spike**, **Compressed Basalt Fusion** (`is_basalt`, `1.65x` mass, Fire/BlueFire armor), **Ground Shockwave**, and **Stone Orbit Armor + Shrapnel Burst cone**.
+- **Visual Overhaul & Cached Rendering (`src/ui/renderer.rs`)**: Smooth vertex-interpolated Day/Evening/Night skies, multi-layer parallax alpine peaks with two-tone snow caps & atmospheric fog, stratified soil + indestructible basalt bedrock, textured/cracked blocks (Earth, Basalt, Obsidian, Ice), Air streamlines & dynamic lighting, plus thread-local `BgCache` / `BedrockCache` / `SoilCache`, `MetaLayer` `x_min..x_max` culling, and batched cool/fire metaball meshes.
+- **Physics & Sensor Optimizations (`src/sim/arena.rs`)**: Localized crater smoothing (`smooth_terrain_range`), clamped column loops, `fs_any`/`ar_any` sustain guards, deferred `WindField::sample`, Pass C `BlueFire` bit-7 mask split, and zero-copy fixed-size `build_obs_into(&mut [f32; OBS_DIM])`. See [`OPTIMIZATION_REPORT.md`](OPTIMIZATION_REPORT.md) for measured `v0.18.0` benchmarks.
+
 ## What's New in v0.17.0 (Full-Stack Performance Edition)
 - **Zero-Alloc SoA Physics & AVX2 SIMD SPH (`src/sim/`)**: Replaced hot-loop heap allocations with thread-local `SimScratch`, CSR spatial uniform grids with row bitmasks, `wide::f32x8` vectorized Water/Air SPH + wind updates, lazy wind stepping, and bitmask-filtered elemental interactions.
 - **Single-Pass 84-Dim Vision & LPT Vectorized Stepping (`src/sim/`, `src/rl/trainer.rs`)**: Fused 84-dim `observe` and shared 1v1 `observe_both_with_memory()`, zero-copy `Arc` Hall-of-Fame snapshots, 20-task Sensei pretraining, and Longest-Processing-Time-first Rayon scheduling.
@@ -18,13 +25,8 @@ Pure-Rust physical elemental bending Deep RL (PPO) combat simulation with `wgpu`
 
 ## Architecture Summary
 
-- **Observation Space (`84` floats, canonical opponent-right frame)**: Self kinematics/HP/Chi/orbit-shield/Avatar State, opponent kinematics/orbit-shield/Avatar State/live bending cursor `(dx, dy, dir)`, 4 terrain/pit probes, local 2D gas wind, own elemental matter centroid `(dx, dy, vx, vy)` + nearby element counts, nearest 2 EarthBlocks `(dx, dy, vx, vy, own)`, nearest 3 hostile particles `(dx, dy, vx, vy, kind, is_shield)`, and nearest active AirVortex.
-- **Factored Multi-Discrete Action Space (`25` logits)**:
-  - `Move` (`3`: Retreat / Idle / Advance)
-  - `Jump` (`2`: No / Yes)
-  - `Cursor Angle` (`12`: 360° in 30° increments)
-  - `Cursor Range` (`2`: Near 64px / Far 170px)
-  - `Bend Mode` (`6`: Rest + 5 element-specific push/pull/transform modes)
+- **Observation Space (`84` tactical floats + `16` gated recurrent memory = `100` inputs, canonical opponent-right frame)**: Self kinematics/HP/Chi/orbit-shield/sustain, opponent kinematics/orbit-shield/sustain/live bending cursor `(dx, dy, dir)`, 4 terrain/pit probes, local 2D gas wind, own elemental matter centroid `(dx, dy, vx, vy)` + nearby element counts, nearest 2 EarthBlocks `(dx, dy, vx, vy, own)`, nearest 3 hostile particles `(dx, dy, vx, vy, kind, is_shield)`, and nearest active AirVortex.
+- **Factored Multi-Discrete Action Space (`11` heads, `60` logits, `ACTION_REPEAT = 4`)**: `Move` (`3`), `Jump` (`2`), `Cursor Angle` (`12`), `Cursor Range` (`4`), `Cursor Power` (`3`: Precise / Normal / Overdrive), `Bend Mode` (`7`: Rest + Modes 1–6), symmetrical `Left Hand` (`Angle`/`Range`/`Power`/`Mode`), and `Shape Mode` (`3`: Lance / Wall / Ring).
 - **Pure-Rust GPU PPO (`wgpu` / WGSL)**: Batched forward pass, clipped policy & value losses, approx KL, activation backprop, and parallel gradient reduction across all 58,394 weights.
 
 ---
@@ -80,13 +82,16 @@ cargo build --release --no-default-features --features gpu
 cargo run --release -- --load models/ tournament
 ```
 
-### Human Playtest Controls (`Play as Left` in GUI)
+### Human Playtest Controls (`Play P1` in GUI)
 
-- `A` / `D` — Move left / right
+- `A` / `D` (or Arrow keys) — Move left / right
 - `W` / `Space` — Jump
 - `S` — Aim straight down underfoot (ride water cloud / lift earth!)
-- `Shift` — Near cursor range (shield / gather / ice)
-- `1–5` (or `J / K / L / U / I`) — Bending modes 1–5
+- `Q` / `E` — Step cursor range closer / farther (`4` range tiers); `Shift` = Overdrive power, `Ctrl` = Precise power
+- `1–6` (or `J / K / L / U / I / O`) — Right-hand bending modes 1–6 (`LMB` sustains Mode 2 at cursor)
+- `B` — Overdrive Fire Sustain / Blue Fire Compression; `X` — Precise Block Cleave / Phase Melt
+- `Q / E / R / F / C / V` — Left-hand bending modes 1–6 (`RMB` dual-casts at cursor)
+- `G` / `H` — Flow shape modifier (`Wall` / `Ring`)
 
 ## License
 
