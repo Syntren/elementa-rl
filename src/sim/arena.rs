@@ -1390,7 +1390,7 @@ impl Arena {
     pub fn step_multi(&mut self, actions: &[Action]) -> StepOutcome {
         self.step_count += 1;
         self.screen_shake = (self.screen_shake - 22.0 * DT).max(0.0);
-        let mut rewards = [-0.0008f32, -0.0008f32];
+        let mut rewards = [-0.0014f32, -0.0014f32];
         let nb = self.benders.len();
 
         // Decay scorched grass & frosted ground gradually
@@ -1515,17 +1515,10 @@ impl Arena {
             let mode = act.bend_mode % 7;
             self.benders[i].mode_uses[mode] += 1;
             if mode > 0 {
-                let my_pos = self.benders[i].pos;
-                let to_opp = (opp_pos - my_pos).normalized();
-                let aim_dir = angle_index_to_dir(act.cursor_angle);
-                if to_opp.dot(aim_dir) > 0.65 && (opp_pos - my_pos).len() < 620.0 {
-                    if i < 2 { rewards[i] += 0.0025; }
-                }
-
                 let extra_dmg = self.execute_bending(i, mode, act.cursor_range, self.benders[i].cursor_power);
                 if extra_dmg > 0.0 && i < 2 {
-                    rewards[i] += extra_dmg * 0.10;
-                    rewards[1 - i] -= extra_dmg * 0.07;
+                    rewards[i] += extra_dmg * 0.12;
+                    rewards[1 - i] -= extra_dmg * 0.08;
                 }
             }
 
@@ -1534,44 +1527,26 @@ impl Arena {
             if lmode > 0 {
                 let l_dmg = self.execute_left_hand_full(i, lmode, act.left_range, self.benders[i].cursor2_power);
                 if l_dmg > 0.0 && i < 2 {
-                    rewards[i] += l_dmg * 0.10;
-                    rewards[1 - i] -= l_dmg * 0.07;
-                }
-                if mode > 0 && act.cursor_angle != act.left_angle && i < 2 {
-                    rewards[i] += 0.0020;
+                    rewards[i] += l_dmg * 0.12;
+                    rewards[1 - i] -= l_dmg * 0.08;
                 }
                 if mode > 0
                     && self.benders[i].synergy_cd <= 0.0
                     && (self.benders[i].cursor_pos - self.benders[i].cursor2_pos).len() < 62.0
                 {
                     let syn_dmg = self.execute_dual_hand_synergy(i);
-                    if i < 2 {
-                        rewards[i] += 0.04 + syn_dmg * 0.10;
-                        rewards[1 - i] -= syn_dmg * 0.07;
+                    if syn_dmg > 0.0 && i < 2 {
+                        rewards[i] += syn_dmg * 0.12;
+                        rewards[1 - i] -= syn_dmg * 0.08;
                     }
                 }
             }
 
-            // Stage control & anti-suicide shaping
+            // Clean anti-suicide penalty ONLY when falling offstage (zero free farming on stage!)
             let x = self.benders[i].pos.x;
             let y = self.benders[i].pos.y;
-            if x > STAGE_LEFT + 50.0 && x < STAGE_RIGHT - 50.0 {
-                if i < 2 { rewards[i] += 0.0012; }
-            } else {
-                let toward_center = if x < STAGE_LEFT + 50.0 { 1.0 } else { -1.0 };
-                if self.benders[i].vel.x * toward_center > 40.0 || self.benders[i].riding_element {
-                    if i < 2 { rewards[i] += 0.006; }
-                } else if y > FLOOR_Y - 10.0 {
-                    if i < 2 { rewards[i] -= 0.012; }
-                }
-            }
-            let dist = (opp_pos - self.benders[i].pos).len();
-            if dist < 440.0 {
-                if i < 2 { rewards[i] += 0.0008; }
-            }
-            // Anti-passive collapse: discourage sitting in Rest when full on Chi and within fighting range
-            if mode == 0 && self.benders[i].chi > 82.0 && dist < 500.0 {
-                if i < 2 { rewards[i] -= 0.0022; }
+            if (x < STAGE_LEFT || x > STAGE_RIGHT) && y > FLOOR_Y - 10.0 {
+                if i < 2 { rewards[i] -= 0.015; }
             }
         }
 
@@ -1656,10 +1631,12 @@ impl Arena {
             let r1 = self.benders[1].hp / self.benders[1].max_hp;
             if (r0 - r1).abs() > 0.03 {
                 let w = if r0 > r1 { 0 } else { 1 };
-                rewards[w] += 2.0;
+                rewards[w] += 1.5;
                 rewards[1 - w] -= 2.0;
                 (true, Some(w))
             } else {
+                rewards[0] -= 1.0;
+                rewards[1] -= 1.0;
                 (true, None)
             }
         } else {
@@ -1744,15 +1721,16 @@ impl Arena {
                 p.vel = (cursor - p.pos).normalized() * 190.0;
                 condensed += 1;
             } else if p.kind == ParticleKind::Mud && d < 320.0 {
-                // Separate dark-brown Mud blobs cleanly into dry EarthShard + extracted Water droplet!
+                // Exact mass conservation: 1 Mud -> 1 dry EarthShard + 1 Water droplet (pushed cleanly apart!)
                 p.kind = ParticleKind::EarthShard;
                 p.temp = 22.0;
-                p.vel = Vec2::new(p.vel.x * 0.4, -45.0);
+                let sep_dir = (cursor - p.pos).normalized();
+                p.vel = Vec2::new(-sep_dir.x * 45.0, 55.0);
                 new_water.push(ElemParticle::new(
                     caster,
                     ParticleKind::Water,
-                    p.pos + Vec2::new(0.0, -10.0),
-                    (cursor - p.pos).normalized() * 260.0 + Vec2::new(0.0, -60.0),
+                    p.pos + sep_dir * 22.0 + Vec2::new(0.0, -12.0),
+                    sep_dir * 240.0 + Vec2::new(0.0, -50.0),
                     8.2,
                     12.0,
                 ));
@@ -2643,16 +2621,16 @@ impl Arena {
                             caster,
                             ParticleKind::AirWave,
                             pos + dir * 28.0 + Vec2::new(-dir.y, dir.x) * (k as f32 * 10.0),
-                            dir * 860.0,
-                            9.5,
-                            1.15,
+                            dir * 1180.0,
+                            8.5,
+                            0.65,
                         );
                         p.is_scythe = true;
                         self.particles.push(p);
                     }
                     self.trim_particles();
                 } else {
-                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.45, 640.0 * power.clamp(0.85, 1.25), 11.5, 1.35);
+                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.42, 940.0 * power.clamp(0.85, 1.25), 9.5, 0.72);
                 }
                 self.wind.add_impulse(pos + dir * 70.0, dir * (290.0 * power.clamp(0.85, 1.25)), 145.0);
                 self.deflect_nearby_elements(caster, pos + dir * 40.0, dir, 180.0, 550.0);
@@ -2680,7 +2658,7 @@ impl Arena {
             (Element::Air, 3) => {
                 if !self.spend_chi(caster, 4.8) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                self.spawn_air_crescent(caster, pos + dir * 26.0, dir, 7, 0.72, 570.0, 12.5, 1.45);
+                self.spawn_air_crescent(caster, pos + dir * 26.0, dir, 7, 0.65, 860.0, 10.0, 0.78);
                 self.wind.add_impulse(pos + dir * 90.0, dir * 370.0, 185.0);
                 self.deflect_nearby_elements(caster, pos + dir * 50.0, dir, 225.0, 630.0);
                 if dir.y > 0.50 {
@@ -2751,10 +2729,10 @@ impl Arena {
                     self.push_sfx(SfxEvent::Air);
                     return 0.0;
                 }
-                let spd = 710.0 * power.clamp(0.85, 1.25);
+                let spd = 1040.0 * power.clamp(0.85, 1.25);
                 for k in 0..3 {
-                    let o = pos + dir * (22.0 + k as f32 * 14.0);
-                    self.particles.push(ElemParticle::new(caster, ParticleKind::AirWave, o, dir * spd, 11.0, 1.55));
+                    let o = pos + dir * (22.0 + k as f32 * 16.0);
+                    self.particles.push(ElemParticle::new(caster, ParticleKind::AirWave, o, dir * spd, 9.5, 0.80));
                 }
                 self.trim_particles();
                 self.wind.add_impulse(pos + dir * 75.0, dir * (330.0 * power.clamp(0.85, 1.25)), 130.0);
@@ -3734,7 +3712,7 @@ impl Arena {
                                     let dir = diff * (1.0 / d);
                                     let q = 1.0 - d / h;
                                     let sep = if d < 18.0 { (18.0 - d) * 28.0 } else { 0.0 };
-                                    let coh = if d > 18.0 { -340.0 * q } else { 0.0 };
+                                    let coh = 0.0f32; // Fast razor wind — never clumps into slow puffy clouds!
                                     let f = (sep + coh) * DT;
                                     let dv = self.particles[ib].vel - va;
                                     let blend = dv * (0.20 * q);
@@ -3852,8 +3830,8 @@ impl Arena {
                     p.vel = p.vel * 0.985;
                 }
                 ParticleKind::AirWave => {
-                    p.radius = (p.radius + 10.0 * DT).min(20.0);
-                    p.vel = p.vel * 0.962;
+                    p.radius = (p.radius + 3.0 * DT).min(11.5);
+                    p.vel = p.vel * 0.991;
                 }
                 ParticleKind::Steam => {
                     p.vel.y = (p.vel.y - 42.0 * DT).max(-95.0);
@@ -4154,6 +4132,7 @@ impl Arena {
             let orb_i = self.particles[i].shield_orbit > 0.0;
 
             for j in (i + 1)..len {
+                if !alive[i] { break; }
                 if !alive[j] { continue; }
                 let kj = self.particles[j].kind;
                 if kj == ParticleKind::Steam { continue; }
@@ -4223,9 +4202,12 @@ impl Arena {
                     let (s_idx, w_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
                     let rel_spd = (self.particles[s_idx].vel - self.particles[w_idx].vel).len();
                     if rel_spd > 210.0 {
+                        // Exact mass conservation: 1 Water + 1 EarthShard -> 1 Mud (consume s_idx and break so stale `i` NEVER fuses twice!)
                         self.particles[w_idx].kind = ParticleKind::Mud;
                         self.particles[w_idx].ttl = 5.5;
                         self.particles[w_idx].vel = (self.particles[s_idx].vel + self.particles[w_idx].vel) * 0.5;
+                        alive[s_idx] = false;
+                        break;
                     } else {
                         let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
                         let n = diff.normalized();
@@ -4626,11 +4608,17 @@ impl Arena {
                 let pen_y = hh - dy.abs();
                 if pen_x > 0.0 && pen_y > 0.0 {
                     let top = blk.pos.y - blk.h * 0.5;
-                    if prev_foot <= top + 20.0 && dy < 0.0 {
-                        // Standing / riding on top of solid rock (allows jumping & lifting!)
+                    if prev_foot <= top + 24.0 && dy < 0.0 {
+                        // True Earth-Surfing / Flying Boulder Support: strongly couples bender to lifted/moving rock platform!
                         self.benders[i].pos.y = top - BENDER_H * 0.5;
-                        self.benders[i].vel.y = blk.vel.y.min(0.0);
-                        self.benders[i].vel.x += (blk.vel.x - self.benders[i].vel.x) * 5.5 * DT;
+                        if blk.vel.y < -10.0 {
+                            let lift = blk.vel.y.clamp(-460.0, 0.0);
+                            self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (14.0 * DT).min(1.0);
+                        } else {
+                            self.benders[i].vel.y = blk.vel.y.min(0.0);
+                        }
+                        let x_couple = if blk.owner == i { 14.0 } else { 7.0 };
+                        self.benders[i].vel.x += (blk.vel.x - self.benders[i].vel.x) * (x_couple * DT).min(1.0);
                         self.benders[i].on_ground = true;
                         self.benders[i].riding_element = true;
                     } else if pen_x < pen_y {
@@ -4664,9 +4652,16 @@ impl Arena {
                 let pen_y = hh - dy.abs();
                 if pen_x > 0.0 && pen_y > 0.0 {
                     let top = p.pos.y - p.radius;
-                    if prev_foot <= top + 16.0 && dy < 0.0 {
+                    if prev_foot <= top + 20.0 && dy < 0.0 {
+                        // Lifted EarthShards underfoot smoothly carry & surf the Earthbender just like Water!
                         self.benders[i].pos.y = top - BENDER_H * 0.5;
-                        self.benders[i].vel.y = p.vel.y.min(0.0);
+                        if p.vel.y < -10.0 {
+                            let lift = p.vel.y.clamp(-420.0, 0.0);
+                            self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (12.0 * DT).min(1.0);
+                        } else {
+                            self.benders[i].vel.y = p.vel.y.min(0.0);
+                        }
+                        self.benders[i].vel.x += (p.vel.x - self.benders[i].vel.x) * (9.0 * DT).min(1.0);
                         self.benders[i].on_ground = true;
                         self.benders[i].riding_element = true;
                     } else if pen_x < pen_y {

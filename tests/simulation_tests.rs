@@ -724,3 +724,28 @@ fn v016_flick_dual_synergy_counter_bend_shape_and_tilt_work() {
     assert_eq!(t_arena.blocks[0].owner, 0, "Earthbender must hijack enemy EarthBlock!");
     assert!(t_arena.blocks[0].angle.abs() > 0.005, "EarthBlock must tilt toward cursor angle!");
 }
+
+
+#[test]
+fn mud_fusion_and_extraction_conserve_earth_shards() {
+    use elementa_rl::sim::{Action, Arena, ElemParticle, Element, ParticleKind, Vec2};
+
+    let mut arena = Arena::new(Element::Water, Element::Earth, false);
+    arena.particles.clear();
+    let origin = arena.benders[0].pos + Vec2::new(80.0, -10.0);
+    // Start with exactly 1 EarthShard + 1 fast Water droplet colliding -> fuses into 1 Mud (0 EarthShards)
+    arena.particles.push(ElemParticle::new(1, ParticleKind::EarthShard, origin, Vec2::new(-150.0, 0.0), 8.0, 10.0));
+    arena.particles.push(ElemParticle::new(0, ParticleKind::Water, origin + Vec2::new(4.0, 0.0), Vec2::new(150.0, 0.0), 8.0, 10.0));
+    arena.step([Action::default(), Action::default()]);
+    let shards_after_fuse = arena.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count();
+    let muds_after_fuse = arena.particles.iter().filter(|p| p.kind == ParticleKind::Mud).count();
+    assert_eq!(shards_after_fuse + muds_after_fuse, 1, "EarthShard + Water must fuse conservatively into 1 Mud without duplicating!");
+
+    // Now Waterbender extracts Water from Mud -> back to at most 1 EarthShard (NEVER 2+!)
+    let pull = Action { move_dir: 1, jump: 0, cursor_angle: 0, cursor_range: 1, cursor_power: 1, bend_mode: 2, ..Default::default() };
+    for _ in 0..10 {
+        arena.step([pull, Action::default()]);
+    }
+    let total_earth = arena.particles.iter().filter(|p| matches!(p.kind, ParticleKind::EarthShard | ParticleKind::Mud)).count();
+    assert!(total_earth <= 1, "EarthShard count must NEVER duplicate during repeated Mud extraction (got {})!", total_earth);
+}

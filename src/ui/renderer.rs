@@ -1,6 +1,6 @@
 use crate::sim::{
     Arena, BattleMode, Bender, CursorDir, Element, MapBiome, ParticleKind, Vec2, Weather, BEDROCK_Y, BENDER_H, BENDER_W, FLOOR_Y, MAX_DIG_DEPTH, STAGE_RIGHT,
-    STAGE_LEFT, TERRAIN_COLS, TERRAIN_COL_W, WIND_CELL, WIND_COLS, WIND_ROWS, WORLD_H, WORLD_W,
+    STAGE_LEFT, TERRAIN_COLS, TERRAIN_COL_W, WORLD_H, WORLD_W,
 };
 use egui::{Color32, FontId, Painter, Pos2, Rect as EguiRect, Rounding, Shape, Stroke, Vec2 as EguiVec2};
 
@@ -378,27 +378,6 @@ pub fn draw_arena(
     // 1. Rich Multi-Layer Scenic Alpine Background (Day / Evening / Night)
     draw_scenic_background(painter, time_of_day, time_sec, scale, &to_s, &rect_s);
 
-    // Subtle wind streamlines wherever gas velocity is active
-    for cy in 0..WIND_ROWS {
-        for cx in 0..WIND_COLS {
-            let v = arena.wind.vel[cy * WIND_COLS + cx];
-            let spd = v.len();
-            if spd > 65.0 {
-                let wx = (cx as f32 + 0.5) * WIND_CELL;
-                let wy = (cy as f32 + 0.5) * WIND_CELL;
-                let dir = v * (1.0 / spd);
-                let len = (spd * 0.045).clamp(7.0, 24.0);
-                let alpha = ((spd - 65.0) * 0.32).clamp(22.0, 115.0) as u8;
-                let p0 = to_s(Vec2::new(wx - dir.x * len * 0.5, wy - dir.y * len * 0.5));
-                let p1 = to_s(Vec2::new(wx + dir.x * len * 0.5, wy + dir.y * len * 0.5));
-                painter.line_segment(
-                    [p0, p1],
-                    Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(232, 246, 255, alpha)),
-                );
-            }
-        }
-    }
-
     // 3. Excavatable Grass-Topped Dirt Island Stage + INDESTRUCTIBLE BASALT BEDROCK LAYER!
     let (dirt_top_col, dirt_deep_col, brick_line_col, grass_hi, grass_lo, bedrock_col, bedrock_dark) = match time_of_day {
         TimeOfDay::Day => (
@@ -630,24 +609,16 @@ pub fn draw_arena(
             ParticleKind::AirWave => {
                 has_air = true;
                 if p.shield_orbit > 0.0 {
-                    // Continuous swirling wind ring: splat main node + tangent arc segments so ring NEVER breaks into dots!
                     let center = arena.benders[p.owner].pos;
                     let orbit_r = 45.0;
                     for d_ang in [-0.26f32, -0.13, 0.0, 0.13, 0.26] {
                         let a = p.orbit_angle + d_ang;
                         let pt = center + Vec2::new(a.cos() * orbit_r, a.sin() * orbit_r);
-                        splat_field(&mut f_air, pt, 24.0, 0.62);
+                        splat_field(&mut f_air, pt, 16.0, 0.62);
                     }
                 } else {
-                    // Cohesive gas cloud + velocity-stretched wind ribbon trail!
-                    let r = (p.radius * 2.55).clamp(24.0, 38.0);
-                    splat_field(&mut f_air, p.pos, r, 0.92);
-                    let spd = p.vel.len();
-                    if spd > 120.0 {
-                        let back = p.vel * (-1.0 / spd);
-                        splat_field(&mut f_air, p.pos + back * 14.0, r * 0.82, 0.65);
-                        splat_field(&mut f_air, p.pos + back * 28.0, r * 0.65, 0.42);
-                    }
+                    // Exact same metaball fluid splatting as Water, rendered as translucent white air!
+                    splat_field(&mut f_air, p.pos, 22.0, 1.05);
                 }
             }
             ParticleKind::Steam => {
@@ -675,7 +646,7 @@ pub fn draw_arena(
                 if v.on_fire {
                     splat_field(&mut f_fire, pt, 18.0, 1.05);
                 } else {
-                    splat_field(&mut f_air, pt, 17.0, 0.85);
+                    splat_field(&mut f_air, pt, 14.0, 0.78);
                 }
             }
         }
@@ -695,11 +666,11 @@ pub fn draw_arena(
     if has_air {
         draw_metaball_layer_4(
             painter, &f_air, ox, oy, scale,
-            0.32, 0.65, 1.12, 1.70,
-            Color32::from_rgba_unmultiplied(162, 190, 214, 110),
-            Color32::from_rgba_unmultiplied(196, 222, 242, 165),
-            Color32::from_rgba_unmultiplied(226, 242, 254, 205),
-            Color32::from_rgba_unmultiplied(246, 252, 255, 235),
+            0.38, 0.74, 1.32, 2.05,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 95),  // bright translucent white crest (water-style)
+            Color32::from_rgba_unmultiplied(242, 248, 255, 135), // translucent white rim
+            Color32::from_rgba_unmultiplied(226, 236, 248, 165), // translucent white body
+            Color32::from_rgba_unmultiplied(208, 222, 238, 190), // denser translucent white core
         );
     }
 
