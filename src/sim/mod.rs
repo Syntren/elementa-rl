@@ -3,7 +3,7 @@ pub mod elements;
 pub mod physics;
 
 pub use arena::{
-    Action, Arena, BattleMode, Bender, CursorDir, EarthBlock, ElemParticle, FloatingText,
+    Action, Arena, BattleMode, Bender, CraterStyle, CursorDir, EarthBlock, ElemParticle, FloatingText,
     LightningBolt, MapBiome, ParticleKind, SfxEvent, StaticPlatform, StepOutcome, TeacherLevel, VfxSpark,
     Weather, MEM_DIM, NET_IN, OBS_DIM,
 };

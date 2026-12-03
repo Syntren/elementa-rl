@@ -827,6 +827,14 @@ impl Default for WindField {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CraterStyle {
+    Thermal,
+    Hydraulic,
+    Kinetic,
+    LightningShock,
+}
+
 #[derive(Debug, Clone)]
 pub struct Arena {
     pub benders: Vec<Bender>,
@@ -835,6 +843,8 @@ pub struct Arena {
     pub surface_frost: [f32; TERRAIN_COLS],
     /// Wetness of each terrain column (0..1); Waterbenders can extract Water straight out of wet ground!
     pub surface_wet: [f32; TERRAIN_COLS],
+    /// Smoldering ember intensity along crater rims/floors (0..1), fades gradually over time.
+    pub crater_glow: [f32; TERRAIN_COLS],
     pub biome: MapBiome,
     pub weather: Weather,
     pub battle_mode: BattleMode,
@@ -866,6 +876,7 @@ impl Arena {
             surface_scorch: [0.0; TERRAIN_COLS],
             surface_frost: [0.0; TERRAIN_COLS],
             surface_wet: [0.0; TERRAIN_COLS],
+            crater_glow: [0.0; TERRAIN_COLS],
             biome: MapBiome::MountainIsland,
             weather: Weather::Clear,
             battle_mode: BattleMode::Duel1v1,
@@ -1120,6 +1131,7 @@ impl Arena {
         self.surface_scorch = [0.0; TERRAIN_COLS];
         self.surface_frost = [0.0; TERRAIN_COLS];
         self.surface_wet = [0.0; TERRAIN_COLS];
+        self.crater_glow = [0.0; TERRAIN_COLS];
         self.platforms.clear();
 
         match self.biome {
@@ -2074,6 +2086,7 @@ impl Arena {
             self.surface_scorch[col] = (self.surface_scorch[col] - 0.045 * DT).max(0.0);
             self.surface_frost[col] = (self.surface_frost[col] - 0.030 * DT).max(0.0);
             self.surface_wet[col] = (self.surface_wet[col] - 0.008 * DT + rain_wet).clamp(0.0, 1.0);
+            self.crater_glow[col] = (self.crater_glow[col] - 0.16 * DT).max(0.0);
         }
 
         // Dynamic Weather effects (Rain drops, Snow frost, Storm wind gusts!)
@@ -2632,6 +2645,9 @@ impl Arena {
                 self.vortices.push(AirVortex { owner: caster, pos: mid, pull: true, radius: 155.0, ttl: 2.8, on_fire: false });
                 if self.vortices.len() > 4 { self.vortices.remove(0); }
                 self.wind.add_impulse(mid, dir * 420.0, 180.0);
+                if mid.y > FLOOR_Y - 115.0 {
+                    self.carve_crater(mid.x, 1.20, 96.0, CraterStyle::Kinetic);
+                }
                 if self.visual_fx {
                     self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "GRAV ORB!".to_string(), color: [224, 248, 255], life: 0.85 });
                 }
@@ -3288,24 +3304,7 @@ impl Arena {
                 if !self.spend_chi(caster, 14.5) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 if power > 1.3 {
-                    // SOLAR BEAM: narrow ultra-fast blue plasma beam that pierces orbiting shields!
-                    let end_pt = pos + dir * 560.0;
-                    let opp = self.nearest_enemy(caster);
-                    let to_opp = self.benders[opp].pos - pos;
-                    let proj = to_opp.dot(dir);
-                    if proj > 0.0 && proj < 560.0 {
-                        let perp_d = (to_opp - dir * proj).len();
-                        if perp_d < 36.0 {
-                            self.benders[opp].burn_timer = 3.0;
-                            self.deal_damage(caster, opp, 24.0, dir * 280.0 + Vec2::new(0.0, -90.0), [96, 232, 255]);
-                            instant_dmg += 24.0;
-                        }
-                    }
-                    if self.visual_fx {
-                        self.solar_beams.push(SolarBeam { start: pos + dir * 18.0, end: end_pt, life: 0.28 });
-                        self.screen_shake = (self.screen_shake + 4.5).min(10.0);
-                    }
-                    self.push_sfx(SfxEvent::Lightning);
+                    instant_dmg += self.cast_solar_beam(caster, pos, dir);
                 } else {
                     instant_dmg += self.cast_lightning(caster, pos, dir);
                 }
@@ -3399,6 +3398,9 @@ impl Arena {
                 }
                 self.spawn_particle_cluster(caster, ParticleKind::Fire, cursor, Vec2::new(0.0, -120.0), 8, 10.5, 1.3);
                 self.wind.add_impulse(cursor, dir * 240.0 + Vec2::new(0.0, -180.0), blast_r);
+                if cursor.y > FLOOR_Y - 125.0 {
+                    self.carve_crater(cursor.x, 1.45 * power.clamp(0.85, 1.25), 96.0, CraterStyle::Thermal);
+                }
                 if self.visual_fx {
                     self.screen_shake = (self.screen_shake + 5.5).min(11.0);
                     self.spawn_vfx_burst(cursor, [255, 160, 40], 14, 290.0);
@@ -3497,6 +3499,9 @@ impl Arena {
                         }
                     }
                     self.wind.add_impulse(cursor, Vec2::new(0.0, -260.0), 190.0);
+                    if cursor.y > FLOOR_Y - 125.0 {
+                        self.carve_crater(cursor.x, 1.25 * power.clamp(0.85, 1.25), 102.0, CraterStyle::Kinetic);
+                    }
                     self.push_sfx(SfxEvent::Explosion);
                     return instant_dmg;
                 }
@@ -3742,20 +3747,7 @@ impl Arena {
                     if !self.spend_chi(caster, 14.5) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Push;
                     if power > 1.3 {
-                        let end_pt = pos + dir * 560.0;
-                        let opp = self.nearest_enemy(caster);
-                        let to_opp = self.benders[opp].pos - pos;
-                        let proj = to_opp.dot(dir);
-                        if proj > 0.0 && proj < 560.0 && (to_opp - dir * proj).len() < 36.0 {
-                            self.benders[opp].burn_timer = 3.0;
-                            self.deal_damage(caster, opp, 24.0, dir * 280.0 + Vec2::new(0.0, -90.0), [96, 232, 255]);
-                            instant_dmg += 24.0;
-                        }
-                        if self.visual_fx {
-                            self.solar_beams.push(SolarBeam { start: pos + dir * 18.0, end: end_pt, life: 0.28 });
-                            self.screen_shake = (self.screen_shake + 4.5).min(10.0);
-                        }
-                        self.push_sfx(SfxEvent::Lightning);
+                        instant_dmg += self.cast_solar_beam(caster, pos, dir);
                     } else {
                         instant_dmg += self.cast_lightning(caster, pos, dir);
                     }
@@ -4118,6 +4110,194 @@ impl Arena {
         }
     }
 
+    /// Eliminates isolated jagged single-column spikes/needles so fighters and rigid blocks never snag.
+    pub fn smooth_terrain_spikes(&mut self) {
+        for _ in 0..2 {
+            for col in 1..(TERRAIN_COLS - 1) {
+                let d = self.terrain_depth[col];
+                let l = self.terrain_depth[col - 1];
+                let r = self.terrain_depth[col + 1];
+                if d + 20.0 < l && d + 20.0 < r {
+                    let target = l.min(r) - 10.0;
+                    self.terrain_depth[col] = (d + (target - d) * 0.72).clamp(0.0, MAX_DIG_DEPTH);
+                } else {
+                    let max_lr = l.max(r);
+                    if d > max_lr + 42.0 {
+                        let excess = d - (max_lr + 42.0);
+                        self.terrain_depth[col - 1] = (l + excess * 0.35).min(MAX_DIG_DEPTH);
+                        self.terrain_depth[col + 1] = (r + excess * 0.35).min(MAX_DIG_DEPTH);
+                    }
+                }
+            }
+            if self.terrain_depth[0] + 24.0 < self.terrain_depth[1] {
+                self.terrain_depth[0] = (self.terrain_depth[1] - 12.0).clamp(0.0, MAX_DIG_DEPTH);
+            }
+            let last = TERRAIN_COLS - 1;
+            if self.terrain_depth[last] + 24.0 < self.terrain_depth[last - 1] {
+                self.terrain_depth[last] = (self.terrain_depth[last - 1] - 12.0).clamp(0.0, MAX_DIG_DEPTH);
+            }
+        }
+    }
+
+    /// Carves a bowl-shaped terrain crater strictly above bedrock (`MAX_DIG_DEPTH`) when impact `energy >= 1.0`.
+    pub fn carve_crater(&mut self, center_x: f32, energy: f32, radius: f32, style: CraterStyle) {
+        if energy < 1.0 {
+            return;
+        }
+        let cx = center_x.clamp(STAGE_LEFT + 20.0, STAGE_RIGHT - 20.0);
+        let r = radius.clamp(38.0, 200.0);
+        let max_add = (energy * 26.0).clamp(16.0, 62.0);
+
+        for col in 0..TERRAIN_COLS {
+            let wx = STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W;
+            let dist = (wx - cx).abs();
+            if dist > r {
+                continue;
+            }
+            let norm = dist / r;
+            let w = 1.0 - norm * norm;
+            self.terrain_depth[col] = (self.terrain_depth[col] + max_add * w).min(MAX_DIG_DEPTH);
+            match style {
+                CraterStyle::Thermal => {
+                    self.surface_scorch[col] = (self.surface_scorch[col] + 0.95 * w).min(1.0);
+                    self.crater_glow[col] = (self.crater_glow[col] + 0.95 * w).min(1.0);
+                    self.surface_frost[col] *= (1.0 - w).max(0.0);
+                    self.surface_wet[col] *= (1.0 - w).max(0.0);
+                }
+                CraterStyle::Hydraulic => {
+                    self.surface_wet[col] = (self.surface_wet[col] + 0.92 * w).min(1.0);
+                    self.surface_scorch[col] *= (1.0 - 0.55 * w).max(0.0);
+                    self.crater_glow[col] *= (1.0 - 0.85 * w).max(0.0);
+                }
+                CraterStyle::Kinetic => {
+                    self.surface_scorch[col] = (self.surface_scorch[col] + 0.35 * w).min(1.0);
+                    self.crater_glow[col] = (self.crater_glow[col] + 0.32 * w).min(1.0);
+                }
+                CraterStyle::LightningShock => {
+                    self.surface_scorch[col] = (self.surface_scorch[col] + 0.95 * w).min(1.0);
+                    self.crater_glow[col] = (self.crater_glow[col] + 0.85 * w).min(1.0);
+                }
+            }
+        }
+        self.smooth_terrain_spikes();
+
+        let surf_y = self.terrain_surface_at(cx).unwrap_or(FLOOR_Y) - 6.0;
+        let impact_pos = Vec2::new(cx, surf_y);
+        if self.particles.len() + 6 <= MAX_PARTICLES {
+            match style {
+                CraterStyle::Thermal => {
+                    for s in [-1.0f32, 0.0, 1.0] {
+                        let mut sh = ElemParticle::new(
+                            0,
+                            ParticleKind::EarthShard,
+                            impact_pos + Vec2::new(s * 10.0, -2.0),
+                            Vec2::new(s * 140.0, -230.0),
+                            6.8,
+                            18.0,
+                        );
+                        sh.temp = 440.0;
+                        self.particles.push(sh);
+                    }
+                    for s in [-0.7f32, 0.7] {
+                        self.particles.push(ElemParticle::new(
+                            0,
+                            ParticleKind::Fire,
+                            impact_pos + Vec2::new(s * 14.0, -4.0),
+                            Vec2::new(s * 95.0, -145.0),
+                            9.0,
+                            1.3,
+                        ));
+                    }
+                }
+                CraterStyle::Hydraulic => {
+                    for s in [-1.0f32, 1.0] {
+                        self.particles.push(ElemParticle::new(
+                            0,
+                            ParticleKind::Mud,
+                            impact_pos + Vec2::new(s * 12.0, -2.0),
+                            Vec2::new(s * 135.0, -210.0),
+                            7.6,
+                            5.0,
+                        ));
+                        self.particles.push(ElemParticle::new(
+                            0,
+                            ParticleKind::Water,
+                            impact_pos + Vec2::new(s * 8.0, -6.0),
+                            Vec2::new(s * 165.0, -250.0),
+                            7.8,
+                            8.0,
+                        ));
+                    }
+                }
+                CraterStyle::Kinetic => {
+                    for s in [-1.0f32, 0.0, 1.0] {
+                        self.particles.push(ElemParticle::new(
+                            0,
+                            ParticleKind::EarthShard,
+                            impact_pos + Vec2::new(s * 12.0, -4.0),
+                            Vec2::new(s * 150.0, -245.0),
+                            7.2,
+                            18.0,
+                        ));
+                    }
+                }
+                CraterStyle::LightningShock => {
+                    for s in [-1.0f32, 1.0] {
+                        let mut sh = ElemParticle::new(
+                            0,
+                            ParticleKind::EarthShard,
+                            impact_pos + Vec2::new(s * 10.0, -2.0),
+                            Vec2::new(s * 135.0, -220.0),
+                            6.6,
+                            18.0,
+                        );
+                        sh.temp = 310.0;
+                        self.particles.push(sh);
+                    }
+                }
+            }
+        }
+        if self.visual_fx {
+            let vfx_col = match style {
+                CraterStyle::Thermal => [255, 168, 52],
+                CraterStyle::Hydraulic => [84, 198, 255],
+                CraterStyle::Kinetic => [164, 128, 92],
+                CraterStyle::LightningShock => [255, 240, 96],
+            };
+            self.spawn_vfx_burst(impact_pos, vfx_col, 9, 240.0);
+        }
+    }
+
+    fn cast_solar_beam(&mut self, caster: usize, pos: Vec2, dir: Vec2) -> f32 {
+        let mut instant_dmg = 0.0;
+        let opp = self.nearest_enemy(caster);
+        let mut end_pt = pos + dir * 560.0;
+        let to_opp = self.benders[opp].pos - pos;
+        let proj = to_opp.dot(dir);
+        if proj > 0.0 && proj < 560.0 && (to_opp - dir * proj).len() < 36.0 {
+            self.benders[opp].burn_timer = 3.0;
+            self.deal_damage(caster, opp, 24.0, dir * 280.0 + Vec2::new(0.0, -90.0), [96, 232, 255]);
+            instant_dmg += 24.0;
+        }
+        // Check terrain intersection along beam ray for glowing thermal crater carving!
+        for step in 2..=14 {
+            let pt = pos + dir * (step as f32 * 40.0);
+            if let Some(sy) = self.terrain_surface_at(pt.x) {
+                if pt.y >= sy - 4.0 {
+                    end_pt = Vec2::new(pt.x, sy);
+                    self.carve_crater(pt.x, 1.55, 86.0, CraterStyle::Thermal);
+                    break;
+                }
+            }
+        }
+        if self.visual_fx {
+            self.solar_beams.push(SolarBeam { start: pos + dir * 18.0, end: end_pt, life: 0.28 });
+            self.screen_shake = (self.screen_shake + 4.5).min(10.0);
+        }
+        self.push_sfx(SfxEvent::Lightning);
+        instant_dmg
+    }
+
     fn carve_earth_block(&mut self, owner: usize, target_x: f32, w: f32, h: f32, dig_depth: f32, vel: Vec2) -> bool {
         let x = target_x.clamp(STAGE_LEFT + 22.0, STAGE_RIGHT - 22.0);
         let col = (((x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
@@ -4126,6 +4306,7 @@ impl Arena {
         }
         let spawn_y = FLOOR_Y + self.terrain_depth[col] - h * 0.5 - 4.0;
         self.terrain_depth[col] = (self.terrain_depth[col] + dig_depth).min(MAX_DIG_DEPTH);
+        self.smooth_terrain_spikes();
         let max_hp = (w * h * 0.036).max(26.0);
         let bpos = Vec2::new(STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W, spawn_y);
 
@@ -4177,9 +4358,20 @@ impl Arena {
         let mut steam_sum = Vec2::ZERO;
         let perp = Vec2::new(-dir.y, dir.x);
 
+        let mut hit_floor_x: Option<f32> = None;
         for step in 1..=8 {
             let jag = if step == 8 { 0.0 } else { next_f32_range(&mut self.rng_state, -20.0, 20.0) };
             cur = origin + dir * (step as f32 * 54.0) + perp * jag;
+            if let Some(sy) = self.terrain_surface_at(cur.x) {
+                if cur.y >= sy - 4.0 {
+                    cur.y = sy - 2.0;
+                    if self.visual_fx {
+                        pts.push(cur);
+                    }
+                    hit_floor_x = Some(cur.x);
+                    break;
+                }
+            }
             if self.visual_fx {
                 pts.push(cur);
             }
@@ -4197,6 +4389,9 @@ impl Arena {
                     steam_sum += p.pos;
                 }
             }
+        }
+        if let Some(fx) = hit_floor_x {
+            self.carve_crater(fx, 1.15, 72.0, CraterStyle::LightningShock);
         }
         if steam_hits >= 3 {
             let center = steam_sum * (1.0 / steam_hits as f32);
@@ -4359,6 +4554,9 @@ impl Arena {
             self.deal_damage(owner, target, dmg, Vec2::new(0.0, 140.0), [255, 240, 96]);
             if owner < 2 && target != owner { rewards[owner] += dmg * 0.08; }
             if target < 2 { rewards[target] -= dmg * 0.06; }
+            if tpos.y > FLOOR_Y - 110.0 {
+                self.carve_crater(tpos.x, 1.10, 68.0, CraterStyle::LightningShock);
+            }
             if self.visual_fx {
                 let mid = (sc_pos + tpos) * 0.5 + Vec2::new(18.0, 0.0);
                 self.bolts.push(LightningBolt { points: vec![sc_pos, mid, tpos], life: 0.28 });
@@ -4408,6 +4606,9 @@ impl Arena {
                 }
             }
             self.spawn_particle_cluster(owner, ParticleKind::Fire, pos, Vec2::new(0.0, -90.0), 6, 9.5, 1.2);
+            if pos.y > FLOOR_Y - 120.0 {
+                self.carve_crater(pos.x, 1.35, 90.0, CraterStyle::Thermal);
+            }
             self.spawn_vfx_burst(pos, [255, 150, 36], 10, 260.0);
             self.push_sfx(SfxEvent::Explosion);
         }
@@ -5044,6 +5245,8 @@ impl Arena {
         let mut fs_charge = [0.0f32; 4];
         let mut fs_shape = [0usize; 4];
         let mut fs_counts = [0u16; 4];
+        let mut pending_craters = [(0.0f32, 0.0f32, 0.0f32, CraterStyle::Kinetic); 4];
+        let mut n_pending_craters = 0usize;
         for bi in 0..nb {
             b_pos[bi] = self.benders[bi].pos;
             b_vel[bi] = self.benders[bi].vel;
@@ -5263,7 +5466,8 @@ impl Arena {
                 continue;
             }
 
-            // Terrain floor collision
+            // Terrain floor collision + high-energy crater carving
+            let mut floor_crater: Option<(f32, f32, f32, CraterStyle)> = None;
             if let Some(surf_y) = surface_at_depth(&self.terrain_depth, p.pos.x) {
                 if p.pos.y + p.radius >= surf_y {
                     p.pos.y = surf_y - p.radius;
@@ -5271,7 +5475,11 @@ impl Arena {
                         ParticleKind::Water => {
                             let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_wet[col] = (self.surface_wet[col] + 0.18).min(1.0);
-                            if p.vel.y > 140.0 {
+                            let spd_sq = p.vel.len_sq();
+                            if spd_sq > 660.0 * 660.0 && (p.vel.y > 160.0 || (p.radius >= 8.4 && p.vel.y > 80.0)) {
+                                floor_crater = Some((p.pos.x, (spd_sq.sqrt() / 540.0).clamp(1.0, 1.45), 76.0, CraterStyle::Hydraulic));
+                                p.vel = p.vel * 0.35;
+                            } else if p.vel.y > 140.0 {
                                 let splash = p.vel.y * 0.24;
                                 p.vel.x += if i % 2 == 0 { splash } else { -splash };
                             }
@@ -5305,6 +5513,12 @@ impl Arena {
                         ParticleKind::Fire | ParticleKind::BlueFire => {
                             let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_scorch[col] = (self.surface_scorch[col] + 0.12).min(1.0);
+                            let spd_sq = p.vel.len_sq();
+                            if p.kind == ParticleKind::BlueFire && p.ttl > 0.55 && spd_sq > 420.0 * 420.0 {
+                                floor_crater = Some((p.pos.x, (spd_sq.sqrt() / 400.0).clamp(1.05, 1.65), 80.0, CraterStyle::Thermal));
+                                p.ttl = p.ttl.min(0.35);
+                                p.vel = p.vel * 0.45;
+                            }
                             p.vel.y = -32.0;
                             p.vel.x *= 0.85;
                         }
@@ -5316,6 +5530,14 @@ impl Arena {
                             p.vel.y = 0.0;
                         }
                     }
+                }
+            }
+            if let Some((cx, eng, rad, style)) = floor_crater {
+                if n_pending_craters < pending_craters.len()
+                    && !pending_craters[..n_pending_craters].iter().any(|c| (c.0 - cx).abs() < 34.0)
+                {
+                    pending_craters[n_pending_craters] = (cx, eng, rad, style);
+                    n_pending_craters += 1;
                 }
             }
 
@@ -6113,6 +6335,9 @@ impl Arena {
             }
             ice_shard_spawn.clear();
         }
+        for &(cx, eng, rad, style) in &pending_craters[..n_pending_craters] {
+            self.carve_crater(cx, eng, rad, style);
+        }
         part_alive.clear();
         water_tmp.clear();
         air_tmp.clear();
@@ -6263,6 +6488,8 @@ impl Arena {
                     let blk_pos = b.pos;
                     let blk_owner = b.owner;
                     let blk_mass = b.mass();
+                    let blk_w = b.w;
+                    let blk_is_ice = b.is_ice;
 
                     b.pos.y = surf_y - b.h * 0.5;
                     b.vel.y = -b.vel.y * 0.16;
@@ -6273,8 +6500,20 @@ impl Arena {
                     let snap = (b.angle / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
                     b.angle += (snap - b.angle) * 0.18;
                     b.ang_vel *= 0.7;
+                    if blk_is_ice && impact_vy > 310.0 {
+                        b.hp -= (impact_vy - 260.0) * 0.075;
+                    }
 
                     if impact_vy > 280.0 && blk_mass >= 1.2 {
+                        let ke_energy = (blk_mass * impact_vy * impact_vy) / (1.4 * 340.0 * 340.0);
+                        if ke_energy >= 1.0 && !blk_is_ice {
+                            self.carve_crater(
+                                blk_pos.x,
+                                ke_energy.min(2.2),
+                                (64.0 + blk_w * 0.75).min(135.0),
+                                CraterStyle::Kinetic,
+                            );
+                        }
                         let opp = self.nearest_enemy(blk_owner);
                         let dx = self.benders[opp].pos.x - blk_pos.x;
                         if self.benders[opp].on_ground && dx.abs() < 120.0 {
@@ -6653,6 +6892,7 @@ impl Arena {
                         if self.benders[i].meteor_slam {
                             self.benders[i].meteor_slam = false;
                             let slam_pos = self.benders[i].pos;
+                            self.carve_crater(slam_pos.x, 1.9, 130.0, CraterStyle::Kinetic);
                             let opp = self.nearest_enemy(i);
                             let d_opp = self.benders[opp].pos - slam_pos;
                             if d_opp.len() < 260.0 {

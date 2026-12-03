@@ -635,11 +635,12 @@ pub fn draw_arena(
             terrain_mesh.add_colored_rect(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.0, 4.0), fleck_col);
         }
 
-        // Lush grass + Scorched (charred by Fire) / Frosted (iced by Water/Snow) overlay!
+        // Surface crust & grass: Scorched craters + Glowing Embers + Eroded Mud + Frost + Lush Grass!
+        let sc = arena.surface_scorch[col].clamp(0.0, 1.0);
+        let fr = arena.surface_frost[col].clamp(0.0, 1.0);
+        let wt = arena.surface_wet[col].clamp(0.0, 1.0);
+        let gl = arena.crater_glow[col].clamp(0.0, 1.0);
         if depth < 5.0 {
-            let sc = arena.surface_scorch[col].clamp(0.0, 1.0);
-            let fr = arena.surface_frost[col].clamp(0.0, 1.0);
-            let wt = arena.surface_wet[col].clamp(0.0, 1.0);
             let g_col = if fr > 0.25 {
                 Color32::from_rgb(
                     lerp_u8(grass_hi.r(), 210, fr),
@@ -663,13 +664,37 @@ pub fn draw_arena(
             };
             terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 10.0), g_col);
             terrain_mesh.add_colored_rect(rect_s(x, top_y + 10.0, TERRAIN_COL_W + 0.6, 4.5), grass_lo);
-            if sc > 0.45 {
-                terrain_mesh.add_colored_rect(rect_s(x + 12.0, top_y + 2.0, 6.0, 3.0), ember_col);
+            if sc > 0.45 || gl > 0.25 {
+                let emb = Color32::from_rgb(
+                    lerp_u8(ember_col.r(), 255, gl),
+                    lerp_u8(ember_col.g(), 150, gl),
+                    lerp_u8(ember_col.b(), 42, gl),
+                );
+                terrain_mesh.add_colored_rect(rect_s(x + 10.0, top_y + 2.0, 8.0, 3.5), emb);
             }
-            terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), grass_hi);
-            terrain_mesh.add_colored_rect(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), grass_hi);
-            if col % 5 == 2 && time_of_day != TimeOfDay::Night {
-                terrain_mesh.add_colored_rect(rect_s(x + 17.0, top_y - 5.0, 3.5, 3.5), flower_col);
+            if sc < 0.35 && wt < 0.35 && gl < 0.25 {
+                terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y - 4.0, 4.0, 4.0), grass_hi);
+                terrain_mesh.add_colored_rect(rect_s(x + 25.0, top_y - 3.0, 4.0, 3.0), grass_hi);
+                if col % 5 == 2 && time_of_day != TimeOfDay::Night {
+                    terrain_mesh.add_colored_rect(rect_s(x + 17.0, top_y - 5.0, 3.5, 3.5), flower_col);
+                }
+            }
+        } else {
+            // Crater floor / eroded trench surface cap (scorch, smoldering embers, mud sheen, or frost)
+            let base_cap = if fr > 0.25 {
+                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 175, fr), lerp_u8(dirt_top_col.g(), 224, fr), lerp_u8(dirt_top_col.b(), 250, fr))
+            } else if wt > 0.20 {
+                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 42, wt * 0.72), lerp_u8(dirt_top_col.g(), 96, wt * 0.72), lerp_u8(dirt_top_col.b(), 148, wt * 0.72))
+            } else if sc > 0.12 {
+                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 36, sc), lerp_u8(dirt_top_col.g(), 26, sc), lerp_u8(dirt_top_col.b(), 22, sc))
+            } else {
+                dirt_deep_col
+            };
+            terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 8.5), base_cap);
+            if gl > 0.12 {
+                let glow_c = Color32::from_rgba_unmultiplied(255, lerp_u8(120, 210, gl), 36, (gl * 235.0) as u8);
+                terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y + 1.5, 11.0, 3.0), glow_c);
+                terrain_mesh.add_colored_rect(rect_s(x + 24.0, top_y + 3.0, 7.0, 2.5), glow_c);
             }
         }
 
@@ -908,6 +933,15 @@ pub fn draw_arena(
         for bolt in &arena.bolts {
             for pt in bolt.points.iter().step_by(2) {
                 mesh_disc(&mut light_mesh, to_s(*pt), 82.0 * scale, bolt_c);
+            }
+        }
+        for col in 0..TERRAIN_COLS {
+            let gl = arena.crater_glow[col];
+            if gl > 0.20 {
+                let cx = STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W;
+                let cy = FLOOR_Y + arena.terrain_depth[col].min(MAX_DIG_DEPTH);
+                let a = (gl * 54.0 * light_boost).min(180.0) as u8;
+                mesh_disc(&mut light_mesh, to_s(Vec2::new(cx, cy)), 64.0 * scale, Color32::from_rgba_unmultiplied(255, 118, 32, a));
             }
         }
         if !light_mesh.indices.is_empty() {
