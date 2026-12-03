@@ -105,11 +105,27 @@ impl std::ops::Mul<f32> for Vec2 {
     }
 }
 
-/// 12-way target cursor angle (every 30 degrees) converted to unit vector.
+const SQRT3_2: f32 = 0.866_025_4;
+
+const ANGLE_DIRS: [Vec2; 12] = [
+    Vec2::new(1.0, 0.0),
+    Vec2::new(SQRT3_2, -0.5),
+    Vec2::new(0.5, -SQRT3_2),
+    Vec2::new(0.0, -1.0),
+    Vec2::new(-0.5, -SQRT3_2),
+    Vec2::new(-SQRT3_2, -0.5),
+    Vec2::new(-1.0, 0.0),
+    Vec2::new(-SQRT3_2, 0.5),
+    Vec2::new(-0.5, SQRT3_2),
+    Vec2::new(0.0, 1.0),
+    Vec2::new(0.5, SQRT3_2),
+    Vec2::new(SQRT3_2, 0.5),
+];
+
+/// 12-way target cursor angle (every 30 degrees) converted to unit vector via LUT (zero trig calls!).
+#[inline(always)]
 pub fn angle_index_to_dir(idx: usize) -> Vec2 {
-    let rad = (idx % 12) as f32 * (std::f32::consts::TAU / 12.0);
-    // y grows downward, so negate sin so idx=3 is straight Up and idx=9 is straight Down
-    Vec2::new(rad.cos(), -rad.sin())
+    ANGLE_DIRS[idx % 12]
 }
 
 /// Horizontal mirror of 12-way angle index across the vertical axis (0=E <-> 6=W, 3=Up stays 3, 9=Down stays 9).

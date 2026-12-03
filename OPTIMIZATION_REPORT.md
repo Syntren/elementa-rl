@@ -69,3 +69,35 @@ Additional end-to-end CLI baselines (`/usr/bin/time -v`):
 - Fixed pre-existing unused import warning in `tests/simulation_tests.rs`.
 - Expanded `tests/simulation_tests.rs` from 24 to 31 integration tests covering all mechanics, RL formats, Sensei levels, and headless `egui` rendering (`Day`/`Evening`/`Night`, translucent air, podium ceremony).
 - Verified `cargo test --release`, `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets` pass 31/31 tests with `RUSTFLAGS="-C target-cpu=native -D warnings"` (0 warnings).
+
+---
+
+## Stage 1: Physics, Particles & Simulation Core
+
+### 1. Optimizations Implemented
+- **Zero-Allocation Simulation Hot Loops & Thread-Local `SimScratch` (`src/sim/arena.rs`):**
+  - Replaced per-tick heap allocations (`alive`, `debris_to_spawn`, `alive_teams`, `new_water`, `spawn_pts`, `cluster`, `bolts`, `mines`, `mist` `Vec`s, `trim_particles` shifting via `Vec::remove`) with stack fixed arrays, `swap_remove`, and L1d-hot thread-local `SimScratch` buffers.
+  - Keeping scratch buffers in thread-local storage rather than on `Arena` itself was experimentally validated: placing 16 `Vec` fields inside `Arena` inflated `Arena::clone` / `new` and regressed `vec_env/parallel_heavy/16` by `+6.4%`, whereas thread-local `SimScratch` cut `vec_env` time nearly in half (`-45.2%` vs baseline) by keeping `Arena` small and pinning working buffers in per-core L1d cache.
+- **Contiguous Cell-Sorted SoA + Row-Bitmask CSR + `wide::f32x8` SIMD (`src/sim/arena.rs`):**
+  - Converted SPH Water (`h=32px`), AirWave (`h=58px`), EarthShard collisions, and Pass C spatial queries to flat CSR cell-sorted SoA arrays (`soa_px/py/vx/vy/dens/rad/orig/meta`) using `[u64; GRID_H]` row bitmasks (`trailing_zeros`) so empty cells (95%+ of the 680 grid cells) are skipped in $O(1)$.
+  - Vectorized Water SPH density/force and AirWave SPH kernels with AVX2 `wide::f32x8`.
+  - Replaced the $O(N^2)$ Pass C interaction loop with $O(N)$ CSR strip lookup filtered by packed `soa_meta` element/shield compatibility bitmasks before accessing AoS `ElemParticle` fields.
+- **Eulerian `WindField` SoA, Lazy Allocation & `f32x8` Diffusion (`src/sim/arena.rs`):**
+  - Converted `WindField` to SoA `vx`/`vy` with lazy allocation (0 bytes until first wind impulse), shared thread-local diffusion scratch buffers, `active` early-exit, and `wide::f32x8` SIMD stencil diffusion.
+- **Trig/Sqrt Reduction (`src/sim/physics.rs`, `src/sim/arena.rs`):**
+  - Replaced `cos`/`sin` in `angle_index_to_dir` with a compile-time `ANGLE_DIRS: [Vec2; 12]` LUT.
+  - Cached block sin/cos bounds per step, replaced length comparisons with `len_sq()`, guarded idle loops in `integrate_benders` and `update_blocks`, and skipped visual `pts` allocation in `cast_lightning` when `visual_fx == false`.
+
+### 2. Measured Stage 1 Results
+
+| Metric | Stage 0 Baseline | Stage 1 Optimized | Speedup |
+|---|---:|---:|---:|
+| `sim_step/idle` (Criterion) | 7.33 µs | **400.86 ns** | **18.28×** |
+| `sim_step/idle` (CLI `perf`) | 6.63 µs/step (150,780/s) | **0.08 µs/step** (12,162,339/s) | **82.88×** |
+| `sim_step/heavy_combat` (Criterion) | 178.60 µs | **85.06 µs** | **2.10×** |
+| `sim_step/heavy_combat` (CLI `perf`) | 463.50 µs/step (2,158/s) | **204.17 µs/step** (4,898/s) | **2.27×** |
+| `vec_env/parallel_heavy/16` (Criterion) | 131.47 ms (7.79 Kelem/s) | **72.06 ms** (14.21 Kelem/s) | **1.82×** |
+| `vec_env/16x1024` (CLI `perf`) | 325.91 ms (50,272/s) | **241.74 ms** (67,774/s) | **1.35×** |
+| `peak_rss_hwm` (`perf` suite) | 122.34 MB | **109.04 MB** | **−13.3 MB** |
+
+- All 31 tests in `tests/simulation_tests.rs` pass under `RUSTFLAGS="-C target-cpu=native -D warnings"`, along with `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets`.

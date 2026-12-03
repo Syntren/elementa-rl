@@ -6,6 +6,85 @@ use crate::sim::physics::{
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use wide::f32x8;
+
+struct SimScratch {
+    cell_cnt: Vec<u16>,
+    cell_off: Vec<u16>,
+    cell_cur: Vec<u16>,
+    soa_px: Vec<f32>,
+    soa_py: Vec<f32>,
+    soa_vx: Vec<f32>,
+    soa_vy: Vec<f32>,
+    soa_dens: Vec<f32>,
+    soa_rad: Vec<f32>,
+    soa_orig: Vec<u16>,
+    soa_meta: Vec<u8>,
+    part_alive: Vec<bool>,
+    water_tmp: Vec<(u16, u16)>,
+    air_tmp: Vec<(u16, u16)>,
+    shard_tmp: Vec<(u16, u16)>,
+    pass_c_tmp: Vec<(u16, u16)>,
+    debris_scratch: Vec<EarthBlock>,
+    wind_vx: Vec<f32>,
+    wind_vy: Vec<f32>,
+}
+
+impl SimScratch {
+    fn new() -> Self {
+        let wn = WIND_COLS * WIND_ROWS;
+        Self {
+            cell_cnt: vec![0; GRID_CELLS],
+            cell_off: vec![0; GRID_CELLS + 1],
+            cell_cur: vec![0; GRID_CELLS],
+            soa_px: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_py: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_vx: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_vy: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_dens: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_rad: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_orig: Vec::with_capacity(MAX_PARTICLES + 64),
+            soa_meta: Vec::with_capacity(MAX_PARTICLES + 64),
+            part_alive: Vec::with_capacity(MAX_PARTICLES + 64),
+            water_tmp: Vec::with_capacity(128),
+            air_tmp: Vec::with_capacity(96),
+            shard_tmp: Vec::with_capacity(128),
+            pass_c_tmp: Vec::with_capacity(MAX_PARTICLES + 64),
+            debris_scratch: Vec::with_capacity(MAX_EARTH_BLOCKS),
+            wind_vx: vec![0.0; wn],
+            wind_vy: vec![0.0; wn],
+        }
+    }
+}
+
+thread_local! {
+    static SIM_SCRATCH: RefCell<SimScratch> = RefCell::new(SimScratch::new());
+}
+
+static ARENA_SEED_CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+#[inline(always)]
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+#[inline(always)]
+fn next_f32_01(state: &mut u64) -> f32 {
+    // 24 mantissa bits in [0, 1)
+    ((next_u64(state) >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+#[inline(always)]
+fn next_f32_range(state: &mut u64, lo: f32, hi: f32) -> f32 {
+    lo + next_f32_01(state) * (hi - lo)
+}
 
 /// 56-dim canonical observation vector (always mirrored so opponent is in +X direction!).
 pub const OBS_DIM: usize = 84;
@@ -482,32 +561,50 @@ pub struct StepOutcome {
     pub winner: Option<usize>,
 }
 
-/// 2D Eulerian gas/wind velocity field for physically simulated Air & thermal convection.
+const GRID_CELL: f32 = 60.0;
+const GRID_W: usize = 34;
+const GRID_H: usize = 20;
+const GRID_CELLS: usize = GRID_W * GRID_H; // 680
+
+/// 2D Eulerian gas/wind velocity field (SoA layout + AVX2 SIMD + lazy alloc + inactive fast-path).
 #[derive(Debug, Clone)]
 pub struct WindField {
-    pub vel: Vec<Vec2>,
-    scratch: Vec<Vec2>,
+    vx: Vec<f32>,
+    vy: Vec<f32>,
+    active: bool,
 }
 
 impl WindField {
     pub fn new() -> Self {
-        let n = WIND_COLS * WIND_ROWS;
         Self {
-            vel: vec![Vec2::ZERO; n],
-            scratch: vec![Vec2::ZERO; n],
+            vx: Vec::new(),
+            vy: Vec::new(),
+            active: false,
         }
     }
 
     pub fn clear(&mut self) {
-        self.vel.fill(Vec2::ZERO);
+        if self.active {
+            self.vx.fill(0.0);
+            self.vy.fill(0.0);
+            self.active = false;
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn idx(cx: usize, cy: usize) -> usize {
         cy * WIND_COLS + cx
     }
 
     pub fn add_impulse(&mut self, pos: Vec2, impulse: Vec2, radius: f32) {
+        if impulse.len_sq() < 1e-6 {
+            return;
+        }
+        if self.vx.is_empty() {
+            let n = WIND_COLS * WIND_ROWS;
+            self.vx.resize(n, 0.0);
+            self.vy.resize(n, 0.0);
+        }
         let min_x_i = ((pos.x - radius) / WIND_CELL).floor().max(0.0) as i32;
         let max_x_i = (((pos.x + radius) / WIND_CELL).ceil() as i32).min(WIND_COLS as i32 - 1);
         let min_y_i = ((pos.y - radius) / WIND_CELL).floor().max(0.0) as i32;
@@ -516,18 +613,22 @@ impl WindField {
             return;
         }
         let r2 = radius * radius;
+        let inv_r2 = 1.0 / r2.max(1.0);
         for cy in min_y_i as usize..=max_y_i as usize {
             let wy = (cy as f32 + 0.5) * WIND_CELL;
+            let dy = wy - pos.y;
+            let dy2 = dy * dy;
+            let row = cy * WIND_COLS;
             for cx in min_x_i as usize..=max_x_i as usize {
                 let wx = (cx as f32 + 0.5) * WIND_CELL;
                 let dx = wx - pos.x;
-                let dy = wy - pos.y;
-                let d2 = dx * dx + dy * dy;
+                let d2 = dx * dx + dy2;
                 if d2 < r2 {
-                    let falloff = 1.0 - (d2 / r2).sqrt();
-                    let cell = &mut self.vel[Self::idx(cx, cy)];
-                    cell.x = (cell.x + impulse.x * falloff).clamp(-700.0, 700.0);
-                    cell.y = (cell.y + impulse.y * falloff).clamp(-700.0, 700.0);
+                    let falloff = 1.0 - (d2 * inv_r2).sqrt();
+                    let i = row + cx;
+                    self.vx[i] = (self.vx[i] + impulse.x * falloff).clamp(-700.0, 700.0);
+                    self.vy[i] = (self.vy[i] + impulse.y * falloff).clamp(-700.0, 700.0);
+                    self.active = true;
                 }
             }
         }
@@ -535,6 +636,9 @@ impl WindField {
 
     #[inline]
     pub fn sample(&self, pos: Vec2) -> Vec2 {
+        if !self.active {
+            return Vec2::ZERO;
+        }
         let gx = (pos.x / WIND_CELL - 0.5).clamp(0.0, (WIND_COLS - 1) as f32);
         let gy = (pos.y / WIND_CELL - 0.5).clamp(0.0, (WIND_ROWS - 1) as f32);
         let x0 = gx.floor() as usize;
@@ -544,49 +648,120 @@ impl WindField {
         let tx = gx - x0 as f32;
         let ty = gy - y0 as f32;
 
-        let v00 = self.vel[Self::idx(x0, y0)];
-        let v10 = self.vel[Self::idx(x1, y0)];
-        let v01 = self.vel[Self::idx(x0, y1)];
-        let v11 = self.vel[Self::idx(x1, y1)];
+        let i00 = Self::idx(x0, y0);
+        let i10 = Self::idx(x1, y0);
+        let i01 = Self::idx(x0, y1);
+        let i11 = Self::idx(x1, y1);
 
-        let vx0 = v00.x + (v10.x - v00.x) * tx;
-        let vx1 = v01.x + (v11.x - v01.x) * tx;
-        let vy0 = v00.y + (v10.y - v00.y) * tx;
-        let vy1 = v01.y + (v11.y - v01.y) * tx;
+        let vx0 = self.vx[i00] + (self.vx[i10] - self.vx[i00]) * tx;
+        let vx1 = self.vx[i01] + (self.vx[i11] - self.vx[i01]) * tx;
+        let vy0 = self.vy[i00] + (self.vy[i10] - self.vy[i00]) * tx;
+        let vy1 = self.vy[i01] + (self.vy[i11] - self.vy[i01]) * tx;
 
         Vec2::new(vx0 + (vx1 - vx0) * ty, vy0 + (vy1 - vy0) * ty)
     }
 
     pub fn step(&mut self) {
-        let diff = 0.18f32;
-        let decay = 0.935f32;
-        for cy in 0..WIND_ROWS {
-            let ym = cy.saturating_sub(1);
-            let yp = (cy + 1).min(WIND_ROWS - 1);
-            for cx in 0..WIND_COLS {
-                let xm = cx.saturating_sub(1);
-                let xp = (cx + 1).min(WIND_COLS - 1);
-                let c = self.vel[Self::idx(cx, cy)];
-                let avg_x = 0.25
-                    * (self.vel[Self::idx(xm, cy)].x
-                        + self.vel[Self::idx(xp, cy)].x
-                        + self.vel[Self::idx(cx, ym)].x
-                        + self.vel[Self::idx(cx, yp)].x);
-                let avg_y = 0.25
-                    * (self.vel[Self::idx(xm, cy)].y
-                        + self.vel[Self::idx(xp, cy)].y
-                        + self.vel[Self::idx(cx, ym)].y
-                        + self.vel[Self::idx(cx, yp)].y);
-                let nx = (c.x + (avg_x - c.x) * diff) * decay;
-                let ny = (c.y + (avg_y - c.y) * diff) * decay;
-                self.scratch[Self::idx(cx, cy)] = if nx * nx + ny * ny < 4.0 {
-                    Vec2::ZERO
-                } else {
-                    Vec2::new(nx, ny)
-                };
-            }
+        if !self.active || self.vx.is_empty() {
+            return;
         }
-        std::mem::swap(&mut self.vel, &mut self.scratch);
+        SIM_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let wn = WIND_COLS * WIND_ROWS;
+            if sc.wind_vx.len() != wn {
+                sc.wind_vx.resize(wn, 0.0);
+                sc.wind_vy.resize(wn, 0.0);
+            }
+            let diff = 0.18f32;
+            let decay = 0.935f32;
+            let q_v = f32x8::splat(0.25);
+            let diff_v = f32x8::splat(diff);
+            let decay_v = f32x8::splat(decay);
+            let thresh_v = f32x8::splat(4.0);
+            let zero_v = f32x8::ZERO;
+            let mut max_e2_v = f32x8::ZERO;
+            let mut border_active = false;
+
+            let vx = &self.vx;
+            let vy = &self.vy;
+            let sc_mut = &mut *sc;
+            let svx = &mut sc_mut.wind_vx;
+            let svy = &mut sc_mut.wind_vy;
+
+            for cy in 0..WIND_ROWS {
+                let row_m = cy.saturating_sub(1) * WIND_COLS;
+                let row_c = cy * WIND_COLS;
+                let row_p = (cy + 1).min(WIND_ROWS - 1) * WIND_COLS;
+
+                // Left boundary col 0
+                {
+                    let i = row_c;
+                    let avg_x = 0.25 * (vx[i] + vx[i + 1] + vx[row_m] + vx[row_p]);
+                    let avg_y = 0.25 * (vy[i] + vy[i + 1] + vy[row_m] + vy[row_p]);
+                    let nx = (vx[i] + (avg_x - vx[i]) * diff) * decay;
+                    let ny = (vy[i] + (avg_y - vy[i]) * diff) * decay;
+                    let e2 = nx * nx + ny * ny;
+                    if e2 < 4.0 {
+                        svx[i] = 0.0;
+                        svy[i] = 0.0;
+                    } else {
+                        svx[i] = nx;
+                        svy[i] = ny;
+                        border_active = true;
+                    }
+                }
+
+                // Interior 40 columns in 5 x 8-wide SIMD chunks: [1..9, 9..17, 17..25, 25..33, 33..41]
+                for cx in [1usize, 9, 17, 25, 33] {
+                    let c_vx = f32x8::new(vx[row_c + cx..row_c + cx + 8].try_into().unwrap());
+                    let xm_vx = f32x8::new(vx[row_c + cx - 1..row_c + cx + 7].try_into().unwrap());
+                    let xp_vx = f32x8::new(vx[row_c + cx + 1..row_c + cx + 9].try_into().unwrap());
+                    let ym_vx = f32x8::new(vx[row_m + cx..row_m + cx + 8].try_into().unwrap());
+                    let yp_vx = f32x8::new(vx[row_p + cx..row_p + cx + 8].try_into().unwrap());
+                    let avg_x = q_v * (xm_vx + xp_vx + ym_vx + yp_vx);
+                    let nx = (c_vx + (avg_x - c_vx) * diff_v) * decay_v;
+
+                    let c_vy = f32x8::new(vy[row_c + cx..row_c + cx + 8].try_into().unwrap());
+                    let xm_vy = f32x8::new(vy[row_c + cx - 1..row_c + cx + 7].try_into().unwrap());
+                    let xp_vy = f32x8::new(vy[row_c + cx + 1..row_c + cx + 9].try_into().unwrap());
+                    let ym_vy = f32x8::new(vy[row_m + cx..row_m + cx + 8].try_into().unwrap());
+                    let yp_vy = f32x8::new(vy[row_p + cx..row_p + cx + 8].try_into().unwrap());
+                    let avg_y = q_v * (xm_vy + xp_vy + ym_vy + yp_vy);
+                    let ny = (c_vy + (avg_y - c_vy) * diff_v) * decay_v;
+
+                    let e2 = nx * nx + ny * ny;
+                    max_e2_v = max_e2_v.max(e2);
+                    let zero_mask = e2.simd_lt(thresh_v);
+                    let ox = zero_mask.select(zero_v, nx);
+                    let oy = zero_mask.select(zero_v, ny);
+                    svx[row_c + cx..row_c + cx + 8].copy_from_slice(&ox.to_array());
+                    svy[row_c + cx..row_c + cx + 8].copy_from_slice(&oy.to_array());
+                }
+
+                // Right tail cols 41..48
+                for cx in 41..WIND_COLS {
+                    let xm = cx - 1;
+                    let xp = (cx + 1).min(WIND_COLS - 1);
+                    let i = row_c + cx;
+                    let avg_x = 0.25 * (vx[row_c + xm] + vx[row_c + xp] + vx[row_m + cx] + vx[row_p + cx]);
+                    let avg_y = 0.25 * (vy[row_c + xm] + vy[row_c + xp] + vy[row_m + cx] + vy[row_p + cx]);
+                    let nx = (vx[i] + (avg_x - vx[i]) * diff) * decay;
+                    let ny = (vy[i] + (avg_y - vy[i]) * diff) * decay;
+                    let e2 = nx * nx + ny * ny;
+                    if e2 < 4.0 {
+                        svx[i] = 0.0;
+                        svy[i] = 0.0;
+                    } else {
+                        svx[i] = nx;
+                        svy[i] = ny;
+                        border_active = true;
+                    }
+                }
+            }
+            std::mem::swap(&mut self.vx, &mut sc_mut.wind_vx);
+            std::mem::swap(&mut self.vy, &mut sc_mut.wind_vy);
+            self.active = border_active || max_e2_v.to_array().into_iter().any(|v| v >= 4.0);
+        });
     }
 }
 
@@ -623,24 +798,12 @@ pub struct Arena {
     pub screen_shake: f32,
     pub step_count: u32,
     pub visual_fx: bool,
-    /// Zero-allocation flat spatial hash grid buffers (34x20 cells = 680 cells)!
-    grid_head: Vec<i32>,
-    grid_next: Vec<i32>,
-    /// Zero-allocation Structure-of-Arrays (SoA) scratch buffers for SIMD-friendly particle passes
-    soa_px: Vec<f32>,
-    soa_py: Vec<f32>,
-    soa_vx: Vec<f32>,
-    soa_vy: Vec<f32>,
-    soa_dens: Vec<f32>,
-    /// Zero-allocation scratch buffers reused every tick in update_particles()
-    part_alive: Vec<bool>,
-    water_idx_buf: Vec<usize>,
-    air_idx_buf: Vec<usize>,
-    shard_idx_buf: Vec<usize>,
+    rng_state: u64,
 }
 
 impl Arena {
     pub fn new(e0: Element, e1: Element, visual_fx: bool) -> Self {
+        let seed = ARENA_SEED_CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) | 1;
         let mut a = Self {
             benders: Vec::with_capacity(4),
             terrain_depth: [0.0; TERRAIN_COLS],
@@ -666,17 +829,7 @@ impl Arena {
             screen_shake: 0.0,
             step_count: 0,
             visual_fx,
-            grid_head: vec![-1; 34 * 20],
-            grid_next: vec![-1; MAX_PARTICLES + 32],
-            soa_px: Vec::with_capacity(MAX_PARTICLES + 64),
-            soa_py: Vec::with_capacity(MAX_PARTICLES + 64),
-            soa_vx: Vec::with_capacity(MAX_PARTICLES + 64),
-            soa_vy: Vec::with_capacity(MAX_PARTICLES + 64),
-            soa_dens: Vec::with_capacity(MAX_PARTICLES + 64),
-            part_alive: Vec::with_capacity(MAX_PARTICLES + 64),
-            water_idx_buf: Vec::with_capacity(128),
-            air_idx_buf: Vec::with_capacity(96),
-            shard_idx_buf: Vec::with_capacity(128),
+            rng_state: seed,
         };
         a.reset(e0, e1);
         a
@@ -953,7 +1106,9 @@ impl Arena {
         let mut b1 = Bender::new(e1, Vec2::new(1360.0, FLOOR_Y - BENDER_H * 0.5), -1.0);
         b0.team = 0;
         b1.team = 1;
-        self.benders = vec![b0, b1];
+        self.benders.clear();
+        self.benders.push(b0);
+        self.benders.push(b1);
         self.wind.clear();
         self.particles.clear();
         self.blocks.clear();
@@ -1628,14 +1783,15 @@ impl Arena {
         // Dynamic Weather effects (Rain drops, Snow frost, Storm wind gusts!)
         self.update_weather();
 
-        // Update derived physical shield indicator from actual orbiting shield particles!
+        // Update derived physical shield indicator from actual orbiting shield particles (single pass)!
+        let mut orbit_cnt = [0u32; 4];
+        for p in &self.particles {
+            if p.shield_orbit > 0.0 && p.owner < 4 {
+                orbit_cnt[p.owner] += 1;
+            }
+        }
         for i in 0..nb {
-            let orbit_cnt = self
-                .particles
-                .iter()
-                .filter(|p| p.owner == i && p.shield_orbit > 0.0)
-                .count();
-            self.benders[i].shield_timer = if orbit_cnt >= 3 { 1.0 } else { 0.0 };
+            self.benders[i].shield_timer = if i < 4 && orbit_cnt[i] >= 3 { 1.0 } else { 0.0 };
         }
 
         // 1. Bender movement, Avatar State, chi regen, cursor update, and bending execution
@@ -1756,7 +1912,7 @@ impl Arena {
                 }
                 if mode > 0
                     && self.benders[i].synergy_cd <= 0.0
-                    && (self.benders[i].cursor_pos - self.benders[i].cursor2_pos).len() < 62.0
+                    && (self.benders[i].cursor_pos - self.benders[i].cursor2_pos).len_sq() < 62.0 * 62.0
                 {
                     let syn_dmg = self.execute_dual_hand_synergy(i);
                     if syn_dmg > 0.0 && i < 2 {
@@ -1813,15 +1969,19 @@ impl Arena {
         // 7. Check win condition (1v1 or Multi-Team 2v2 / FFA4!)
         let timeout = self.step_count >= MAX_EPISODE_STEPS;
         if self.benders.len() > 2 {
-            let mut alive_teams: Vec<usize> = Vec::new();
+            let mut alive_teams = [0usize; 4];
+            let mut n_teams = 0usize;
             for b in &self.benders {
-                if b.is_alive() && !alive_teams.contains(&b.team) {
-                    alive_teams.push(b.team);
+                if b.is_alive() && !alive_teams[..n_teams].contains(&b.team) {
+                    if n_teams < 4 {
+                        alive_teams[n_teams] = b.team;
+                        n_teams += 1;
+                    }
                 }
             }
-            let (done, winner) = if alive_teams.is_empty() {
+            let (done, winner) = if n_teams == 0 {
                 (true, None)
-            } else if alive_teams.len() == 1 {
+            } else if n_teams == 1 {
                 (true, Some(alive_teams[0]))
             } else if timeout {
                 (true, Some(alive_teams[0]))
@@ -1886,11 +2046,10 @@ impl Arena {
             }
             return;
         }
-        let mut rng = rand::thread_rng();
         match self.weather {
             Weather::Rain => {
                 if self.step_count % 14 == 0 {
-                    let x = rng.gen_range(STAGE_LEFT + 30.0..STAGE_RIGHT - 30.0);
+                    let x = next_f32_range(&mut self.rng_state, STAGE_LEFT + 30.0, STAGE_RIGHT - 30.0);
                     self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(x, 30.0), Vec2::new(35.0, 280.0), 7.2, 8.0));
                     self.trim_particles();
                 }
@@ -1900,7 +2059,7 @@ impl Arena {
             }
             Weather::Snow => {
                 if self.step_count % 18 == 0 {
-                    let col = rng.gen_range(0..TERRAIN_COLS);
+                    let col = (next_u64(&mut self.rng_state) as usize) % TERRAIN_COLS;
                     self.surface_frost[col] = (self.surface_frost[col] + 0.14).min(1.0);
                 }
                 for p in &mut self.particles {
@@ -1912,12 +2071,12 @@ impl Arena {
             Weather::Storm => {
                 let gust_dir = if (self.step_count / 240) % 2 == 0 { 1.0 } else { -1.0 };
                 if self.step_count % 10 == 0 {
-                    let x = rng.gen_range(STAGE_LEFT..STAGE_RIGHT);
-                    let y = rng.gen_range(260.0..FLOOR_Y - 60.0);
+                    let x = next_f32_range(&mut self.rng_state, STAGE_LEFT, STAGE_RIGHT);
+                    let y = next_f32_range(&mut self.rng_state, 260.0, FLOOR_Y - 60.0);
                     self.wind.add_impulse(Vec2::new(x, y), Vec2::new(gust_dir * 165.0, -25.0), 220.0);
                 }
                 if self.step_count % 18 == 0 {
-                    let x = rng.gen_range(STAGE_LEFT + 30.0..STAGE_RIGHT - 30.0);
+                    let x = next_f32_range(&mut self.rng_state, STAGE_LEFT + 30.0, STAGE_RIGHT - 30.0);
                     self.particles.push(ElemParticle::new(0, ParticleKind::Water, Vec2::new(x, 30.0), Vec2::new(gust_dir * 140.0, 320.0), 7.2, 7.0));
                     self.trim_particles();
                 }
@@ -1932,39 +2091,44 @@ impl Arena {
         let mut condensed = 0u32;
         let mut melted = 0u32;
         let mut extracted_mud = 0u32;
-        let mut new_water: Vec<ElemParticle> = Vec::new();
+        let old_len = self.particles.len();
 
-        for p in &mut self.particles {
-            let d = (p.pos - cursor).len();
-            if p.kind == ParticleKind::Steam && d < 260.0 {
+        for i in 0..old_len {
+            let ppos = self.particles[i].pos;
+            let pkind = self.particles[i].kind;
+            let d2 = (ppos - cursor).len_sq();
+            if pkind == ParticleKind::Steam && d2 < 260.0 * 260.0 {
+                let p = &mut self.particles[i];
                 p.kind = ParticleKind::Water;
                 p.temp = 20.0;
                 p.owner = caster;
                 p.ttl = 12.0;
                 p.radius = 8.2;
-                p.vel = (cursor - p.pos).normalized() * 190.0;
+                p.vel = (cursor - ppos).normalized() * 190.0;
                 condensed += 1;
-            } else if p.kind == ParticleKind::Mud && d < 320.0 {
+            } else if pkind == ParticleKind::Mud && d2 < 320.0 * 320.0 {
                 // Exact mass conservation: 1 Mud -> 1 dry EarthShard + 1 Water droplet (pushed cleanly apart!)
+                let sep_dir = (cursor - ppos).normalized();
+                let p = &mut self.particles[i];
                 p.kind = ParticleKind::EarthShard;
                 p.temp = 22.0;
-                let sep_dir = (cursor - p.pos).normalized();
                 p.vel = Vec2::new(-sep_dir.x * 45.0, 55.0);
-                new_water.push(ElemParticle::new(
+                self.particles.push(ElemParticle::new(
                     caster,
                     ParticleKind::Water,
-                    p.pos + sep_dir * 22.0 + Vec2::new(0.0, -12.0),
+                    ppos + sep_dir * 22.0 + Vec2::new(0.0, -12.0),
                     sep_dir * 240.0 + Vec2::new(0.0, -50.0),
                     8.2,
                     12.0,
                 ));
                 extracted_mud += 1;
-            } else if melt_ice && p.kind == ParticleKind::Ice && d < 220.0 {
+            } else if melt_ice && pkind == ParticleKind::Ice && d2 < 220.0 * 220.0 {
+                let p = &mut self.particles[i];
                 p.kind = ParticleKind::Water;
                 p.temp = 18.0;
                 p.owner = caster;
                 p.ttl = 12.0;
-                p.vel = (cursor - p.pos).normalized() * 165.0;
+                p.vel = (cursor - ppos).normalized() * 165.0;
                 melted += 1;
             }
         }
@@ -1973,16 +2137,17 @@ impl Arena {
         if melt_ice {
             let mut blk_i = 0;
             while blk_i < self.blocks.len() {
-                if self.blocks[blk_i].is_ice && (self.blocks[blk_i].pos - cursor).len() < 220.0 {
+                if self.blocks[blk_i].is_ice && (self.blocks[blk_i].pos - cursor).len_sq() < 220.0 * 220.0 {
                     let bpos = self.blocks[blk_i].pos;
-                    self.blocks.remove(blk_i);
+                    self.blocks.swap_remove(blk_i);
+                    let to_c = (cursor - bpos).normalized() * 180.0;
                     for k in 0..6 {
                         let ang = k as f32 * (std::f32::consts::TAU / 6.0);
-                        new_water.push(ElemParticle::new(
+                        self.particles.push(ElemParticle::new(
                             caster,
                             ParticleKind::Water,
                             bpos + Vec2::new(ang.cos() * 14.0, ang.sin() * 14.0),
-                            (cursor - bpos).normalized() * 180.0,
+                            to_c,
                             8.5,
                             10.0,
                         ));
@@ -1996,15 +2161,16 @@ impl Arena {
 
         // Extract Water from soaked EarthBlocks near cursor!
         for blk in &mut self.blocks {
-            if !blk.is_ice && blk.wet > 0.20 && (blk.pos - cursor).len() < 260.0 {
+            if !blk.is_ice && blk.wet > 0.20 && (blk.pos - cursor).len_sq() < 260.0 * 260.0 {
                 blk.wet = (blk.wet - 0.45).max(0.0);
                 let origin = blk.pos + Vec2::new(0.0, -blk.h * 0.5 - 18.0);
+                let vel = (cursor - origin).normalized() * 250.0 + Vec2::new(0.0, -70.0);
                 for _ in 0..2 {
-                    new_water.push(ElemParticle::new(
+                    self.particles.push(ElemParticle::new(
                         caster,
                         ParticleKind::Water,
                         origin,
-                        (cursor - origin).normalized() * 250.0 + Vec2::new(0.0, -70.0),
+                        vel,
                         8.2,
                         12.0,
                     ));
@@ -2022,7 +2188,7 @@ impl Arena {
                     self.surface_wet[col] = (self.surface_wet[col] - 0.35).max(0.0);
                     let sy = FLOOR_Y + self.terrain_depth[col].min(MAX_DIG_DEPTH) - 8.0;
                     let origin = Vec2::new(wx, sy);
-                    new_water.push(ElemParticle::new(
+                    self.particles.push(ElemParticle::new(
                         caster,
                         ParticleKind::Water,
                         origin,
@@ -2035,8 +2201,7 @@ impl Arena {
             }
         }
 
-        if !new_water.is_empty() {
-            self.particles.extend(new_water);
+        if self.particles.len() > old_len {
             self.trim_particles();
         }
         if self.visual_fx {
@@ -2053,25 +2218,32 @@ impl Arena {
     /// Firebender Thermal Extraction (v0.14.0): drains heat from superheated EarthBlocks / molten shards -> Chi + Fire!
     fn fire_drain_heat_from_blocks(&mut self, caster: usize, cursor: Vec2) {
         let mut drained = 0u32;
-        let mut spawn_pts: Vec<(Vec2, bool)> = Vec::new();
+        let mut spawn_pts = [(Vec2::ZERO, false); 4];
+        let mut n_pts = 0usize;
         for blk in &mut self.blocks {
-            if !blk.is_ice && blk.heat > 0.15 && (blk.pos - cursor).len() < 260.0 {
+            if !blk.is_ice && blk.heat > 0.15 && (blk.pos - cursor).len_sq() < 260.0 * 260.0 {
                 let hot = blk.heat > 0.55;
                 blk.heat = (blk.heat - 0.28).max(0.0);
-                spawn_pts.push((blk.pos, hot));
+                if n_pts < 4 {
+                    spawn_pts[n_pts] = (blk.pos, hot);
+                    n_pts += 1;
+                }
                 drained += 1;
             }
         }
         for p in &mut self.particles {
-            if p.kind == ParticleKind::EarthShard && p.temp > 120.0 && (p.pos - cursor).len() < 240.0 {
+            if p.kind == ParticleKind::EarthShard && p.temp > 120.0 && (p.pos - cursor).len_sq() < 240.0 * 240.0 {
                 p.temp = (p.temp - 110.0).max(25.0);
-                spawn_pts.push((p.pos, false));
+                if n_pts < 4 {
+                    spawn_pts[n_pts] = (p.pos, false);
+                    n_pts += 1;
+                }
                 drained += 1;
             }
         }
         if drained > 0 {
             self.benders[caster].chi = (self.benders[caster].chi + (drained as f32 * 6.5).min(24.0)).min(100.0);
-            for (pt, is_blue) in spawn_pts.into_iter().take(4) {
+            for &(pt, is_blue) in &spawn_pts[..n_pts] {
                 let kind = if is_blue { ParticleKind::BlueFire } else { ParticleKind::Fire };
                 let dir_c = (cursor - pt).normalized();
                 // Spawn just outside the block surface so drained flame flies toward the Firebender instead of re-heating the block!
@@ -2475,16 +2647,18 @@ impl Arena {
                 self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 23.0 * power, false);
                 if power > 1.3 {
                     // Merge >=6 clustered EarthShards near cursor back into a solid EarthBlock boulder!
-                    let mut cluster: Vec<usize> = Vec::new();
+                    let mut cluster = [0usize; 6];
+                    let mut n_cl = 0usize;
                     for (pi, p) in self.particles.iter().enumerate() {
-                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - cursor).len() < 78.0 {
-                            cluster.push(pi);
-                            if cluster.len() == 6 { break; }
+                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - cursor).len_sq() < 78.0 * 78.0 {
+                            cluster[n_cl] = pi;
+                            n_cl += 1;
+                            if n_cl == 6 { break; }
                         }
                     }
-                    if cluster.len() >= 6 {
+                    if n_cl == 6 {
                         for &pi in cluster.iter().rev() {
-                            self.particles.remove(pi);
+                            self.particles.swap_remove(pi);
                         }
                         self.blocks.push(EarthBlock {
                             owner: caster,
@@ -3250,10 +3424,10 @@ impl Arena {
     fn trim_particles(&mut self) {
         while self.particles.len() > MAX_PARTICLES {
             if let Some(pos) = self.particles.iter().position(|p| !matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard)) {
-                self.particles.remove(pos);
+                self.particles.swap_remove(pos);
                 continue;
             }
-            self.particles.remove(0);
+            self.particles.swap_remove(0);
         }
     }
 
@@ -3372,24 +3546,39 @@ impl Arena {
         radius: f32,
         ttl: f32,
     ) {
-        let mut rng = rand::thread_rng();
         let shape = self.benders.get(owner).map(|b| b.shape_mode).unwrap_or(0);
         let dir = if base_vel.len_sq() > 1.0 { base_vel.normalized() } else { Vec2::new(1.0, 0.0) };
         let perp = Vec2::new(-dir.y, dir.x);
         for k in 0..count {
             let (p_off, p_vel) = match shape {
                 0 => (
-                    dir * (k as f32 * 5.0) + Vec2::new(rng.gen_range(-4.0..4.0), rng.gen_range(-4.0..4.0)),
-                    base_vel * 1.18 + Vec2::new(rng.gen_range(-18.0..18.0), rng.gen_range(-18.0..18.0)),
+                    dir * (k as f32 * 5.0)
+                        + Vec2::new(
+                            next_f32_range(&mut self.rng_state, -4.0, 4.0),
+                            next_f32_range(&mut self.rng_state, -4.0, 4.0),
+                        ),
+                    base_vel * 1.18
+                        + Vec2::new(
+                            next_f32_range(&mut self.rng_state, -18.0, 18.0),
+                            next_f32_range(&mut self.rng_state, -18.0, 18.0),
+                        ),
                 ),
                 1 => {
                     let frac = if count > 1 { (k as f32 / (count - 1) as f32) - 0.5 } else { 0.0 };
-                    (perp * (frac * 84.0), base_vel * 0.65 + Vec2::new(rng.gen_range(-16.0..16.0), rng.gen_range(-16.0..16.0)))
+                    (
+                        perp * (frac * 84.0),
+                        base_vel * 0.65
+                            + Vec2::new(
+                                next_f32_range(&mut self.rng_state, -16.0, 16.0),
+                                next_f32_range(&mut self.rng_state, -16.0, 16.0),
+                            ),
+                    )
                 }
                 _ => {
                     let ang = (k as f32 / count.max(1) as f32) * std::f32::consts::TAU;
-                    let r_vec = Vec2::new(ang.cos(), ang.sin());
-                    let tang = Vec2::new(-r_vec.y, r_vec.x);
+                    let (sa, ca) = ang.sin_cos();
+                    let r_vec = Vec2::new(ca, sa);
+                    let tang = Vec2::new(-sa, ca);
                     (r_vec * 28.0, base_vel * 0.72 + tang * 260.0)
                 }
             };
@@ -3496,10 +3685,11 @@ impl Arena {
     }
 
     fn cast_lightning(&mut self, caster: usize, origin: Vec2, dir: Vec2) -> f32 {
-        let mut rng = rand::thread_rng();
-        let mut pts = Vec::with_capacity(9);
+        let mut pts = if self.visual_fx { Vec::with_capacity(9) } else { Vec::new() };
         let mut cur = origin + dir * 20.0;
-        pts.push(cur);
+        if self.visual_fx {
+            pts.push(cur);
+        }
 
         self.push_sfx(SfxEvent::Lightning);
         let opp = self.nearest_enemy(caster);
@@ -3508,21 +3698,23 @@ impl Arena {
         let mut hit_water = false;
         let mut steam_hits = 0u32;
         let mut steam_sum = Vec2::ZERO;
+        let perp = Vec2::new(-dir.y, dir.x);
 
         for step in 1..=8 {
-            let perp = Vec2::new(-dir.y, dir.x);
-            let jag = if step == 8 { 0.0 } else { rng.gen_range(-20.0..20.0) };
+            let jag = if step == 8 { 0.0 } else { next_f32_range(&mut self.rng_state, -20.0, 20.0) };
             cur = origin + dir * (step as f32 * 54.0) + perp * jag;
-            pts.push(cur);
+            if self.visual_fx {
+                pts.push(cur);
+            }
 
-            if (cur - opp_pos).len() < 44.0 {
+            if (cur - opp_pos).len_sq() < 44.0 * 44.0 {
                 hit_opp = true;
             }
             for p in &mut self.particles {
-                if p.kind == ParticleKind::Water && (p.pos - cur).len() < 54.0 {
+                if p.kind == ParticleKind::Water && (p.pos - cur).len_sq() < 54.0 * 54.0 {
                     p.electrified = 0.7;
                     hit_water = true;
-                } else if p.kind == ParticleKind::Steam && p.electrified <= 0.0 && (p.pos - cur).len() < 95.0 {
+                } else if p.kind == ParticleKind::Steam && p.electrified <= 0.0 && (p.pos - cur).len_sq() < 95.0 * 95.0 {
                     p.electrified = 3.0;
                     steam_hits += 1;
                     steam_sum += p.pos;
@@ -3656,7 +3848,8 @@ impl Arena {
         for m in &mut self.mist_clouds { m.ttl -= DT; }
         self.mist_clouds.retain(|m| m.ttl > 0.0);
 
-        let mut strikes: Vec<(usize, Vec2, usize)> = Vec::new();
+        let mut strikes = [(0usize, Vec2::ZERO, 0usize); 4];
+        let mut n_strikes = 0usize;
         for sc in &mut self.storm_clouds {
             sc.ttl -= DT;
             sc.strike_cd -= DT;
@@ -3675,11 +3868,14 @@ impl Arena {
                     }
                 }
                 if let Some((_, target)) = best {
-                    strikes.push((sc.owner, sc.pos, target));
+                    if n_strikes < strikes.len() {
+                        strikes[n_strikes] = (sc.owner, sc.pos, target);
+                        n_strikes += 1;
+                    }
                 }
             }
         }
-        for (owner, sc_pos, target) in strikes {
+        for &(owner, sc_pos, target) in &strikes[..n_strikes] {
             let tpos = self.benders[target].pos;
             let mult = if self.benders[target].wet_timer > 0.0 || self.benders[target].crystal_armor > 0.0 { 1.45 } else { 1.0 };
             let dmg = 14.0 * mult;
@@ -3703,26 +3899,30 @@ impl Arena {
         self.solar_beams.retain(|sb| sb.life > 0.0);
 
         // Proximity Fire Mines detonate when an enemy comes within 72px!
-        let mut detonated: Vec<(usize, Vec2)> = Vec::new();
+        let mut detonated = [(0usize, Vec2::ZERO); 6];
+        let mut n_det = 0usize;
         for mine in &mut self.fire_mines {
             mine.ttl -= DT;
             let owner_team = self.benders[mine.owner].team;
             let triggered = self.benders.iter().any(|b| {
-                b.is_alive() && b.team != owner_team && (b.pos - mine.pos).len() < 74.0
+                b.is_alive() && b.team != owner_team && (b.pos - mine.pos).len_sq() < 74.0 * 74.0
             });
             if triggered {
                 mine.ttl = 0.0;
-                detonated.push((mine.owner, mine.pos));
+                if n_det < detonated.len() {
+                    detonated[n_det] = (mine.owner, mine.pos);
+                    n_det += 1;
+                }
             }
         }
         self.fire_mines.retain(|m| m.ttl > 0.0);
 
-        for (owner, pos) in detonated {
+        for &(owner, pos) in &detonated[..n_det] {
             let owner_team = self.benders[owner].team;
             for ti in 0..self.benders.len() {
                 if self.benders[ti].is_alive() && self.benders[ti].team != owner_team {
                     let d = self.benders[ti].pos - pos;
-                    if d.len() < 120.0 {
+                    if d.len_sq() < 120.0 * 120.0 {
                         self.benders[ti].burn_timer = (self.benders[ti].burn_timer + 2.0).min(3.2);
                         self.deal_damage(owner, ti, 15.0, d.normalized() * 310.0 + Vec2::new(0.0, -140.0), [255, 130, 32]);
                         if owner < 2 { rewards[owner] += 1.5; }
@@ -3788,237 +3988,639 @@ impl Arena {
 
     fn update_particles(&mut self, rewards: &mut [f32; 2]) {
         let len = self.particles.len();
-        self.part_alive.clear();
-        self.part_alive.resize(len, true);
-        let mut alive = std::mem::take(&mut self.part_alive);
-
-        // --- PASS A (Zero-Allocation Flat Spatial Hash Grid O(N)): SPH Water + Cohesive Air + Solid EarthShards ---
-        const GRID_CELL: f32 = 60.0;
-        const GW: usize = 34;
-        const GH: usize = 20;
-        self.grid_head.fill(-1);
-        if self.grid_next.len() < len {
-            self.grid_next.resize(len, -1);
+        if len == 0 {
+            return;
         }
-        // Populate contiguous SoA scratch arrays for cache-friendly SIMD neighbor loops
-        self.soa_px.clear();
-        self.soa_py.clear();
-        self.soa_vx.clear();
-        self.soa_vy.clear();
-        self.soa_dens.clear();
-        for p in &self.particles {
-            self.soa_px.push(p.pos.x);
-            self.soa_py.push(p.pos.y);
-            self.soa_vx.push(p.vel.x);
-            self.soa_vy.push(p.vel.y);
-            self.soa_dens.push(1.0);
-        }
-        let mut water_indices = std::mem::take(&mut self.water_idx_buf);
-        let mut air_indices = std::mem::take(&mut self.air_idx_buf);
-        let mut shard_indices = std::mem::take(&mut self.shard_idx_buf);
-        water_indices.clear();
-        air_indices.clear();
-        shard_indices.clear();
+        SIM_SCRATCH.with(|cell| {
+            let mut sc_ref = cell.borrow_mut();
+            let SimScratch {
+                cell_cnt,
+                cell_off,
+                cell_cur,
+                soa_px,
+                soa_py,
+                soa_vx,
+                soa_vy,
+                soa_dens,
+                soa_rad,
+                soa_orig,
+                soa_meta,
+                part_alive,
+                water_tmp,
+                air_tmp,
+                shard_tmp,
+                pass_c_tmp,
+                ..
+            } = &mut *sc_ref;
 
-        for i in 0..len {
-            let p = &self.particles[i];
-            if p.shield_orbit > 0.0 {
-                continue;
+            part_alive.clear();
+            part_alive.resize(len, true);
+
+            #[inline(always)]
+            fn pos_to_cell(x: f32, y: f32) -> (usize, usize, usize) {
+                let cx = ((x * (1.0 / GRID_CELL)).floor() as isize).clamp(0, (GRID_W - 1) as isize) as usize;
+                let cy = ((y * (1.0 / GRID_CELL)).floor() as isize).clamp(0, (GRID_H - 1) as isize) as usize;
+                (cx, cy, cy * GRID_W + cx)
             }
-            let cx = ((p.pos.x / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize) as usize;
-            let cy = ((p.pos.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize) as usize;
-            let cell = cy * GW + cx;
-            self.grid_next[i] = self.grid_head[cell];
-            self.grid_head[cell] = i as i32;
-            match p.kind {
-                ParticleKind::Water => water_indices.push(i),
-                ParticleKind::AirWave => air_indices.push(i),
-                ParticleKind::EarthShard => shard_indices.push(i),
-                _ => {}
-            }
-        }
 
-        // A1: SPH Water via Zero-Alloc Flat Spatial Hash Grid
-        if water_indices.len() >= 2 {
-            let h = 32.0f32;
-            let h2 = h * h;
-            for &ia in &water_indices {
-                let pax = self.soa_px[ia];
-                let pay = self.soa_py[ia];
-                let cx = ((pax / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize);
-                let cy = ((pay / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize);
-                let mut dens = 1.0f32;
-                for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
-                    for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
-                        while cur >= 0 {
-                            let ib = cur as usize;
-                            cur = self.grid_next[ib];
-                            if ib != ia && self.particles[ib].kind == ParticleKind::Water {
-                                let dx = pax - self.soa_px[ib];
-                                let dy = pay - self.soa_py[ib];
-                                let d2 = dx * dx + dy * dy;
-                                if d2 < h2 {
-                                    let q = 1.0 - d2.sqrt() / h;
-                                    dens += q * q;
-                                }
-                            }
-                        }
-                    }
+            #[inline]
+            fn build_csr_masked(
+                items: &[(u16, u16)],
+                cell_cnt: &mut [u16],
+                cell_off: &mut [u16],
+                cell_cur: &mut [u16],
+            ) -> [u64; GRID_H] {
+                cell_cnt.fill(0);
+                let mut row_mask = [0u64; GRID_H];
+                for &(_, cell) in items {
+                    let c = cell as usize;
+                    cell_cnt[c] += 1;
+                    let cy = c / GRID_W;
+                    let cx = c - cy * GRID_W;
+                    row_mask[cy] |= 1u64 << cx;
                 }
-                self.soa_dens[ia] = dens;
-                self.particles[ia].density = dens;
+                let mut sum = 0u16;
+                for c in 0..GRID_CELLS {
+                    cell_off[c] = sum;
+                    cell_cur[c] = sum;
+                    sum += cell_cnt[c];
+                }
+                cell_off[GRID_CELLS] = sum;
+                row_mask
             }
 
-            let rest_density = 1.65f32;
-            let stiffness = 1050.0f32;
-            let cohesion = 175.0f32;
-            let viscosity = 0.11f32;
-
-            for &ia in &water_indices {
-                let pa = self.particles[ia].pos;
-                let va = self.particles[ia].vel;
-                let press_a = (self.particles[ia].density - rest_density).max(0.0);
-                let cx = ((pa.x / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize);
-                let cy = ((pa.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize);
-
-                for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
-                    for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
-                        while cur >= 0 {
-                            let ib = cur as usize;
-                            cur = self.grid_next[ib];
-                            if ib > ia && self.particles[ib].kind == ParticleKind::Water {
-                                let diff = pa - self.particles[ib].pos;
-                                let d2 = diff.len_sq();
-                                if d2 < h2 && d2 > 0.25 {
-                                    let d = d2.sqrt();
-                                    let dir = diff * (1.0 / d);
-                                    let q = 1.0 - d / h;
-                                    let press_b = (self.particles[ib].density - rest_density).max(0.0);
-                                    let p_force = (press_a + press_b) * 0.5 * stiffness * q
-                                        + if d < 14.0 { (14.0 - d) * 34.0 } else { 0.0 };
-                                    let c_force = if d > 15.0 { -cohesion * q * (1.0 - q) } else { 0.0 };
-                                    let total_f = (p_force + c_force) * DT;
-                                    let dv = self.particles[ib].vel - va;
-                                    let visc_impulse = dv * (viscosity * q);
-                                    self.particles[ia].vel += dir * total_f + visc_impulse;
-                                    self.particles[ib].vel += dir * (-total_f) - visc_impulse;
-                                }
-                            }
-                        }
+            #[inline(always)]
+            fn pack_meta(p: &ElemParticle) -> u8 {
+                if p.shield_orbit > 0.0 {
+                    1 << 6
+                } else {
+                    match p.kind {
+                        ParticleKind::Water => 1 << 0,
+                        ParticleKind::Ice => 1 << 1,
+                        ParticleKind::EarthShard => 1 << 2,
+                        ParticleKind::Fire | ParticleKind::BlueFire => 1 << 3,
+                        ParticleKind::AirWave => 1 << 4,
+                        ParticleKind::Mud => 1 << 5,
+                        ParticleKind::Steam => 0,
                     }
                 }
             }
-        }
 
-        // A2: Cohesive Gas / Air SPH (h = 58px) via Zero-Alloc Flat Grid
-        if air_indices.len() >= 2 {
-            let h = 58.0f32;
-            let h2 = h * h;
-            for &ia in &air_indices {
-                let pa = self.particles[ia].pos;
-                let va = self.particles[ia].vel;
-                let cx = ((pa.x / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize);
-                let cy = ((pa.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize);
+            #[inline(always)]
+            fn compat_mask(kind: ParticleKind, is_shield: bool) -> u8 {
+                if is_shield {
+                    0b0011_1111
+                } else {
+                    match kind {
+                        ParticleKind::Water | ParticleKind::Ice => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
+                        ParticleKind::EarthShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0),
+                        ParticleKind::Fire | ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::AirWave => (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::Mud => 1 << 6,
+                        ParticleKind::Steam => 0,
+                    }
+                }
+            }
 
-                for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
-                    for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
-                        while cur >= 0 {
-                            let ib = cur as usize;
-                            cur = self.grid_next[ib];
-                            if ib > ia && self.particles[ib].kind == ParticleKind::AirWave {
-                                let diff = pa - self.particles[ib].pos;
-                                let d2 = diff.len_sq();
-                                if d2 < h2 && d2 > 0.25 {
-                                    let d = d2.sqrt();
-                                    let dir = diff * (1.0 / d);
-                                    let q = 1.0 - d / h;
-                                    let sep = if d < 18.0 { (18.0 - d) * 28.0 } else { 0.0 };
-                                    let coh = 0.0f32; // Fast razor wind — never clumps into slow puffy clouds!
-                                    let f = (sep + coh) * DT;
-                                    let dv = self.particles[ib].vel - va;
-                                    let blend = dv * (0.20 * q);
-                                    self.particles[ia].vel += dir * f + blend;
-                                    self.particles[ib].vel += dir * (-f) - blend;
+            // --- PASS A: Collect non-shield SPH/Shard indices & cells in one scan ---
+            water_tmp.clear();
+            air_tmp.clear();
+            shard_tmp.clear();
+
+            for (i, p) in self.particles.iter().enumerate() {
+                if p.shield_orbit > 0.0 {
+                    continue;
+                }
+                match p.kind {
+                    ParticleKind::Water => {
+                        let (_, _, cell) = pos_to_cell(p.pos.x, p.pos.y);
+                        water_tmp.push((i as u16, cell as u16));
+                    }
+                    ParticleKind::AirWave => {
+                        let (_, _, cell) = pos_to_cell(p.pos.x, p.pos.y);
+                        air_tmp.push((i as u16, cell as u16));
+                    }
+                    ParticleKind::EarthShard => {
+                        let (_, _, cell) = pos_to_cell(p.pos.x, p.pos.y);
+                        shard_tmp.push((i as u16, cell as u16));
+                    }
+                    _ => {}
+                }
+            }
+
+            // A1: Water SPH via Contiguous Cell-Sorted SoA + wide::f32x8 SIMD
+            let nw = water_tmp.len();
+            if nw >= 2 {
+                let row_mask = build_csr_masked(water_tmp, cell_cnt, cell_off, cell_cur);
+                soa_px.resize(nw, 0.0);
+                soa_py.resize(nw, 0.0);
+                soa_vx.resize(nw, 0.0);
+                soa_vy.resize(nw, 0.0);
+                soa_dens.resize(nw, 0.0);
+                soa_orig.resize(nw, 0);
+
+                for &(orig, cell) in water_tmp.iter() {
+                    let c = cell as usize;
+                    let dst = cell_cur[c] as usize;
+                    cell_cur[c] = (dst + 1) as u16;
+                    let p = &self.particles[orig as usize];
+                    soa_orig[dst] = orig;
+                    soa_px[dst] = p.pos.x;
+                    soa_py[dst] = p.pos.y;
+                    soa_vx[dst] = p.vel.x;
+                    soa_vy[dst] = p.vel.y;
+                }
+
+                let h = 32.0f32;
+                let h2 = h * h;
+                let inv_h = 1.0 / h;
+                let rest_density = 1.65f32;
+                let stiffness = 1050.0f32;
+                let cohesion = 175.0f32;
+                let viscosity = 0.11f32;
+
+                let h2_v = f32x8::splat(h2);
+                let inv_h_v = f32x8::splat(inv_h);
+                let one_v = f32x8::splat(1.0);
+                let zero_v = f32x8::ZERO;
+                let min_d2_v = f32x8::splat(0.25);
+                let r14_v = f32x8::splat(14.0);
+                let k34_v = f32x8::splat(34.0);
+                let r15_v = f32x8::splat(15.0);
+                let half_stiff_v = f32x8::splat(0.5 * stiffness);
+                let neg_coh_v = f32x8::splat(-cohesion);
+                let dt_v = f32x8::splat(DT);
+                let visc_v = f32x8::splat(viscosity);
+
+                // Density pass (non-empty cells only via row bitmask)
+                for cy in 0..GRID_H {
+                    let mut m = row_mask[cy];
+                    if m == 0 {
+                        continue;
+                    }
+                    let y0 = cy.saturating_sub(1);
+                    let y1 = (cy + 1).min(GRID_H - 1);
+                    while m != 0 {
+                        let cx = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let cell = cy * GRID_W + cx;
+                        let c_start = cell_off[cell] as usize;
+                        let c_end = cell_off[cell + 1] as usize;
+                        let nx0 = cx.saturating_sub(1);
+                        let nx1 = (cx + 1).min(GRID_W - 1);
+                        let mut strips = [(0usize, 0usize); 3];
+                        let mut n_strips = 0usize;
+                        for ny in y0..=y1 {
+                            let rs = cell_off[ny * GRID_W + nx0] as usize;
+                            let re = cell_off[ny * GRID_W + nx1 + 1] as usize;
+                            if rs < re {
+                                strips[n_strips] = (rs, re);
+                                n_strips += 1;
+                            }
+                        }
+
+                        for ia in c_start..c_end {
+                            let pax = soa_px[ia];
+                            let pay = soa_py[ia];
+                            let pax_v = f32x8::splat(pax);
+                            let pay_v = f32x8::splat(pay);
+                            let mut dens_v = zero_v;
+                            let mut dens_s = 0.0f32;
+                            for &(rs, re) in &strips[..n_strips] {
+                                let chunks = (re - rs) / 8;
+                                let rem_s = rs + chunks * 8;
+                                for off in (rs..rem_s).step_by(8) {
+                                    let dx = pax_v - f32x8::new(soa_px[off..off + 8].try_into().unwrap());
+                                    let dy = pay_v - f32x8::new(soa_py[off..off + 8].try_into().unwrap());
+                                    let d2 = dx * dx + dy * dy;
+                                    let mask = d2.simd_lt(h2_v);
+                                    if mask.any() {
+                                        let q = one_v - d2.sqrt() * inv_h_v;
+                                        dens_v += mask.select(q * q, zero_v);
+                                    }
+                                }
+                                for ib in rem_s..re {
+                                    let dx = pax - soa_px[ib];
+                                    let dy = pay - soa_py[ib];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 < h2 {
+                                        let q = 1.0 - d2.sqrt() * inv_h;
+                                        dens_s += q * q;
+                                    }
                                 }
                             }
+                            let dens = dens_s + dens_v.reduce_add();
+                            soa_dens[ia] = (dens - rest_density).max(0.0);
+                            self.particles[soa_orig[ia] as usize].density = dens;
+                        }
+                    }
+                }
+
+                // Force pass (non-empty cells only via row bitmask)
+                for cy in 0..GRID_H {
+                    let mut m = row_mask[cy];
+                    if m == 0 {
+                        continue;
+                    }
+                    let y0 = cy.saturating_sub(1);
+                    let y1 = (cy + 1).min(GRID_H - 1);
+                    while m != 0 {
+                        let cx = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let cell = cy * GRID_W + cx;
+                        let c_start = cell_off[cell] as usize;
+                        let c_end = cell_off[cell + 1] as usize;
+                        let nx0 = cx.saturating_sub(1);
+                        let nx1 = (cx + 1).min(GRID_W - 1);
+                        let mut strips = [(0usize, 0usize); 3];
+                        let mut n_strips = 0usize;
+                        for ny in y0..=y1 {
+                            let rs = cell_off[ny * GRID_W + nx0] as usize;
+                            let re = cell_off[ny * GRID_W + nx1 + 1] as usize;
+                            if rs < re {
+                                strips[n_strips] = (rs, re);
+                                n_strips += 1;
+                            }
+                        }
+
+                        for ia in c_start..c_end {
+                            let pax = soa_px[ia];
+                            let pay = soa_py[ia];
+                            let vax = soa_vx[ia];
+                            let vay = soa_vy[ia];
+                            let press_a = soa_dens[ia];
+
+                            let pax_v = f32x8::splat(pax);
+                            let pay_v = f32x8::splat(pay);
+                            let vax_v = f32x8::splat(vax);
+                            let vay_v = f32x8::splat(vay);
+                            let press_a_v = f32x8::splat(press_a);
+
+                            let mut dvx_v = zero_v;
+                            let mut dvy_v = zero_v;
+                            let mut dvx_s = 0.0f32;
+                            let mut dvy_s = 0.0f32;
+
+                            for &(rs, re) in &strips[..n_strips] {
+                                let chunks = (re - rs) / 8;
+                                let rem_s = rs + chunks * 8;
+                                for off in (rs..rem_s).step_by(8) {
+                                    let dx = pax_v - f32x8::new(soa_px[off..off + 8].try_into().unwrap());
+                                    let dy = pay_v - f32x8::new(soa_py[off..off + 8].try_into().unwrap());
+                                    let d2 = dx * dx + dy * dy;
+                                    let mask = d2.simd_lt(h2_v) & d2.simd_gt(min_d2_v);
+                                    if mask.any() {
+                                        let d = d2.max(min_d2_v).sqrt();
+                                        let inv_d = one_v / d;
+                                        let q = one_v - d * inv_h_v;
+                                        let press_b = f32x8::new(soa_dens[off..off + 8].try_into().unwrap());
+                                        let rep = d.simd_lt(r14_v).select((r14_v - d) * k34_v, zero_v);
+                                        let p_force = (press_a_v + press_b) * half_stiff_v * q + rep;
+                                        let c_force = d.simd_gt(r15_v).select(neg_coh_v * q * (one_v - q), zero_v);
+                                        let total_f = (p_force + c_force) * dt_v;
+                                        let scale_dir = total_f * inv_d;
+                                        let vbx = f32x8::new(soa_vx[off..off + 8].try_into().unwrap());
+                                        let vby = f32x8::new(soa_vy[off..off + 8].try_into().unwrap());
+                                        let visc = visc_v * q;
+                                        let fx = dx * scale_dir + (vbx - vax_v) * visc;
+                                        let fy = dy * scale_dir + (vby - vay_v) * visc;
+                                        dvx_v += mask.select(fx, zero_v);
+                                        dvy_v += mask.select(fy, zero_v);
+                                    }
+                                }
+                                for ib in rem_s..re {
+                                    let dx = pax - soa_px[ib];
+                                    let dy = pay - soa_py[ib];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 < h2 && d2 > 0.25 {
+                                        let d = d2.sqrt();
+                                        let inv_d = 1.0 / d;
+                                        let q = 1.0 - d * inv_h;
+                                        let press_b = soa_dens[ib];
+                                        let p_force = (press_a + press_b) * (0.5 * stiffness) * q
+                                            + if d < 14.0 { (14.0 - d) * 34.0 } else { 0.0 };
+                                        let c_force = if d > 15.0 { -cohesion * q * (1.0 - q) } else { 0.0 };
+                                        let total_f = (p_force + c_force) * DT;
+                                        let scale_dir = total_f * inv_d;
+                                        let visc = viscosity * q;
+                                        dvx_s += dx * scale_dir + (soa_vx[ib] - vax) * visc;
+                                        dvy_s += dy * scale_dir + (soa_vy[ib] - vay) * visc;
+                                    }
+                                }
+                            }
+
+                            let orig = soa_orig[ia] as usize;
+                            self.particles[orig].vel.x += dvx_s + dvx_v.reduce_add();
+                            self.particles[orig].vel.y += dvy_s + dvy_v.reduce_add();
                         }
                     }
                 }
             }
-        }
 
-        // A3: Solid Rigid EarthShard <-> EarthShard Collisions via Zero-Alloc Flat Grid
-        if shard_indices.len() >= 2 {
-            for &ia in &shard_indices {
-                let pa = self.particles[ia].pos;
-                let cx = ((pa.x / GRID_CELL).floor() as isize).clamp(0, (GW - 1) as isize);
-                let cy = ((pa.y / GRID_CELL).floor() as isize).clamp(0, (GH - 1) as isize);
-                for ny in (cy - 1).max(0)..=(cy + 1).min((GH - 1) as isize) {
-                    for nx in (cx - 1).max(0)..=(cx + 1).min((GW - 1) as isize) {
-                        let mut cur = self.grid_head[ny as usize * GW + nx as usize];
-                        while cur >= 0 {
-                            let ib = cur as usize;
-                            cur = self.grid_next[ib];
-                            if ib > ia && self.particles[ib].kind == ParticleKind::EarthShard {
-                                let diff = self.particles[ib].pos - self.particles[ia].pos;
-                                let min_d = self.particles[ia].radius + self.particles[ib].radius;
-                                let d2 = diff.len_sq();
-                                if d2 < min_d * min_d && d2 > 0.01 {
-                                    let d = d2.sqrt();
-                                    let n = diff * (1.0 / d);
-                                    let pen = (min_d - d) * 0.5;
-                                    self.particles[ia].pos += n * (-pen);
-                                    self.particles[ib].pos += n * pen;
-                                    let rel_v = self.particles[ib].vel - self.particles[ia].vel;
-                                    let vn = rel_v.dot(n);
-                                    if vn < 0.0 {
-                                        let imp = -0.62 * vn;
-                                        self.particles[ia].vel += n * (-imp);
-                                        self.particles[ib].vel += n * imp;
+            // A2: Cohesive Gas / Air SPH (h = 58px) via Contiguous CSR + wide::f32x8 SIMD
+            let na = air_tmp.len();
+            if na >= 2 {
+                let row_mask = build_csr_masked(air_tmp, cell_cnt, cell_off, cell_cur);
+                soa_px.resize(na, 0.0);
+                soa_py.resize(na, 0.0);
+                soa_vx.resize(na, 0.0);
+                soa_vy.resize(na, 0.0);
+                soa_orig.resize(na, 0);
+
+                for &(orig, cell) in air_tmp.iter() {
+                    let c = cell as usize;
+                    let dst = cell_cur[c] as usize;
+                    cell_cur[c] = (dst + 1) as u16;
+                    let p = &self.particles[orig as usize];
+                    soa_orig[dst] = orig;
+                    soa_px[dst] = p.pos.x;
+                    soa_py[dst] = p.pos.y;
+                    soa_vx[dst] = p.vel.x;
+                    soa_vy[dst] = p.vel.y;
+                }
+
+                let h = 58.0f32;
+                let h2 = h * h;
+                let inv_h = 1.0 / h;
+                let h2_v = f32x8::splat(h2);
+                let inv_h_v = f32x8::splat(inv_h);
+                let one_v = f32x8::splat(1.0);
+                let zero_v = f32x8::ZERO;
+                let min_d2_v = f32x8::splat(0.25);
+                let r18_v = f32x8::splat(18.0);
+                let k28_dt_v = f32x8::splat(28.0 * DT);
+                let blend_v = f32x8::splat(0.20);
+
+                for cy in 0..GRID_H {
+                    let mut m = row_mask[cy];
+                    if m == 0 {
+                        continue;
+                    }
+                    let y0 = cy.saturating_sub(1);
+                    let y1 = (cy + 1).min(GRID_H - 1);
+                    while m != 0 {
+                        let cx = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let cell = cy * GRID_W + cx;
+                        let c_start = cell_off[cell] as usize;
+                        let c_end = cell_off[cell + 1] as usize;
+                        let nx0 = cx.saturating_sub(1);
+                        let nx1 = (cx + 1).min(GRID_W - 1);
+                        let mut strips = [(0usize, 0usize); 3];
+                        let mut n_strips = 0usize;
+                        for ny in y0..=y1 {
+                            let rs = cell_off[ny * GRID_W + nx0] as usize;
+                            let re = cell_off[ny * GRID_W + nx1 + 1] as usize;
+                            if rs < re {
+                                strips[n_strips] = (rs, re);
+                                n_strips += 1;
+                            }
+                        }
+
+                        for ia in c_start..c_end {
+                            let pax = soa_px[ia];
+                            let pay = soa_py[ia];
+                            let vax = soa_vx[ia];
+                            let vay = soa_vy[ia];
+
+                            let pax_v = f32x8::splat(pax);
+                            let pay_v = f32x8::splat(pay);
+                            let vax_v = f32x8::splat(vax);
+                            let vay_v = f32x8::splat(vay);
+
+                            let mut dvx_v = zero_v;
+                            let mut dvy_v = zero_v;
+                            let mut dvx_s = 0.0f32;
+                            let mut dvy_s = 0.0f32;
+
+                            for &(rs, re) in &strips[..n_strips] {
+                                let chunks = (re - rs) / 8;
+                                let rem_s = rs + chunks * 8;
+                                for off in (rs..rem_s).step_by(8) {
+                                    let dx = pax_v - f32x8::new(soa_px[off..off + 8].try_into().unwrap());
+                                    let dy = pay_v - f32x8::new(soa_py[off..off + 8].try_into().unwrap());
+                                    let d2 = dx * dx + dy * dy;
+                                    let mask = d2.simd_lt(h2_v) & d2.simd_gt(min_d2_v);
+                                    if mask.any() {
+                                        let d = d2.max(min_d2_v).sqrt();
+                                        let inv_d = one_v / d;
+                                        let q = one_v - d * inv_h_v;
+                                        let f = d.simd_lt(r18_v).select((r18_v - d) * k28_dt_v, zero_v);
+                                        let scale_dir = f * inv_d;
+                                        let vbx = f32x8::new(soa_vx[off..off + 8].try_into().unwrap());
+                                        let vby = f32x8::new(soa_vy[off..off + 8].try_into().unwrap());
+                                        let blend = blend_v * q;
+                                        let fx = dx * scale_dir + (vbx - vax_v) * blend;
+                                        let fy = dy * scale_dir + (vby - vay_v) * blend;
+                                        dvx_v += mask.select(fx, zero_v);
+                                        dvy_v += mask.select(fy, zero_v);
+                                    }
+                                }
+                                for ib in rem_s..re {
+                                    let dx = pax - soa_px[ib];
+                                    let dy = pay - soa_py[ib];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 < h2 && d2 > 0.25 {
+                                        let d = d2.sqrt();
+                                        let inv_d = 1.0 / d;
+                                        let q = 1.0 - d * inv_h;
+                                        let f = if d < 18.0 { (18.0 - d) * (28.0 * DT) } else { 0.0 };
+                                        let scale_dir = f * inv_d;
+                                        let blend = 0.20 * q;
+                                        dvx_s += dx * scale_dir + (soa_vx[ib] - vax) * blend;
+                                        dvy_s += dy * scale_dir + (soa_vy[ib] - vay) * blend;
+                                    }
+                                }
+                            }
+
+                            let orig = soa_orig[ia] as usize;
+                            self.particles[orig].vel.x += dvx_s + dvx_v.reduce_add();
+                            self.particles[orig].vel.y += dvy_s + dvy_v.reduce_add();
+                        }
+                    }
+                }
+            }
+
+            // A3: Solid Rigid EarthShard <-> EarthShard Collisions via Contiguous CSR SoA
+            let ns = shard_tmp.len();
+            if ns >= 2 {
+                let row_mask = build_csr_masked(shard_tmp, cell_cnt, cell_off, cell_cur);
+                soa_px.resize(ns, 0.0);
+                soa_py.resize(ns, 0.0);
+                soa_vx.resize(ns, 0.0);
+                soa_vy.resize(ns, 0.0);
+                soa_rad.resize(ns, 0.0);
+                soa_orig.resize(ns, 0);
+
+                for &(orig, cell) in shard_tmp.iter() {
+                    let c = cell as usize;
+                    let dst = cell_cur[c] as usize;
+                    cell_cur[c] = (dst + 1) as u16;
+                    let p = &self.particles[orig as usize];
+                    soa_orig[dst] = orig;
+                    soa_px[dst] = p.pos.x;
+                    soa_py[dst] = p.pos.y;
+                    soa_vx[dst] = p.vel.x;
+                    soa_vy[dst] = p.vel.y;
+                    soa_rad[dst] = p.radius;
+                }
+
+                for cy in 0..GRID_H {
+                    let mut m = row_mask[cy];
+                    if m == 0 {
+                        continue;
+                    }
+                    let y0 = cy.saturating_sub(1);
+                    let y1 = (cy + 1).min(GRID_H - 1);
+                    while m != 0 {
+                        let cx = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let cell = cy * GRID_W + cx;
+                        let c_start = cell_off[cell] as usize;
+                        let c_end = cell_off[cell + 1] as usize;
+                        let nx0 = cx.saturating_sub(1);
+                        let nx1 = (cx + 1).min(GRID_W - 1);
+                        let mut strips = [(0usize, 0usize); 3];
+                        let mut n_strips = 0usize;
+                        for ny in y0..=y1 {
+                            let rs = cell_off[ny * GRID_W + nx0] as usize;
+                            let re = cell_off[ny * GRID_W + nx1 + 1] as usize;
+                            if rs < re {
+                                strips[n_strips] = (rs, re);
+                                n_strips += 1;
+                            }
+                        }
+
+                        for ia in c_start..c_end {
+                            let orig_a = soa_orig[ia];
+                            let rad_a = soa_rad[ia];
+                            for &(rs, re) in &strips[..n_strips] {
+                                for ib in rs..re {
+                                    if soa_orig[ib] <= orig_a {
+                                        continue;
+                                    }
+                                    let dx = soa_px[ib] - soa_px[ia];
+                                    let dy = soa_py[ib] - soa_py[ia];
+                                    let min_d = rad_a + soa_rad[ib];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 < min_d * min_d && d2 > 0.01 {
+                                        let d = d2.sqrt();
+                                        let inv_d = 1.0 / d;
+                                        let nx = dx * inv_d;
+                                        let ny = dy * inv_d;
+                                        let pen = (min_d - d) * 0.5;
+                                        soa_px[ia] -= nx * pen;
+                                        soa_py[ia] -= ny * pen;
+                                        soa_px[ib] += nx * pen;
+                                        soa_py[ib] += ny * pen;
+                                        let rvx = soa_vx[ib] - soa_vx[ia];
+                                        let rvy = soa_vy[ib] - soa_vy[ia];
+                                        let vn = rvx * nx + rvy * ny;
+                                        if vn < 0.0 {
+                                            let imp = -0.62 * vn;
+                                            soa_vx[ia] -= nx * imp;
+                                            soa_vy[ia] -= ny * imp;
+                                            soa_vx[ib] += nx * imp;
+                                            soa_vy[ib] += ny * imp;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+
+                for k in 0..ns {
+                    let p = &mut self.particles[soa_orig[k] as usize];
+                    p.pos.x = soa_px[k];
+                    p.pos.y = soa_py[k];
+                    p.vel.x = soa_vx[k];
+                    p.vel.y = soa_vy[k];
+                }
             }
-        }
 
         // --- PASS B: Integrate kinematics, Physical Orbiting Shields, WindField & Collisions ---
-        for i in 0..len {
-            let wind_v = self.wind.sample(self.particles[i].pos);
-            let owner_pos = self.benders[self.particles[i].owner].pos;
-            let p = &mut self.particles[i];
-            // Water, EarthShard, Mud, AND Steam persist indefinitely until extracted / condensed / off-screen!
-            if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
-                p.ttl -= DT;
-            }
-            p.electrified = (p.electrified - DT).max(0.0);
+        let nb = self.benders.len().min(4);
+        let mut b_pos = [Vec2::ZERO; 4];
+        let mut b_opp = [0usize; 4];
+        let mut b_opp_pos = [Vec2::ZERO; 4];
+        let mut b_opp_iframes = [0.0f32; 4];
+        for bi in 0..nb {
+            b_pos[bi] = self.benders[bi].pos;
+            let opp = self.nearest_enemy(bi);
+            b_opp[bi] = opp;
+            b_opp_pos[bi] = self.benders[opp].pos;
+            b_opp_iframes[bi] = self.benders[opp].dash_iframes;
+        }
 
-            if p.shield_orbit > 0.0 {
-                // Physical orbiting shield particle! Moves around owner in a real physical ring.
-                p.shield_orbit = (p.shield_orbit - DT).max(0.0);
-                let spin_speed = match p.kind {
-                    ParticleKind::AirWave => 8.5,
-                    ParticleKind::Fire | ParticleKind::BlueFire => 6.8,
-                    ParticleKind::Water => 5.5,
-                    ParticleKind::EarthShard => 4.8,
-                    _ => 5.0,
-                };
-                p.orbit_angle += spin_speed * DT;
-                let orbit_r = 45.0;
-                let target_pt = owner_pos + Vec2::new(p.orbit_angle.cos() * orbit_r, p.orbit_angle.sin() * orbit_r);
-                let to_pt = target_pt - p.pos;
-                p.vel = to_pt * 18.0;
-                p.pos += p.vel * DT;
-                if p.ttl <= 0.0 {
-                    alive[i] = false;
+        #[derive(Clone, Copy)]
+        struct BlkCache {
+            sin_neg: f32,
+            cos_neg: f32,
+            sin_w: f32,
+            cos_w: f32,
+            bound: f32,
+        }
+        let n_blocks = self.blocks.len().min(MAX_EARTH_BLOCKS);
+        let mut blk_cache = [BlkCache { sin_neg: 0.0, cos_neg: 1.0, sin_w: 0.0, cos_w: 1.0, bound: 0.0 }; MAX_EARTH_BLOCKS];
+        let mut blk_min_x = f32::INFINITY;
+        let mut blk_max_x = f32::NEG_INFINITY;
+        let mut blk_min_y = f32::INFINITY;
+        let mut blk_max_y = f32::NEG_INFINITY;
+        for (bi, blk) in self.blocks.iter().take(n_blocks).enumerate() {
+            let (sin_w, cos_w) = blk.angle.sin_cos();
+            let bound = blk.w.max(blk.h) * 0.62;
+            blk_cache[bi] = BlkCache {
+                sin_neg: -sin_w,
+                cos_neg: cos_w,
+                sin_w,
+                cos_w,
+                bound,
+            };
+            let reach = bound + 16.0;
+            blk_min_x = blk_min_x.min(blk.pos.x - reach);
+            blk_max_x = blk_max_x.max(blk.pos.x + reach);
+            blk_min_y = blk_min_y.min(blk.pos.y - reach);
+            blk_max_y = blk_max_y.max(blk.pos.y + reach);
+        }
+
+            pass_c_tmp.clear();
+
+            for i in 0..len {
+                let p_pos_init = self.particles[i].pos;
+                let wind_v = self.wind.sample(p_pos_init);
+                let p_owner_init = self.particles[i].owner;
+                let owner_pos = b_pos[p_owner_init.min(nb.saturating_sub(1))];
+                let p = &mut self.particles[i];
+                if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
+                    p.ttl -= DT;
                 }
-                continue;
-            }
+                p.electrified = (p.electrified - DT).max(0.0);
+
+                if p.shield_orbit > 0.0 {
+                    p.shield_orbit = (p.shield_orbit - DT).max(0.0);
+                    let spin_speed = match p.kind {
+                        ParticleKind::AirWave => 8.5,
+                        ParticleKind::Fire | ParticleKind::BlueFire => 6.8,
+                        ParticleKind::Water => 5.5,
+                        ParticleKind::EarthShard => 4.8,
+                        _ => 5.0,
+                    };
+                    p.orbit_angle += spin_speed * DT;
+                    let orbit_r = 45.0;
+                    let (so, co) = p.orbit_angle.sin_cos();
+                    let target_pt = owner_pos + Vec2::new(co * orbit_r, so * orbit_r);
+                    let to_pt = target_pt - p.pos;
+                    p.vel = to_pt * 18.0;
+                    p.pos += p.vel * DT;
+                    if p.ttl <= 0.0 {
+                        part_alive[i] = false;
+                    } else if p.kind != ParticleKind::Steam {
+                        let (_, _, cell) = pos_to_cell(p.pos.x, p.pos.y);
+                        pass_c_tmp.push((i as u16, cell as u16));
+                    }
+                    continue;
+                }
 
             match p.kind {
                 ParticleKind::Water => {
@@ -4068,20 +4670,20 @@ impl Arena {
                 }
             }
 
-            if p.kind == ParticleKind::AirWave {
-                let ppos = p.pos;
-                let pvel = p.vel;
-                self.wind.add_impulse(ppos, pvel * 0.14, 52.0);
-            } else if matches!(p.kind, ParticleKind::Fire | ParticleKind::BlueFire) && i % 4 == 0 {
-                let ppos = p.pos;
-                self.wind.add_impulse(ppos, Vec2::new(0.0, -26.0), 46.0);
+            let pkind_wind = p.kind;
+            let ppos_wind = p.pos;
+            let pvel_wind = p.vel;
+            if pkind_wind == ParticleKind::AirWave {
+                self.wind.add_impulse(ppos_wind, pvel_wind * 0.14, 52.0);
+            } else if matches!(pkind_wind, ParticleKind::Fire | ParticleKind::BlueFire) && i % 4 == 0 {
+                self.wind.add_impulse(ppos_wind, Vec2::new(0.0, -26.0), 46.0);
             }
 
             let p = &mut self.particles[i];
             p.pos += p.vel * DT;
 
             if p.ttl <= 0.0 || p.pos.x < -80.0 || p.pos.x > WORLD_W + 80.0 || p.pos.y > WORLD_H + 80.0 || p.pos.y < -120.0 {
-                alive[i] = false;
+                part_alive[i] = false;
                 continue;
             }
 
@@ -4137,160 +4739,172 @@ impl Arena {
             let p_kind = p.kind;
             let p_rad = p.radius;
 
-            let target = self.nearest_enemy(p_owner);
-            let t_pos = self.benders[target].pos;
+            let (target, t_pos, t_iframes) = if p_owner < nb {
+                (b_opp[p_owner], b_opp_pos[p_owner], b_opp_iframes[p_owner])
+            } else {
+                let opp = self.nearest_enemy(p_owner);
+                (opp, self.benders[opp].pos, self.benders[opp].dash_iframes)
+            };
 
-            // EarthBlocks physically block ALL enemy projectiles!
+            // EarthBlocks physically block ALL enemy projectiles (fast AABB coarse reject + cached trig)!
             let mut hit_block = false;
-            for blk in &mut self.blocks {
-                let dx = p_pos.x - blk.pos.x;
-                let dy = p_pos.y - blk.pos.y;
-                let bound = blk.w.max(blk.h) * 0.62 + p_rad;
-                if dx.abs() < bound && dy.abs() < bound {
-                    match p_kind {
-                        ParticleKind::Fire | ParticleKind::BlueFire => {
-                            if !blk.is_obsidian {
-                                blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
-                                blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
-                            } else if p_kind == ParticleKind::BlueFire {
-                                blk.hp -= 5.0;
+            if !self.blocks.is_empty()
+                && !matches!(p_kind, ParticleKind::Mud)
+                && p_pos.x >= blk_min_x
+                && p_pos.x <= blk_max_x
+                && p_pos.y >= blk_min_y
+                && p_pos.y <= blk_max_y
+            {
+                for (bi, blk) in self.blocks.iter_mut().enumerate() {
+                    let dx = p_pos.x - blk.pos.x;
+                    let dy = p_pos.y - blk.pos.y;
+                    let bound = if bi < n_blocks { blk_cache[bi].bound } else { blk.w.max(blk.h) * 0.62 } + p_rad;
+                    if dx.abs() < bound && dy.abs() < bound {
+                        match p_kind {
+                            ParticleKind::Fire | ParticleKind::BlueFire => {
+                                if !blk.is_obsidian {
+                                    blk.heat += if p_kind == ParticleKind::BlueFire { 0.28 } else { 0.085 };
+                                    blk.hp -= if p_kind == ParticleKind::BlueFire { 12.0 } else { 3.5 };
+                                } else if p_kind == ParticleKind::BlueFire {
+                                    blk.hp -= 5.0;
+                                }
+                                if (blk.heat >= 1.0 || blk.hp <= 0.0) && p_owner < 2 {
+                                    rewards[p_owner] += 0.15;
+                                }
+                                hit_block = true;
+                                break;
                             }
-                            if blk.heat >= 1.0 || blk.hp <= 0.0 {
-                                if p_owner < 2 { rewards[p_owner] += 0.15; }
-                            }
-                            hit_block = true;
-                            break;
-                        }
-                        ParticleKind::Water => {
-                            // True rotated rigid-body <-> fluid displacement & splash!
-                            let (sin_a, cos_a) = (-blk.angle).sin_cos();
-                            let lx = dx * cos_a - dy * sin_a;
-                            let ly = dx * sin_a + dy * cos_a;
-                            let hw = blk.w * 0.5 + p_rad;
-                            let hh = blk.h * 0.5 + p_rad;
-                            let pen_x = hw - lx.abs();
-                            let pen_y = hh - ly.abs();
-                            if pen_x > 0.0 && pen_y > 0.0 {
-                                let (n_lx, n_ly, push_d) = if pen_x < pen_y {
-                                    (if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, pen_x + 1.5)
+                            ParticleKind::Water => {
+                                let (sin_a, cos_a, sin_w, cos_w) = if bi < n_blocks {
+                                    let c = blk_cache[bi];
+                                    (c.sin_neg, c.cos_neg, c.sin_w, c.cos_w)
                                 } else {
-                                    (0.0, if ly >= 0.0 { 1.0 } else { -1.0 }, pen_y + 1.5)
+                                    let (sw, cw) = blk.angle.sin_cos();
+                                    (-sw, cw, sw, cw)
                                 };
-                                // Rotate normal back to world space
-                                let (sin_w, cos_w) = blk.angle.sin_cos();
-                                let n = Vec2::new(
-                                    n_lx * cos_w - n_ly * sin_w,
-                                    n_lx * sin_w + n_ly * cos_w,
-                                );
-                                // 1. Eject water particle physically outside the solid rock!
-                                self.particles[i].pos += n * push_d;
-                                // 2. Transfer block momentum + splash impulse to the water!
-                                let rel_v = blk.vel - p_vel;
-                                let rel_n = rel_v.dot(n).max(0.0);
-                                let tang = Vec2::new(-n.y, n.x);
-                                let splash_side = if (i % 2) == 0 { 1.0 } else { -1.0 };
-                                self.particles[i].vel = blk.vel * 0.92
-                                    + n * (135.0 + rel_n * 0.75)
-                                    + tang * (splash_side * (35.0 + rel_n * 0.25));
-                                // 3. Hydrodynamic drag & cooling on the earth block
-                                blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
-                                if blk.heat > 0.70 && !blk.is_obsidian {
-                                    // LAVA QUENCHING -> OBSIDIAN! Instant 2x HP, fireproof dark obsidian + steam burst!
-                                    blk.is_obsidian = true;
-                                    blk.heat = 0.0;
-                                    blk.max_hp = (blk.max_hp * 2.0).min(240.0);
-                                    blk.hp = blk.max_hp;
-                                    self.particles[i].kind = ParticleKind::Steam;
-                                    self.particles[i].vel = Vec2::new(0.0, -95.0);
-                                    self.particles[i].ttl = 4.0;
-                                    if self.visual_fx {
-                                        self.floating_texts.push(FloatingText {
-                                            pos: blk.pos + Vec2::new(0.0, -34.0),
-                                            text: "OBSIDIAN!".to_string(),
-                                            color: [168, 118, 255],
-                                            life: 0.85,
+                                let lx = dx * cos_a - dy * sin_a;
+                                let ly = dx * sin_a + dy * cos_a;
+                                let hw = blk.w * 0.5 + p_rad;
+                                let hh = blk.h * 0.5 + p_rad;
+                                let pen_x = hw - lx.abs();
+                                let pen_y = hh - ly.abs();
+                                if pen_x > 0.0 && pen_y > 0.0 {
+                                    let (n_lx, n_ly, push_d) = if pen_x < pen_y {
+                                        (if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, pen_x + 1.5)
+                                    } else {
+                                        (0.0, if ly >= 0.0 { 1.0 } else { -1.0 }, pen_y + 1.5)
+                                    };
+                                    let n = Vec2::new(
+                                        n_lx * cos_w - n_ly * sin_w,
+                                        n_lx * sin_w + n_ly * cos_w,
+                                    );
+                                    self.particles[i].pos += n * push_d;
+                                    let rel_v = blk.vel - p_vel;
+                                    let rel_n = rel_v.dot(n).max(0.0);
+                                    let tang = Vec2::new(-n.y, n.x);
+                                    let splash_side = if (i % 2) == 0 { 1.0 } else { -1.0 };
+                                    self.particles[i].vel = blk.vel * 0.92
+                                        + n * (135.0 + rel_n * 0.75)
+                                        + tang * (splash_side * (35.0 + rel_n * 0.25));
+                                    blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
+                                    if blk.heat > 0.70 && !blk.is_obsidian {
+                                        blk.is_obsidian = true;
+                                        blk.heat = 0.0;
+                                        blk.max_hp = (blk.max_hp * 2.0).min(240.0);
+                                        blk.hp = blk.max_hp;
+                                        self.particles[i].kind = ParticleKind::Steam;
+                                        self.particles[i].vel = Vec2::new(0.0, -95.0);
+                                        self.particles[i].ttl = 4.0;
+                                        if self.visual_fx {
+                                            self.floating_texts.push(FloatingText {
+                                                pos: blk.pos + Vec2::new(0.0, -34.0),
+                                                text: "OBSIDIAN!".to_string(),
+                                                color: [168, 118, 255],
+                                                life: 0.85,
+                                            });
+                                        }
+                                    } else if blk.heat > 0.55 {
+                                        self.particles[i].kind = ParticleKind::Steam;
+                                        self.particles[i].vel = Vec2::new(0.0, -90.0);
+                                        self.particles[i].ttl = 4.0;
+                                        blk.heat = (blk.heat - 0.08).max(0.0);
+                                    } else {
+                                        blk.heat = (blk.heat - 0.06).max(0.0);
+                                        blk.wet = (blk.wet + 0.22).min(1.0);
+                                    }
+                                    if self.visual_fx && rel_v.len_sq() > 160.0 * 160.0 && (i % 3 == 0) {
+                                        let sp_pos = self.particles[i].pos;
+                                        self.vfx.push(VfxSpark {
+                                            pos: sp_pos,
+                                            vel: n * 160.0 + Vec2::new(splash_side * 70.0, -90.0),
+                                            color: [110, 210, 255],
+                                            size: 3.5,
+                                            life: 0.30,
+                                            max_life: 0.30,
+                                            gravity_scale: 0.65,
                                         });
                                     }
-                                } else if blk.heat > 0.55 {
-                                    self.particles[i].kind = ParticleKind::Steam;
-                                    self.particles[i].vel = Vec2::new(0.0, -90.0);
-                                    self.particles[i].ttl = 4.0;
-                                    blk.heat = (blk.heat - 0.08).max(0.0);
-                                } else {
-                                    blk.heat = (blk.heat - 0.06).max(0.0);
-                                    blk.wet = (blk.wet + 0.22).min(1.0);
                                 }
-                                if self.visual_fx && rel_v.len() > 160.0 && (i % 3 == 0) {
-                                    let sp_pos = self.particles[i].pos;
-                                    self.vfx.push(VfxSpark {
-                                        pos: sp_pos,
-                                        vel: n * 160.0 + Vec2::new(splash_side * 70.0, -90.0),
-                                        color: [110, 210, 255],
-                                        size: 3.5,
-                                        life: 0.30,
-                                        max_life: 0.30,
-                                        gravity_scale: 0.65,
-                                    });
+                                break;
+                            }
+                            ParticleKind::Ice => {
+                                blk.hp -= 5.5;
+                                blk.vel += p_vel * (0.04 / blk.mass());
+                                hit_block = true;
+                                break;
+                            }
+                            ParticleKind::EarthShard => {
+                                let n = Vec2::new(dx, dy).normalized();
+                                self.particles[i].pos = blk.pos + n * (bound + 1.5);
+                                let spd = p_vel.len();
+                                self.particles[i].vel = blk.vel * 0.75 + n * (spd * 0.38).max(45.0);
+                                blk.vel += p_vel * (0.04 / blk.mass());
+                                if spd > 260.0 {
+                                    blk.hp -= 3.0;
                                 }
+                                break;
                             }
-                            break;
-                        }
-                        ParticleKind::Ice => {
-                            blk.hp -= 5.5;
-                            blk.vel += p_vel * (0.04 / blk.mass());
-                            hit_block = true;
-                            break;
-                        }
-                        ParticleKind::EarthShard => {
-                            // Persistent solid rock shard bounces off EarthBlocks instead of vanishing!
-                            let n = Vec2::new(dx, dy).normalized();
-                            self.particles[i].pos = blk.pos + n * (bound + 1.5);
-                            self.particles[i].vel = blk.vel * 0.75 + n * (p_vel.len() * 0.38).max(45.0);
-                            blk.vel += p_vel * (0.04 / blk.mass());
-                            if p_vel.len() > 260.0 {
-                                blk.hp -= 3.0;
+                            ParticleKind::AirWave => {
+                                blk.vel += p_vel * (0.065 / blk.mass());
+                                blk.ang_vel += p_vel.x * 0.002 / blk.mass();
+                                if self.particles[i].is_scythe {
+                                    blk.hp -= 38.0;
+                                }
+                                hit_block = true;
+                                break;
                             }
-                            break;
+                            ParticleKind::Steam | ParticleKind::Mud => {}
                         }
-                        ParticleKind::AirWave => {
-                            blk.vel += p_vel * (0.065 / blk.mass());
-                            blk.ang_vel += p_vel.x * 0.002 / blk.mass();
-                            if self.particles[i].is_scythe {
-                                // AIR SCYTHE slices EarthBlocks cleanly in half!
-                                blk.hp -= 38.0;
-                            }
-                            hit_block = true;
-                            break;
-                        }
-                        ParticleKind::Steam | ParticleKind::Mud => {}
                     }
                 }
             }
             if hit_block {
-                alive[i] = false;
+                part_alive[i] = false;
                 continue;
             }
 
             // Hit opponent bender (skipped during Fire Dash / Earth Burrow i-frames!)
-            if self.benders[target].dash_iframes <= 0.0 && (p_pos.x - t_pos.x).abs() < BENDER_W * 0.5 + p_rad
+            if t_iframes <= 0.0
+                && (p_pos.x - t_pos.x).abs() < BENDER_W * 0.5 + p_rad
                 && (p_pos.y - t_pos.y).abs() < BENDER_H * 0.5 + p_rad
             {
                 let speed = p_vel.len();
+                let inv_spd = if speed > 1e-6 { 1.0 / speed } else { 0.0 };
+                let p_dir = if speed > 1e-6 { p_vel * inv_spd } else { Vec2::new(1.0, 0.0) };
                 let (dmg, kb, color, extra_reward) = match p_kind {
                     ParticleKind::Water => {
-                        self.benders[target].burn_timer = 0.0; // Water extinguishes fire!
+                        self.benders[target].burn_timer = 0.0;
                         self.benders[target].wet_timer = 3.5;
                         let d = (2.4 + speed * 0.011).clamp(2.4, 9.5);
-                        (d, p_vel.normalized() * 130.0, [52, 168, 255], 0.0)
+                        (d, p_dir * 130.0, [52, 168, 255], 0.0)
                     }
                     ParticleKind::Ice => {
                         self.benders[target].stuck_ice = (self.benders[target].stuck_ice + 1.15).min(8.0);
                         let armor_mult = if self.benders[target].crystal_armor > 0.0 { 1.45 } else { 1.0 };
                         let d = ((4.6 + speed * 0.015) * armor_mult).clamp(4.6, 19.0);
-                        (d, p_vel.normalized() * 160.0, [144, 224, 255], 0.14)
+                        (d, p_dir * 160.0, [144, 224, 255], 0.14)
                     }
                     ParticleKind::EarthShard => {
-                        // Weaker small rock shards (tactical chip/cover/mud instead of boulder damage!)
                         let molten = self.particles[i].temp > 220.0;
                         if molten {
                             self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.2).min(3.0);
@@ -4298,28 +4912,28 @@ impl Arena {
                         let bonus = if molten { 2.5 } else { 0.0 };
                         let d = (2.2 + bonus + speed * 0.008).clamp(2.2, 9.5);
                         let col = if molten { [255, 118, 28] } else { [184, 142, 102] };
-                        (d, p_vel.normalized() * 105.0 + Vec2::new(0.0, -24.0), col, 0.02)
+                        (d, p_dir * 105.0 + Vec2::new(0.0, -24.0), col, 0.02)
                     }
                     ParticleKind::Mud => {
                         self.benders[target].stuck_mud = (self.benders[target].stuck_mud + 1.5).min(4.5);
-                        (1.8, p_vel.normalized() * 75.0, [118, 88, 56], 0.06)
+                        (1.8, p_dir * 75.0, [118, 88, 56], 0.06)
                     }
                     ParticleKind::Fire => {
                         if self.benders[target].wet_timer > 0.0 {
                             self.benders[target].wet_timer = (self.benders[target].wet_timer - 0.8).max(0.0);
-                            (4.6 * 0.60, p_vel.normalized() * 90.0, [180, 210, 235], 0.01)
+                            (4.6 * 0.60, p_dir * 90.0, [180, 210, 235], 0.01)
                         } else {
                             self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.1).min(3.0);
-                            (4.6, p_vel.normalized() * 110.0, [255, 138, 43], 0.02)
+                            (4.6, p_dir * 110.0, [255, 138, 43], 0.02)
                         }
                     }
                     ParticleKind::BlueFire => {
                         self.benders[target].burn_timer = (self.benders[target].burn_timer + 1.6).min(3.2);
-                        (6.8, p_vel.normalized() * 145.0, [64, 196, 255], 0.05)
+                        (6.8, p_dir * 145.0, [64, 196, 255], 0.05)
                     }
                     ParticleKind::AirWave => {
                         let edge_damp = if t_pos.x < STAGE_LEFT + 160.0 || t_pos.x > STAGE_RIGHT - 160.0 { 0.65 } else { 1.0 };
-                        (1.8, p_vel.normalized() * (160.0 * edge_damp) + Vec2::new(0.0, -38.0 * edge_damp), [224, 247, 250], 0.04)
+                        (1.8, p_dir * (160.0 * edge_damp) + Vec2::new(0.0, -38.0 * edge_damp), [224, 247, 250], 0.04)
                     }
                     ParticleKind::Steam => (0.0, Vec2::ZERO, [200, 200, 200], 0.0),
                 };
@@ -4330,7 +4944,6 @@ impl Arena {
                         if target < 2 { rewards[target] -= dmg * 0.07; }
                         self.spawn_vfx_burst(p_pos, color, 4, 170.0);
                     }
-                    // Persistent rock shard bounces off instead of disappearing!
                     let out = (p_pos - t_pos).normalized();
                     self.particles[i].pos = t_pos + out * (BENDER_W * 0.55 + p_rad + 2.0);
                     self.particles[i].vel = out * (speed * 0.35).max(55.0);
@@ -4341,201 +4954,266 @@ impl Arena {
                         if target < 2 { rewards[target] -= dmg * 0.07; }
                         self.spawn_vfx_burst(p_pos, color, 4, 170.0);
                     }
-                    alive[i] = false;
+                    part_alive[i] = false;
+                    continue;
                 }
+            }
+
+            if self.particles[i].kind != ParticleKind::Steam {
+                let p_final = self.particles[i].pos;
+                let (_, _, cell) = pos_to_cell(p_final.x, p_final.y);
+                pass_c_tmp.push((i as u16, cell as u16));
             }
         }
 
-        // --- PASS C: Physical Shield Blocking & Pairwise Elemental Interactions ---
-        for i in 0..len {
-            if !alive[i] { continue; }
-            let ki = self.particles[i].kind;
-            if ki == ParticleKind::Steam { continue; }
-            let pi = self.particles[i].pos;
-            let oi = self.particles[i].owner;
-            let orb_i = self.particles[i].shield_orbit > 0.0;
+        // --- PASS C: O(N) Flat CSR Spatial Grid Shield Blocking & Pairwise Elemental Interactions ---
+        let nc = pass_c_tmp.len();
+        if nc >= 2 {
+            let _ = build_csr_masked(pass_c_tmp, cell_cnt, cell_off, cell_cur);
+            soa_px.resize(nc, 0.0);
+            soa_py.resize(nc, 0.0);
+            soa_orig.resize(nc, 0);
+            soa_meta.resize(nc, 0);
 
-            for j in (i + 1)..len {
-                if !alive[i] { break; }
-                if !alive[j] { continue; }
-                let kj = self.particles[j].kind;
-                if kj == ParticleKind::Steam { continue; }
-                let oj = self.particles[j].owner;
-                let orb_j = self.particles[j].shield_orbit > 0.0;
+            for &(orig, cell) in pass_c_tmp.iter() {
+                let c = cell as usize;
+                let dst = cell_cur[c] as usize;
+                cell_cur[c] = (dst + 1) as u16;
+                let p = &self.particles[orig as usize];
+                soa_orig[dst] = orig;
+                soa_px[dst] = p.pos.x;
+                soa_py[dst] = p.pos.y;
+                soa_meta[dst] = pack_meta(p);
+            }
 
-                let d2 = (pi - self.particles[j].pos).len_sq();
-                if d2 > 26.0 * 26.0 {
+            const PASS_C_APPROX_R2: f32 = 34.0 * 34.0;
+            const PASS_C_R2: f32 = 26.0 * 26.0;
+
+            for p_idx in 0..nc {
+                let (orig_i, cell_u16) = pass_c_tmp[p_idx];
+                let i = orig_i as usize;
+                if !part_alive[i] {
                     continue;
                 }
+                let ki = self.particles[i].kind;
+                if ki == ParticleKind::Steam {
+                    continue;
+                }
+                let mut pi = self.particles[i].pos;
+                let oi = self.particles[i].owner;
+                let orb_i = self.particles[i].shield_orbit > 0.0;
+                let compat = compat_mask(ki, orb_i);
+                let cell = cell_u16 as usize;
+                let cy = cell / GRID_W;
+                let cx = cell - cy * GRID_W;
+                let nx0 = cx.saturating_sub(1);
+                let nx1 = (cx + 1).min(GRID_W - 1);
+                let y0 = cy.saturating_sub(1);
+                let y1 = (cy + 1).min(GRID_H - 1);
 
-                // 1. Physical Orbiting Shield particle intercepts hostile incoming projectile!
-                if oi != oj && (orb_i != orb_j) {
-                    let (shield_idx, atk_idx) = if orb_i { (i, j) } else { (j, i) };
-                    let s_kind = self.particles[shield_idx].kind;
-                    let s_owner = self.particles[shield_idx].owner;
-                    let s_pos = self.particles[shield_idx].pos;
-                    match s_kind {
-                        ParticleKind::AirWave => {
-                            // Air ring particle deflects the projectile back & dissipates!
-                            let out = (self.particles[atk_idx].pos - self.benders[s_owner].pos).normalized();
-                            self.particles[atk_idx].vel = out * 500.0;
-                            self.particles[atk_idx].owner = s_owner;
-                            alive[shield_idx] = false;
-                            if s_owner < 2 { rewards[s_owner] += 0.10; }
-                            self.spawn_vfx_burst(s_pos, [220, 240, 255], 3, 120.0);
-                            break;
+                'rows: for ny in y0..=y1 {
+                    let rs = cell_off[ny * GRID_W + nx0] as usize;
+                    let re = cell_off[ny * GRID_W + nx1 + 1] as usize;
+                    for k in rs..re {
+                        if !part_alive[i] {
+                            break 'rows;
                         }
-                        ParticleKind::EarthShard => {
-                            // Orbiting rock shard blocks & shatters both!
-                            alive[shield_idx] = false;
-                            alive[atk_idx] = false;
-                            if s_owner < 2 { rewards[s_owner] += 0.10; }
-                            self.spawn_vfx_burst(s_pos, [150, 114, 80], 4, 140.0);
-                            break;
+                        if (compat & soa_meta[k]) == 0 {
+                            continue;
                         }
-                        ParticleKind::Water => {
-                            // Water shield absorbs hit (or steams fire!)
-                            alive[shield_idx] = false;
-                            if matches!(self.particles[atk_idx].kind, ParticleKind::Fire | ParticleKind::BlueFire) {
-                                self.particles[atk_idx].kind = ParticleKind::Steam;
-                                self.particles[atk_idx].vel = Vec2::new(0.0, -70.0);
-                                self.particles[atk_idx].ttl = 0.7;
-                            } else {
-                                alive[atk_idx] = false;
+                        let j = soa_orig[k] as usize;
+                        if j <= i || !part_alive[j] {
+                            continue;
+                        }
+                        let dx_a = pi.x - soa_px[k];
+                        let dy_a = pi.y - soa_py[k];
+                        if dx_a * dx_a + dy_a * dy_a > PASS_C_APPROX_R2 {
+                            continue;
+                        }
+                        let kj = self.particles[j].kind;
+                        if kj == ParticleKind::Steam {
+                            continue;
+                        }
+                        let oj = self.particles[j].owner;
+                        let orb_j = self.particles[j].shield_orbit > 0.0;
+
+                        let d2 = (pi - self.particles[j].pos).len_sq();
+                        if d2 > PASS_C_R2 {
+                            continue;
+                        }
+
+                        // 1. Physical Orbiting Shield particle intercepts hostile incoming projectile!
+                        if oi != oj && (orb_i != orb_j) {
+                            let (shield_idx, atk_idx) = if orb_i { (i, j) } else { (j, i) };
+                            let s_kind = self.particles[shield_idx].kind;
+                            let s_owner = self.particles[shield_idx].owner;
+                            let s_pos = self.particles[shield_idx].pos;
+                            match s_kind {
+                                ParticleKind::AirWave => {
+                                    let out = (self.particles[atk_idx].pos - self.benders[s_owner].pos).normalized();
+                                    self.particles[atk_idx].vel = out * 500.0;
+                                    self.particles[atk_idx].owner = s_owner;
+                                    part_alive[shield_idx] = false;
+                                    if s_owner < 2 { rewards[s_owner] += 0.10; }
+                                    self.spawn_vfx_burst(s_pos, [220, 240, 255], 3, 120.0);
+                                    break 'rows;
+                                }
+                                ParticleKind::EarthShard => {
+                                    part_alive[shield_idx] = false;
+                                    part_alive[atk_idx] = false;
+                                    if s_owner < 2 { rewards[s_owner] += 0.10; }
+                                    self.spawn_vfx_burst(s_pos, [150, 114, 80], 4, 140.0);
+                                    break 'rows;
+                                }
+                                ParticleKind::Water => {
+                                    part_alive[shield_idx] = false;
+                                    if matches!(self.particles[atk_idx].kind, ParticleKind::Fire | ParticleKind::BlueFire) {
+                                        self.particles[atk_idx].kind = ParticleKind::Steam;
+                                        self.particles[atk_idx].vel = Vec2::new(0.0, -70.0);
+                                        self.particles[atk_idx].ttl = 0.7;
+                                    } else {
+                                        part_alive[atk_idx] = false;
+                                    }
+                                    if s_owner < 2 { rewards[s_owner] += 0.10; }
+                                    self.spawn_vfx_burst(s_pos, [80, 190, 255], 4, 120.0);
+                                    break 'rows;
+                                }
+                                ParticleKind::Fire | ParticleKind::BlueFire => {
+                                    part_alive[shield_idx] = false;
+                                    part_alive[atk_idx] = false;
+                                    if s_owner < 2 { rewards[s_owner] += 0.08; }
+                                    self.spawn_vfx_burst(s_pos, [255, 168, 48], 4, 150.0);
+                                    break 'rows;
+                                }
+                                _ => {}
                             }
-                            if s_owner < 2 { rewards[s_owner] += 0.10; }
-                            self.spawn_vfx_burst(s_pos, [80, 190, 255], 4, 120.0);
-                            break;
                         }
-                        ParticleKind::Fire | ParticleKind::BlueFire => {
-                            // Flame ring incinerates incoming water/ice/air!
-                            alive[shield_idx] = false;
-                            alive[atk_idx] = false;
-                            if s_owner < 2 { rewards[s_owner] += 0.08; }
-                            self.spawn_vfx_burst(s_pos, [255, 168, 48], 4, 150.0);
-                            break;
+
+                        // 1b. Water + EarthShard -> displaces water AND fuses into sticky Mud on fast mixing!
+                        if (ki == ParticleKind::EarthShard && kj == ParticleKind::Water)
+                            || (kj == ParticleKind::EarthShard && ki == ParticleKind::Water)
+                        {
+                            let (s_idx, w_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
+                            let rel_spd_sq = (self.particles[s_idx].vel - self.particles[w_idx].vel).len_sq();
+                            if rel_spd_sq > 210.0 * 210.0 {
+                                self.particles[w_idx].kind = ParticleKind::Mud;
+                                self.particles[w_idx].ttl = 5.5;
+                                self.particles[w_idx].vel = (self.particles[s_idx].vel + self.particles[w_idx].vel) * 0.5;
+                                part_alive[s_idx] = false;
+                                break 'rows;
+                            } else {
+                                let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
+                                let n = diff.normalized();
+                                self.particles[w_idx].pos += n * 4.5;
+                                self.particles[w_idx].vel = self.particles[s_idx].vel * 0.8 + n * 110.0;
+                                pi = self.particles[i].pos;
+                            }
+                            continue;
                         }
-                        _ => {}
-                    }
-                }
+                        if oi != oj
+                            && ((ki == ParticleKind::EarthShard && matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave))
+                                || (kj == ParticleKind::EarthShard && matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave)))
+                        {
+                            let (s_idx, atk_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
+                            let atk_v = self.particles[atk_idx].vel;
+                            self.particles[s_idx].vel += atk_v * 0.28;
+                            part_alive[atk_idx] = false;
+                            self.spawn_vfx_burst(self.particles[s_idx].pos, [160, 128, 92], 3, 120.0);
+                            continue;
+                        }
 
-                // 1b. Water + EarthShard -> displaces water AND fuses into sticky Mud on fast mixing!
-                if (ki == ParticleKind::EarthShard && kj == ParticleKind::Water)
-                    || (kj == ParticleKind::EarthShard && ki == ParticleKind::Water)
-                {
-                    let (s_idx, w_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
-                    let rel_spd = (self.particles[s_idx].vel - self.particles[w_idx].vel).len();
-                    if rel_spd > 210.0 {
-                        // Exact mass conservation: 1 Water + 1 EarthShard -> 1 Mud (consume s_idx and break so stale `i` NEVER fuses twice!)
-                        self.particles[w_idx].kind = ParticleKind::Mud;
-                        self.particles[w_idx].ttl = 5.5;
-                        self.particles[w_idx].vel = (self.particles[s_idx].vel + self.particles[w_idx].vel) * 0.5;
-                        alive[s_idx] = false;
-                        break;
-                    } else {
-                        let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
-                        let n = diff.normalized();
-                        self.particles[w_idx].pos += n * 4.5;
-                        self.particles[w_idx].vel = self.particles[s_idx].vel * 0.8 + n * 110.0;
-                    }
-                    continue;
-                }
-                if oi != oj
-                    && ((ki == ParticleKind::EarthShard && matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave))
-                        || (kj == ParticleKind::EarthShard && matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave)))
-                {
-                    let (s_idx, atk_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
-                    let atk_v = self.particles[atk_idx].vel;
-                    self.particles[s_idx].vel += atk_v * 0.28;
-                    alive[atk_idx] = false;
-                    self.spawn_vfx_burst(self.particles[s_idx].pos, [160, 128, 92], 3, 120.0);
-                    continue;
-                }
+                        // 2. REAL Air <-> Fire & Air <-> Water physical clashes!
+                        let is_fire_i = matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire);
+                        let is_fire_j = matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire);
+                        let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice);
+                        let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice);
 
-                // 2. REAL Air <-> Fire & Air <-> Water physical clashes!
-                let is_fire_i = matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire);
-                let is_fire_j = matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire);
-                let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice);
-                let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice);
+                        if (ki == ParticleKind::AirWave && is_fire_j) || (kj == ParticleKind::AirWave && is_fire_i) {
+                            let (a_idx, f_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
+                            let a_vel = self.particles[a_idx].vel;
+                            let a_owner = self.particles[a_idx].owner;
+                            if self.particles[f_idx].kind == ParticleKind::BlueFire {
+                                part_alive[a_idx] = false;
+                                self.particles[f_idx].vel = self.particles[f_idx].vel * 0.82 + a_vel * 0.15;
+                            } else {
+                                self.particles[f_idx].vel = a_vel * 1.15;
+                                self.particles[f_idx].owner = a_owner;
+                                self.particles[a_idx].vel = a_vel * 0.75;
+                                if a_vel.len_sq() > 300.0 * 300.0 {
+                                    part_alive[f_idx] = false;
+                                }
+                            }
+                            continue;
+                        }
 
-                if (ki == ParticleKind::AirWave && is_fire_j) || (kj == ParticleKind::AirWave && is_fire_i) {
-                    let (a_idx, f_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
-                    let a_vel = self.particles[a_idx].vel;
-                    let a_owner = self.particles[a_idx].owner;
-                    if self.particles[f_idx].kind == ParticleKind::BlueFire {
-                        // Blue Fire is super resilient — cuts right through AirWave!
-                        alive[a_idx] = false;
-                        self.particles[f_idx].vel = self.particles[f_idx].vel * 0.82 + a_vel * 0.15;
-                    } else {
-                        // Air blasts & scatters Orange Fire (and snuffs it out if fast!)
-                        self.particles[f_idx].vel = a_vel * 1.15;
-                        self.particles[f_idx].owner = a_owner;
-                        self.particles[a_idx].vel = a_vel * 0.75;
-                        if a_vel.len() > 300.0 {
-                            alive[f_idx] = false;
+                        if (ki == ParticleKind::AirWave && is_wet_j) || (kj == ParticleKind::AirWave && is_wet_i) {
+                            let (a_idx, w_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
+                            let a_vel = self.particles[a_idx].vel;
+                            self.particles[w_idx].vel += a_vel * 0.65;
+                            self.particles[a_idx].vel = a_vel * 0.65;
+                            continue;
+                        }
+
+                        // 3. Fire + Water -> Steam
+                        if (is_fire_i && is_wet_j) || (is_fire_j && is_wet_i) {
+                            let (f_idx, w_idx) = if is_fire_i { (i, j) } else { (j, i) };
+                            if self.particles[w_idx].kind == ParticleKind::Ice {
+                                self.particles[w_idx].kind = ParticleKind::Water;
+                                self.particles[w_idx].temp = 25.0;
+                                self.particles[w_idx].ttl = 7.5;
+                            } else {
+                                self.particles[w_idx].kind = ParticleKind::Steam;
+                                self.particles[w_idx].temp = 120.0;
+                                self.particles[w_idx].vel = Vec2::new(0.0, -65.0);
+                                self.particles[w_idx].ttl = 0.7;
+                                self.particles[w_idx].shield_orbit = 0.0;
+                            }
+                            if self.particles[f_idx].kind == ParticleKind::BlueFire {
+                                self.particles[f_idx].temp -= 240.0;
+                                if self.particles[f_idx].temp < 250.0 {
+                                    self.particles[f_idx].kind = ParticleKind::Steam;
+                                    self.particles[f_idx].ttl = 0.7;
+                                    self.particles[f_idx].shield_orbit = 0.0;
+                                }
+                            } else {
+                                self.particles[f_idx].kind = ParticleKind::Steam;
+                                self.particles[f_idx].temp = 120.0;
+                                self.particles[f_idx].vel = Vec2::new(0.0, -75.0);
+                                self.particles[f_idx].ttl = 0.7;
+                                self.particles[f_idx].shield_orbit = 0.0;
+                            }
+                            break 'rows;
                         }
                     }
-                    continue;
-                }
-
-                if (ki == ParticleKind::AirWave && is_wet_j) || (kj == ParticleKind::AirWave && is_wet_i) {
-                    let (a_idx, w_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
-                    let a_vel = self.particles[a_idx].vel;
-                    self.particles[w_idx].vel += a_vel * 0.65;
-                    self.particles[a_idx].vel = a_vel * 0.65;
-                    continue;
-                }
-
-                // 3. Fire + Water -> Steam (BlueFire is 3x more resilient & vaporizes multiple Water droplets!)
-                if (is_fire_i && is_wet_j) || (is_fire_j && is_wet_i) {
-                    let (f_idx, w_idx) = if is_fire_i { (i, j) } else { (j, i) };
-                    if self.particles[w_idx].kind == ParticleKind::Ice {
-                        self.particles[w_idx].kind = ParticleKind::Water;
-                        self.particles[w_idx].temp = 25.0;
-                        self.particles[w_idx].ttl = 7.5;
-                    } else {
-                        self.particles[w_idx].kind = ParticleKind::Steam;
-                        self.particles[w_idx].temp = 120.0;
-                        self.particles[w_idx].vel = Vec2::new(0.0, -65.0);
-                        self.particles[w_idx].ttl = 0.7;
-                        self.particles[w_idx].shield_orbit = 0.0;
-                    }
-                    if self.particles[f_idx].kind == ParticleKind::BlueFire {
-                        // BlueFire cools by 240°C per droplet and survives to vaporize up to 3 droplets!
-                        self.particles[f_idx].temp -= 240.0;
-                        if self.particles[f_idx].temp < 250.0 {
-                            self.particles[f_idx].kind = ParticleKind::Steam;
-                            self.particles[f_idx].ttl = 0.7;
-                            self.particles[f_idx].shield_orbit = 0.0;
-                        }
-                    } else {
-                        self.particles[f_idx].kind = ParticleKind::Steam;
-                        self.particles[f_idx].temp = 120.0;
-                        self.particles[f_idx].vel = Vec2::new(0.0, -75.0);
-                        self.particles[f_idx].ttl = 0.7;
-                        self.particles[f_idx].shield_orbit = 0.0;
-                    }
-                    break;
                 }
             }
         }
 
         let mut idx = 0;
         self.particles.retain(|_| {
-            let keep = alive[idx];
+            let keep = part_alive[idx];
             idx += 1;
             keep
         });
-        self.part_alive = alive;
-        self.water_idx_buf = water_indices;
-        self.air_idx_buf = air_indices;
-        self.shard_idx_buf = shard_indices;
+        part_alive.clear();
+        water_tmp.clear();
+        air_tmp.clear();
+        shard_tmp.clear();
+        pass_c_tmp.clear();
+        });
     }
 
     fn update_blocks(&mut self, rewards: &mut [f32; 2]) {
-        let mut debris_to_spawn: Vec<EarthBlock> = Vec::new();
         let len = self.blocks.len();
-        let mut alive = vec![true; len];
+        if len == 0 {
+            return;
+        }
+        SIM_SCRATCH.with(|cell| {
+            let mut sc_ref = cell.borrow_mut();
+            let SimScratch { part_alive: alive, debris_scratch, .. } = &mut *sc_ref;
+            debris_scratch.clear();
+            alive.clear();
+            alive.resize(len, true);
 
         for i in 0..len {
             let wind_v = self.wind.sample(self.blocks[i].pos);
@@ -4563,7 +5241,7 @@ impl Arena {
                 let b_heat = b.heat;
                 if bw > 30.0 {
                     for s in [-1.0f32, 1.0] {
-                        debris_to_spawn.push(EarthBlock {
+                        debris_scratch.push(EarthBlock {
                             owner: bowner,
                             pos: bpos + Vec2::new(s * 12.0, -6.0),
                             vel: Vec2::new(s * 175.0, -190.0),
@@ -4583,11 +5261,12 @@ impl Arena {
                     // ICE PRISM WALL shatters into 8 sharp flying Ice shards!
                     for k in 0..8 {
                         let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
+                        let (sa, ca) = ang.sin_cos();
                         self.particles.push(ElemParticle::new(
                             bowner,
                             ParticleKind::Ice,
-                            bpos + Vec2::new(ang.cos() * 12.0, ang.sin() * 12.0),
-                            Vec2::new(ang.cos() * 440.0, ang.sin() * 440.0 - 60.0),
+                            bpos + Vec2::new(ca * 12.0, sa * 12.0),
+                            Vec2::new(ca * 440.0, sa * 440.0 - 60.0),
                             8.0,
                             3.6,
                         ));
@@ -4599,11 +5278,12 @@ impl Arena {
                     // Superheated EarthBlock erupts into molten Lava shards & fire!
                     for k in 0..4 {
                         let ang = (k as f32) * 1.57 + 0.4;
+                        let (sa, ca) = ang.sin_cos();
                         let mut lava_s = ElemParticle::new(
                             bowner,
                             ParticleKind::EarthShard,
-                            bpos + Vec2::new(ang.cos() * 10.0, ang.sin() * 10.0),
-                            Vec2::new(ang.cos() * 210.0, ang.sin() * 210.0 - 110.0),
+                            bpos + Vec2::new(ca * 10.0, sa * 10.0),
+                            Vec2::new(ca * 210.0, sa * 210.0 - 110.0),
                             8.2,
                             9999.0,
                         );
@@ -4616,11 +5296,12 @@ impl Arena {
                     // Shattered EarthBlock also leaves 4 persistent EarthShards!
                     for k in 0..4 {
                         let ang = (k as f32) * 1.57 + 0.2;
+                        let (sa, ca) = ang.sin_cos();
                         self.particles.push(ElemParticle::new(
                             bowner,
                             ParticleKind::EarthShard,
-                            bpos + Vec2::new(ang.cos() * 10.0, ang.sin() * 10.0),
-                            Vec2::new(ang.cos() * 145.0, ang.sin() * 145.0 - 80.0),
+                            bpos + Vec2::new(ca * 10.0, sa * 10.0),
+                            Vec2::new(ca * 145.0, sa * 145.0 - 80.0),
                             7.6,
                             9999.0,
                         ));
@@ -4672,10 +5353,10 @@ impl Arena {
             let b_vel = self.blocks[i].vel;
             let b_w = self.blocks[i].w;
             let b_h = self.blocks[i].h;
-            let speed = b_vel.len();
+            let speed_sq = b_vel.len_sq();
 
             // Physical orbiting shield blocks EarthBlocks (Blue Fire Shield is stronger: needs only 1 particle vs 2!)
-            if speed > 115.0 && (b_pos - t_pos).len() < 64.0 {
+            if speed_sq > 115.0 * 115.0 && (b_pos - t_pos).len_sq() < 64.0 * 64.0 {
                 let mut power_pts = 0usize;
                 for p in &mut self.particles {
                     if p.owner == target && p.shield_orbit > 0.0 && power_pts < 2 {
@@ -4696,10 +5377,11 @@ impl Arena {
             }
 
             // Crushing impact damage on opponent bender
-            if speed > 115.0
+            if speed_sq > 115.0 * 115.0
                 && (b_pos.x - t_pos.x).abs() < (b_w + BENDER_W) * 0.50
                 && (b_pos.y - t_pos.y).abs() < (b_h + BENDER_H) * 0.50
             {
+                let speed = speed_sq.sqrt();
                 let mass_factor = (b_w * b_h / 1600.0).clamp(0.55, 2.1);
                 let dmg = (speed * 0.042 * mass_factor).clamp(9.0, 42.0);
                 let kb = b_vel.normalized() * (215.0 * mass_factor) + Vec2::new(0.0, -115.0);
@@ -4752,11 +5434,14 @@ impl Arena {
             idx += 1;
             keep
         });
-        for d in debris_to_spawn {
+        alive.clear();
+
+        for d in debris_scratch.drain(..) {
             if self.blocks.len() < MAX_EARTH_BLOCKS {
                 self.blocks.push(d);
             }
         }
+        });
     }
 
     fn integrate_benders(&mut self, rewards: &mut [f32; 2]) {
@@ -4790,16 +5475,42 @@ impl Arena {
             let mut support_n = 0;
             let mut avg_vy = 0.0f32;
             let mut avg_vx = 0.0f32;
-            for p in &self.particles {
-                if matches!(p.kind, ParticleKind::Water | ParticleKind::Ice)
-                    && p.shield_orbit <= 0.0
-                    && (p.pos.x - bx).abs() < 52.0
-                    && p.pos.y >= foot - 24.0
-                    && p.pos.y <= foot + 48.0
-                {
-                    support_n += 1;
-                    avg_vx += p.vel.x;
-                    avg_vy += p.vel.y;
+            let mut has_earth_shard = false;
+            let mut has_slow_ice = false;
+            if !self.particles.is_empty() {
+                for p in &self.particles {
+                    if p.shield_orbit > 0.0 {
+                        continue;
+                    }
+                    match p.kind {
+                        ParticleKind::Water => {
+                            if (p.pos.x - bx).abs() < 52.0
+                                && p.pos.y >= foot - 24.0
+                                && p.pos.y <= foot + 48.0
+                            {
+                                support_n += 1;
+                                avg_vx += p.vel.x;
+                                avg_vy += p.vel.y;
+                            }
+                        }
+                        ParticleKind::Ice => {
+                            if p.vel.len_sq() <= 140.0 * 140.0 {
+                                has_slow_ice = true;
+                            }
+                            if (p.pos.x - bx).abs() < 52.0
+                                && p.pos.y >= foot - 24.0
+                                && p.pos.y <= foot + 48.0
+                            {
+                                support_n += 1;
+                                avg_vx += p.vel.x;
+                                avg_vy += p.vel.y;
+                            }
+                        }
+                        ParticleKind::EarthShard => {
+                            has_earth_shard = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
             let min_support = if is_water_master { 2 } else { 4 };
@@ -4864,52 +5575,56 @@ impl Arena {
             }
 
             // 2b. Solid collision & standing on persistent EarthShards (including OWN shards!)
-            for p in &self.particles {
-                if p.kind != ParticleKind::EarthShard || p.shield_orbit > 0.0 {
-                    continue;
-                }
-                let hw = BENDER_W * 0.5 + p.radius;
-                let hh = BENDER_H * 0.5 + p.radius;
-                let dx = self.benders[i].pos.x - p.pos.x;
-                let dy = self.benders[i].pos.y - p.pos.y;
-                let pen_x = hw - dx.abs();
-                let pen_y = hh - dy.abs();
-                if pen_x > 0.0 && pen_y > 0.0 {
-                    let top = p.pos.y - p.radius;
-                    if prev_foot <= top + 20.0 && dy < 0.0 {
-                        // Lifted EarthShards underfoot smoothly carry & surf the Earthbender just like Water!
-                        self.benders[i].pos.y = top - BENDER_H * 0.5;
-                        if p.vel.y < -10.0 {
-                            let lift = p.vel.y.clamp(-420.0, 0.0);
-                            self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (12.0 * DT).min(1.0);
-                        } else {
-                            self.benders[i].vel.y = p.vel.y.min(0.0);
+            if has_earth_shard {
+                for p in &self.particles {
+                    if p.kind != ParticleKind::EarthShard || p.shield_orbit > 0.0 {
+                        continue;
+                    }
+                    let hw = BENDER_W * 0.5 + p.radius;
+                    let hh = BENDER_H * 0.5 + p.radius;
+                    let dx = self.benders[i].pos.x - p.pos.x;
+                    let dy = self.benders[i].pos.y - p.pos.y;
+                    let pen_x = hw - dx.abs();
+                    let pen_y = hh - dy.abs();
+                    if pen_x > 0.0 && pen_y > 0.0 {
+                        let top = p.pos.y - p.radius;
+                        if prev_foot <= top + 20.0 && dy < 0.0 {
+                            // Lifted EarthShards underfoot smoothly carry & surf the Earthbender just like Water!
+                            self.benders[i].pos.y = top - BENDER_H * 0.5;
+                            if p.vel.y < -10.0 {
+                                let lift = p.vel.y.clamp(-420.0, 0.0);
+                                self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (12.0 * DT).min(1.0);
+                            } else {
+                                self.benders[i].vel.y = p.vel.y.min(0.0);
+                            }
+                            self.benders[i].vel.x += (p.vel.x - self.benders[i].vel.x) * (9.0 * DT).min(1.0);
+                            self.benders[i].on_ground = true;
+                            self.benders[i].riding_element = true;
+                        } else if pen_x < pen_y {
+                            let s = if dx >= 0.0 { 1.0 } else { -1.0 };
+                            self.benders[i].pos.x += s * (pen_x * 0.6);
                         }
-                        self.benders[i].vel.x += (p.vel.x - self.benders[i].vel.x) * (9.0 * DT).min(1.0);
-                        self.benders[i].on_ground = true;
-                        self.benders[i].riding_element = true;
-                    } else if pen_x < pen_y {
-                        let s = if dx >= 0.0 { 1.0 } else { -1.0 };
-                        self.benders[i].pos.x += s * (pen_x * 0.6);
                     }
                 }
             }
 
             // 2c. Slippery Solid Ice platforms (standing on grounded Ice gives low-friction sliding!)
-            for p in &self.particles {
-                if p.kind != ParticleKind::Ice || p.shield_orbit > 0.0 || p.vel.len() > 140.0 {
-                    continue;
-                }
-                let top = p.pos.y - p.radius;
-                if (self.benders[i].pos.x - p.pos.x).abs() < BENDER_W * 0.5 + p.radius + 4.0
-                    && prev_foot <= top + 16.0
-                    && self.benders[i].foot_y() >= top - 2.0
-                    && self.benders[i].foot_y() <= top + 18.0
-                {
-                    self.benders[i].pos.y = top - BENDER_H * 0.5;
-                    self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
-                    self.benders[i].on_ground = true;
-                    self.benders[i].on_ice = true;
+            if has_slow_ice {
+                for p in &self.particles {
+                    if p.kind != ParticleKind::Ice || p.shield_orbit > 0.0 || p.vel.len_sq() > 140.0 * 140.0 {
+                        continue;
+                    }
+                    let top = p.pos.y - p.radius;
+                    if (self.benders[i].pos.x - p.pos.x).abs() < BENDER_W * 0.5 + p.radius + 4.0
+                        && prev_foot <= top + 16.0
+                        && self.benders[i].foot_y() >= top - 2.0
+                        && self.benders[i].foot_y() <= top + 18.0
+                    {
+                        self.benders[i].pos.y = top - BENDER_H * 0.5;
+                        self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
+                        self.benders[i].on_ground = true;
+                        self.benders[i].on_ice = true;
+                    }
                 }
             }
 
@@ -5034,16 +5749,16 @@ impl Arena {
         if !self.visual_fx {
             return;
         }
-        let mut rng = rand::thread_rng();
         for _ in 0..count {
-            let ang = rng.gen_range(0.0..std::f32::consts::TAU);
-            let spd = rng.gen_range(speed * 0.35..speed);
-            let life = rng.gen_range(0.22..0.52);
+            let ang = next_f32_range(&mut self.rng_state, 0.0, std::f32::consts::TAU);
+            let spd = next_f32_range(&mut self.rng_state, speed * 0.35, speed);
+            let life = next_f32_range(&mut self.rng_state, 0.22, 0.52);
+            let (sa, ca) = ang.sin_cos();
             self.vfx.push(VfxSpark {
                 pos: origin,
-                vel: Vec2::new(ang.cos() * spd, ang.sin() * spd - 45.0),
+                vel: Vec2::new(ca * spd, sa * spd - 45.0),
                 color,
-                size: rng.gen_range(2.5..5.5),
+                size: next_f32_range(&mut self.rng_state, 2.5, 5.5),
                 life,
                 max_life: life,
                 gravity_scale: 0.45,
