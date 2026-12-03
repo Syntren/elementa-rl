@@ -124,11 +124,15 @@ fn append_ice_shards(
     }
 }
 
+const INV_TERRAIN_COL_W: f32 = 1.0 / TERRAIN_COL_W;
+const INV_WIND_CELL: f32 = 1.0 / WIND_CELL;
+
+#[inline(always)]
 fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> {
     if x < STAGE_LEFT || x > STAGE_RIGHT {
         return None;
     }
-    let col = (((x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+    let col = (((x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
     let d = terrain_depth[col].min(MAX_DIG_DEPTH);
     Some(FLOOR_Y + d)
 }
@@ -709,10 +713,10 @@ impl WindField {
             self.vx.resize(n, 0.0);
             self.vy.resize(n, 0.0);
         }
-        let min_x_i = ((pos.x - radius) / WIND_CELL).floor().max(0.0) as i32;
-        let max_x_i = (((pos.x + radius) / WIND_CELL).ceil() as i32).min(WIND_COLS as i32 - 1);
-        let min_y_i = ((pos.y - radius) / WIND_CELL).floor().max(0.0) as i32;
-        let max_y_i = (((pos.y + radius) / WIND_CELL).ceil() as i32).min(WIND_ROWS as i32 - 1);
+        let min_x_i = ((pos.x - radius) * INV_WIND_CELL).floor().max(0.0) as i32;
+        let max_x_i = (((pos.x + radius) * INV_WIND_CELL).ceil() as i32).min(WIND_COLS as i32 - 1);
+        let min_y_i = ((pos.y - radius) * INV_WIND_CELL).floor().max(0.0) as i32;
+        let max_y_i = (((pos.y + radius) * INV_WIND_CELL).ceil() as i32).min(WIND_ROWS as i32 - 1);
         if min_x_i > max_x_i || min_y_i > max_y_i {
             return;
         }
@@ -743,8 +747,8 @@ impl WindField {
         if !self.active {
             return Vec2::ZERO;
         }
-        let gx = (pos.x / WIND_CELL - 0.5).clamp(0.0, (WIND_COLS - 1) as f32);
-        let gy = (pos.y / WIND_CELL - 0.5).clamp(0.0, (WIND_ROWS - 1) as f32);
+        let gx = (pos.x * INV_WIND_CELL - 0.5).clamp(0.0, (WIND_COLS - 1) as f32);
+        let gy = (pos.y * INV_WIND_CELL - 0.5).clamp(0.0, (WIND_ROWS - 1) as f32);
         let x0 = gx.floor() as usize;
         let y0 = gy.floor() as usize;
         let x1 = (x0 + 1).min(WIND_COLS - 1);
@@ -1380,7 +1384,7 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn build_obs_from_scan(
+    fn build_obs_into(
         &self,
         agent_idx: usize,
         opp_idx: usize,
@@ -1400,7 +1404,8 @@ impl Arena {
         best_vortex: Option<usize>,
         in_enemy_mist: bool,
         steam_cloud_cnt: usize,
-    ) -> [f32; OBS_DIM] {
+        obs: &mut [f32; OBS_DIM],
+    ) {
         const INV_WORLD_W: f32 = 1.0 / WORLD_W;
         const INV_WORLD_H: f32 = 1.0 / WORLD_H;
         const INV_500: f32 = 1.0 / 500.0;
@@ -1408,7 +1413,7 @@ impl Arena {
         const INV_700: f32 = 1.0 / 700.0;
         const INV_200: f32 = 1.0 / 200.0;
         const INV_145: f32 = 1.0 / 145.0;
-        const INV_COL_W: f32 = 1.0 / TERRAIN_COL_W;
+        const INV_COL_W: f32 = INV_TERRAIN_COL_W;
 
         let me = &self.benders[agent_idx];
         let opp = &self.benders[opp_idx];
@@ -1418,7 +1423,6 @@ impl Arena {
         let mx = if mirror { WORLD_W - me.pos.x } else { me.pos.x };
         let ox = if mirror { WORLD_W - opp.pos.x } else { opp.pos.x };
 
-        let mut obs = [0.0f32; OBS_DIM];
         let mut k = 0;
 
         // 1. Self state (18)
@@ -1554,14 +1558,14 @@ impl Arena {
                 obs[idx_m] = (obs[idx_m] + phase).clamp(-1.5, 1.5);
             }
         }
-        obs
     }
 
     /// Build 84-dim full tactical canonical observation vector for fighter `agent_idx` (0 or 1).
     /// Agents see opponent shield, opponent cursor & Push/Pull cast direction, own elemental matter
     /// centroid/velocity, 2 EarthBlocks (full 2D vel + ownership), 3 hostile projectiles (with element
     /// type & orbit-shield flag), nearest AirVortex, and 4 terrain/pit depth probes!
-    pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
+    #[inline]
+    fn observe_into(&self, agent_idx: usize, out: &mut [f32; OBS_DIM]) {
         let opp_idx = self.nearest_enemy(agent_idx);
         let me_pos = self.benders[agent_idx].pos;
         let opp_pos = self.benders[opp_idx].pos;
@@ -1667,7 +1671,7 @@ impl Arena {
             .iter()
             .any(|m| m.owner != agent_idx && (m.pos - me_pos).len_sq() < m.radius * m.radius);
 
-        self.build_obs_from_scan(
+        self.build_obs_into(
             agent_idx,
             opp_idx,
             self_orbit,
@@ -1686,14 +1690,20 @@ impl Arena {
             best_vortex,
             in_enemy_mist,
             steam_cloud_cnt,
-        )
+            out,
+        );
+    }
+
+    pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
+        let mut obs = [0.0f32; OBS_DIM];
+        self.observe_into(agent_idx, &mut obs);
+        obs
     }
 
     /// Full 100-dim input `[84 tactical vision | 16 gated recurrent memory]` for v0.9 networks!
     pub fn observe_with_memory(&self, agent_idx: usize) -> [f32; NET_IN] {
-        let base = self.observe(agent_idx);
         let mut full = [0.0f32; NET_IN];
-        full[..OBS_DIM].copy_from_slice(&base);
+        self.observe_into(agent_idx, (&mut full[..OBS_DIM]).try_into().unwrap());
         full[OBS_DIM..].copy_from_slice(&self.benders[agent_idx].mem);
         full
     }
@@ -1840,21 +1850,21 @@ impl Arena {
             if m.owner != 1 && (m.pos - p1).len_sq() < r2 { mist[1] = true; }
         }
 
-        let base0 = self.build_obs_from_scan(
+        let mut full0 = [0.0f32; NET_IN];
+        self.build_obs_into(
             0, 1, orbit[0], orbit[1], near_water[0], near_fire[0], near_shards[0],
             own_sum_x[0], own_sum_y[0], own_sum_vx[0], own_sum_vy[0], own_cnt[0],
             near_blk[0], top_blk0, top_p0, best_v0, mist[0], steam_cnt,
+            (&mut full0[..OBS_DIM]).try_into().unwrap(),
         );
-        let base1 = self.build_obs_from_scan(
+        full0[OBS_DIM..].copy_from_slice(&self.benders[0].mem);
+        let mut full1 = [0.0f32; NET_IN];
+        self.build_obs_into(
             1, 0, orbit[1], orbit[0], near_water[1], near_fire[1], near_shards[1],
             own_sum_x[1], own_sum_y[1], own_sum_vx[1], own_sum_vy[1], own_cnt[1],
             near_blk[1], top_blk1, top_p1, best_v1, mist[1], steam_cnt,
+            (&mut full1[..OBS_DIM]).try_into().unwrap(),
         );
-        let mut full0 = [0.0f32; NET_IN];
-        full0[..OBS_DIM].copy_from_slice(&base0);
-        full0[OBS_DIM..].copy_from_slice(&self.benders[0].mem);
-        let mut full1 = [0.0f32; NET_IN];
-        full1[..OBS_DIM].copy_from_slice(&base1);
         full1[OBS_DIM..].copy_from_slice(&self.benders[1].mem);
         (full0, full1)
     }
@@ -4436,10 +4446,12 @@ impl Arena {
         }
     }
 
-    /// Eliminates isolated jagged single-column spikes/needles so fighters and rigid blocks never snag.
-    pub fn smooth_terrain_spikes(&mut self) {
+    #[inline]
+    fn smooth_terrain_range(&mut self, lo: usize, hi: usize) {
+        let lo = lo.max(1);
+        let hi = hi.min(TERRAIN_COLS - 1);
         for _ in 0..2 {
-            for col in 1..(TERRAIN_COLS - 1) {
+            for col in lo..hi {
                 let d = self.terrain_depth[col];
                 let l = self.terrain_depth[col - 1];
                 let r = self.terrain_depth[col + 1];
@@ -4455,14 +4467,19 @@ impl Arena {
                     }
                 }
             }
-            if self.terrain_depth[0] + 24.0 < self.terrain_depth[1] {
+            if lo <= 1 && self.terrain_depth[0] + 24.0 < self.terrain_depth[1] {
                 self.terrain_depth[0] = (self.terrain_depth[1] - 12.0).clamp(0.0, MAX_DIG_DEPTH);
             }
             let last = TERRAIN_COLS - 1;
-            if self.terrain_depth[last] + 24.0 < self.terrain_depth[last - 1] {
+            if hi >= last && self.terrain_depth[last] + 24.0 < self.terrain_depth[last - 1] {
                 self.terrain_depth[last] = (self.terrain_depth[last - 1] - 12.0).clamp(0.0, MAX_DIG_DEPTH);
             }
         }
+    }
+
+    /// Eliminates isolated jagged single-column spikes/needles so fighters and rigid blocks never snag.
+    pub fn smooth_terrain_spikes(&mut self) {
+        self.smooth_terrain_range(1, TERRAIN_COLS - 1);
     }
 
     /// Carves a bowl-shaped terrain crater strictly above bedrock (`MAX_DIG_DEPTH`) when impact `energy >= 1.0`.
@@ -4472,15 +4489,18 @@ impl Arena {
         }
         let cx = center_x.clamp(STAGE_LEFT + 20.0, STAGE_RIGHT - 20.0);
         let r = radius.clamp(38.0, 200.0);
+        let inv_r = 1.0 / r;
         let max_add = (energy * 26.0).clamp(16.0, 62.0);
+        let col_lo = (((cx - r - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as isize).clamp(0, (TERRAIN_COLS - 1) as isize) as usize;
+        let col_hi = (((cx + r - STAGE_LEFT) * INV_TERRAIN_COL_W).ceil() as isize).clamp(0, (TERRAIN_COLS - 1) as isize) as usize;
 
-        for col in 0..TERRAIN_COLS {
+        for col in col_lo..=col_hi {
             let wx = STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W;
             let dist = (wx - cx).abs();
             if dist > r {
                 continue;
             }
-            let norm = dist / r;
+            let norm = dist * inv_r;
             let w = 1.0 - norm * norm;
             self.terrain_depth[col] = (self.terrain_depth[col] + max_add * w).min(MAX_DIG_DEPTH);
             match style {
@@ -4505,7 +4525,7 @@ impl Arena {
                 }
             }
         }
-        self.smooth_terrain_spikes();
+        self.smooth_terrain_range(col_lo, col_hi + 2);
 
         let surf_y = self.terrain_surface_at(cx).unwrap_or(FLOOR_Y) - 6.0;
         let impact_pos = Vec2::new(cx, surf_y);
@@ -4632,7 +4652,7 @@ impl Arena {
         }
         let spawn_y = FLOOR_Y + self.terrain_depth[col] - h * 0.5 - 4.0;
         self.terrain_depth[col] = (self.terrain_depth[col] + dig_depth).min(MAX_DIG_DEPTH);
-        self.smooth_terrain_spikes();
+        self.smooth_terrain_range(col.saturating_sub(2), col + 3);
         let max_hp = (w * h * 0.095).clamp(75.0, 480.0);
         let bpos = Vec2::new(STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W, spawn_y);
 
@@ -4788,21 +4808,24 @@ impl Arena {
         let s = strength.clamp(0.75, 1.55);
         let cx = center_x.clamp(STAGE_LEFT + 24.0, STAGE_RIGHT - 24.0);
         let r = 175.0 * s;
-        for col in 0..TERRAIN_COLS {
+        let inv_r = 1.0 / r;
+        let col_lo = (((cx - r - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as isize).clamp(0, (TERRAIN_COLS - 1) as isize) as usize;
+        let col_hi = (((cx + r - STAGE_LEFT) * INV_TERRAIN_COL_W).ceil() as isize).clamp(0, (TERRAIN_COLS - 1) as isize) as usize;
+        for col in col_lo..=col_hi {
             let wx = STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W;
             let dist = (wx - cx).abs();
             if dist < r {
-                let w = 1.0 - dist / r;
+                let w = 1.0 - dist * inv_r;
                 self.terrain_depth[col] = (self.terrain_depth[col] * (1.0 - 0.35 * w) + 12.0 * s * w).min(MAX_DIG_DEPTH);
             }
         }
-        self.smooth_terrain_spikes();
+        self.smooth_terrain_range(col_lo, col_hi + 2);
         let surf_c = self.terrain_surface_at(cx).unwrap_or(FLOOR_Y);
         for p in &mut self.particles {
             let dx = p.pos.x - cx;
             if dx.abs() < r && p.shield_orbit <= 0.0 {
                 let p_surf = if p.pos.x >= STAGE_LEFT && p.pos.x <= STAGE_RIGHT {
-                    let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                    let col = (((p.pos.x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                     FLOOR_Y + self.terrain_depth[col].min(MAX_DIG_DEPTH)
                 } else {
                     FLOOR_Y
@@ -5286,7 +5309,8 @@ impl Arena {
                         ParticleKind::Water => 1 << 0,
                         ParticleKind::Ice | ParticleKind::IceShard => 1 << 1,
                         ParticleKind::EarthShard => 1 << 2,
-                        ParticleKind::Fire | ParticleKind::BlueFire => 1 << 3,
+                        ParticleKind::Fire => 1 << 3,
+                        ParticleKind::BlueFire => 1 << 7,
                         ParticleKind::AirWave => 1 << 4,
                         ParticleKind::Mud => 1 << 5,
                         ParticleKind::Steam => 0,
@@ -5298,13 +5322,14 @@ impl Arena {
             #[inline(always)]
             fn compat_mask(kind: ParticleKind, is_shield: bool) -> u8 {
                 if is_shield {
-                    0b0011_1111
+                    0b1011_1111
                 } else {
                     match kind {
-                        ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
-                        ParticleKind::EarthShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0),
-                        ParticleKind::Fire | ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
-                        ParticleKind::AirWave => (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => (1 << 7) | (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
+                        ParticleKind::EarthShard => (1 << 7) | (1 << 6) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0),
+                        ParticleKind::Fire => (1 << 7) | (1 << 6) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
+                        ParticleKind::AirWave => (1 << 7) | (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
                         ParticleKind::Mud => 1 << 6,
                         ParticleKind::Steam => 0,
                     }
@@ -5801,6 +5826,8 @@ impl Arena {
         let mut pending_craters = [(0.0f32, 0.0f32, 0.0f32, CraterStyle::Kinetic); 4];
         let mut n_pending_craters = 0usize;
         let mut pending_cleave: Option<(usize, usize, Vec2)> = None;
+        let mut fs_any = false;
+        let mut ar_any = false;
         for bi in 0..nb {
             b_pos[bi] = self.benders[bi].pos;
             b_vel[bi] = self.benders[bi].vel;
@@ -5812,6 +5839,7 @@ impl Arena {
             b_opp_pos[bi] = self.benders[opp].pos;
             b_opp_iframes[bi] = self.benders[opp].dash_iframes;
             fs_active[bi] = self.benders[bi].fire_sustain_active;
+            fs_any |= fs_active[bi];
             fs_pos[bi] = self.benders[bi].fire_sustain_pos;
             let eff_r = self.benders[bi].fire_sustain_radius * 1.35;
             fs_r2[bi] = eff_r * eff_r;
@@ -5821,6 +5849,7 @@ impl Arena {
             fs_charge[bi] = self.benders[bi].fire_compress_charge;
             fs_shape[bi] = self.benders[bi].shape_mode;
             ar_active[bi] = self.benders[bi].air_sustain_active;
+            ar_any |= ar_active[bi];
             ar_pos[bi] = self.benders[bi].air_sustain_pos;
             let ar_r = self.benders[bi].air_sustain_radius * 1.35;
             ar_r2[bi] = ar_r * ar_r;
@@ -5836,7 +5865,9 @@ impl Arena {
             bound: f32,
         }
         let n_blocks = self.blocks.len().min(MAX_EARTH_BLOCKS);
-        let mut blk_cache = [BlkCache { sin_neg: 0.0, cos_neg: 1.0, sin_w: 0.0, cos_w: 1.0, bound: 0.0 }; MAX_EARTH_BLOCKS];
+        let mut blk_cache = [BlkCache {
+            sin_neg: 0.0, cos_neg: 1.0, sin_w: 0.0, cos_w: 1.0, bound: 0.0,
+        }; MAX_EARTH_BLOCKS];
         let mut blk_min_x = f32::INFINITY;
         let mut blk_max_x = f32::NEG_INFINITY;
         let mut blk_min_y = f32::INFINITY;
@@ -5858,11 +5889,11 @@ impl Arena {
             blk_max_y = blk_max_y.max(blk.pos.y + reach);
         }
 
+            let wind_active = self.wind.active;
             pass_c_tmp.clear();
 
             for i in 0..len {
                 let p_pos_init = self.particles[i].pos;
-                let wind_v = self.wind.sample(p_pos_init);
                 let p_owner_init = self.particles[i].owner;
                 let owner_pos = b_pos[p_owner_init.min(nb.saturating_sub(1))];
                 let p_kind_init = self.particles[i].kind;
@@ -5873,12 +5904,12 @@ impl Arena {
                 // Check capture into active Fire or Air sustain containment field (strict per-bender quota!)
                 let mut captured_by: Option<usize> = None;
                 if !p_orbit {
-                    if p_is_fire {
+                    if fs_any && p_is_fire {
                         captured_by = pick_sustain_field(p_pos_init, nb, &fs_active, &fs_pos, &fs_r2, &fs_pwr, &fs_counts);
                         if let Some(cap_bi) = captured_by {
                             fs_counts[cap_bi] += 1;
                         }
-                    } else if p_is_air {
+                    } else if ar_any && p_is_air {
                         captured_by = pick_sustain_field(p_pos_init, nb, &ar_active, &ar_pos, &ar_r2, &fs_pwr, &ar_counts);
                         if let Some(cap_bi) = captured_by {
                             ar_counts[cap_bi] += 1;
@@ -5924,6 +5955,16 @@ impl Arena {
                     }
                     continue;
                 }
+
+                let wind_v = if wind_active
+                    && captured_by.is_none()
+                    && !matches!(p_kind_init, ParticleKind::Mud | ParticleKind::AirWave)
+                {
+                    self.wind.sample(p_pos_init)
+                } else {
+                    Vec2::ZERO
+                };
+                let p = &mut self.particles[i];
 
             match p.kind {
                 ParticleKind::Water => {
@@ -6035,7 +6076,7 @@ impl Arena {
                     p.pos.y = surf_y - p.radius;
                     match p.kind {
                         ParticleKind::Water => {
-                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            let col = (((p.pos.x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_wet[col] = (self.surface_wet[col] + 0.18).min(1.0);
                             let spd_sq = p.vel.len_sq();
                             if spd_sq > 660.0 * 660.0 && (p.vel.y > 160.0 || (p.radius >= 8.4 && p.vel.y > 80.0)) {
@@ -6049,7 +6090,7 @@ impl Arena {
                             p.vel.x *= 0.95;
                         }
                         ParticleKind::Ice => {
-                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            let col = (((p.pos.x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_frost[col] = (self.surface_frost[col] + 0.14).min(1.0);
                             if p.vel.y > 290.0 {
                                 p.stress += (p.vel.y - 250.0) * 0.0022;
@@ -6063,7 +6104,7 @@ impl Arena {
                             p.vel.x *= 0.975;
                         }
                         ParticleKind::IceShard => {
-                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            let col = (((p.pos.x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_frost[col] = (self.surface_frost[col] + 0.10).min(1.0);
                             p.vel.y = -p.vel.y * 0.28;
                             p.vel.x *= 0.94;
@@ -6073,7 +6114,7 @@ impl Arena {
                             p.vel.x *= 0.85;
                         }
                         ParticleKind::Fire | ParticleKind::BlueFire => {
-                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            let col = (((p.pos.x - STAGE_LEFT) * INV_TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_scorch[col] = (self.surface_scorch[col] + 0.12).min(1.0);
                             let spd_sq = p.vel.len_sq();
                             if p.kind == ParticleKind::BlueFire && p.ttl > 0.55 && spd_sq > 420.0 * 420.0 {
@@ -6124,21 +6165,16 @@ impl Arena {
 
             // EarthBlocks physically block ALL enemy projectiles (swept anti-tunneling midpoint check + cached trig)!
             let mut hit_block = false;
-            let min_px = p_pos.x.min(p_mid.x);
-            let max_px = p_pos.x.max(p_mid.x);
-            let min_py = p_pos.y.min(p_mid.y);
-            let max_py = p_pos.y.max(p_mid.y);
-            if !self.blocks.is_empty()
-                && !matches!(p_kind, ParticleKind::Mud)
-                && max_px >= blk_min_x
-                && min_px <= blk_max_x
-                && max_py >= blk_min_y
-                && min_py <= blk_max_y
-            {
+            if !self.blocks.is_empty() && !matches!(p_kind, ParticleKind::Mud) {
+                let min_px = p_pos.x.min(p_mid.x);
+                let max_px = p_pos.x.max(p_mid.x);
+                let min_py = p_pos.y.min(p_mid.y);
+                let max_py = p_pos.y.max(p_mid.y);
+                if max_px >= blk_min_x && min_px <= blk_max_x && max_py >= blk_min_y && min_py <= blk_max_y {
                 for (bi, blk) in self.blocks.iter_mut().enumerate() {
+                    let bound = if bi < n_blocks { blk_cache[bi].bound } else { blk.w.max(blk.h) * 0.62 } + p_rad;
                     let dx_end = p_pos.x - blk.pos.x;
                     let dy_end = p_pos.y - blk.pos.y;
-                    let bound = if bi < n_blocks { blk_cache[bi].bound } else { blk.w.max(blk.h) * 0.62 } + p_rad;
                     let (dx, dy) = if dx_end.abs() < bound && dy_end.abs() < bound {
                         (dx_end, dy_end)
                     } else if fast_swept && (p_mid.x - blk.pos.x).abs() < bound && (p_mid.y - blk.pos.y).abs() < bound {
@@ -6342,6 +6378,7 @@ impl Arena {
                             ParticleKind::Steam | ParticleKind::Mud => {}
                         }
                     }
+                }
                 }
             }
             if hit_block {
