@@ -765,7 +765,7 @@ pub fn draw_arena(
                     }
                 }
                 ParticleKind::Steam => splat_field(f_steam, p.pos, 19.0, 0.82),
-                ParticleKind::EarthShard | ParticleKind::Mud => {} // Drawn as crisp boulders / mud blobs below!
+                ParticleKind::EarthShard | ParticleKind::IceShard | ParticleKind::Mud => {} // Drawn as crisp boulders / ice crystals / mud blobs below!
             }
         }
 
@@ -937,7 +937,7 @@ pub fn draw_arena(
         }
     });
 
-    // 4.5 Physical Earth Shards + Rotated Rigid-Body Earth Blocks batched into one Mesh!
+    // 4.5 Physical Earth Shards, Brittle Ice Shards/Cracks & Rotated Rigid-Body Blocks batched into one Mesh!
     let mut rock_mesh = Mesh::default();
     for p in &arena.particles {
         if p.kind == ParticleKind::EarthShard {
@@ -955,6 +955,32 @@ pub fn draw_arena(
                 EguiRect::from_min_size(rect.min + EguiVec2::splat(1.5), EguiVec2::splat((r * 0.65).max(2.0))),
                 s_hi,
             );
+        } else if p.kind == ParticleKind::IceShard {
+            let ang = if p.vel.len_sq() > 25.0 { p.vel.y.atan2(p.vel.x) } else { 0.45 };
+            let (sa, ca) = ang.sin_cos();
+            let hw = p.radius * 1.55;
+            let hh = p.radius * 0.72;
+            let q0 = to_s(rot_pt(p.pos, hw, 0.0, ca, sa));
+            let q1 = to_s(rot_pt(p.pos, -hw * 0.25, hh, ca, sa));
+            let q2 = to_s(rot_pt(p.pos, -hw, 0.0, ca, sa));
+            let q3 = to_s(rot_pt(p.pos, -hw * 0.25, -hh, ca, sa));
+            mesh_quad(&mut rock_mesh, q0, q1, q2, q3, Color32::from_rgba_unmultiplied(156, 234, 255, 232));
+            let edge = Color32::from_rgb(42, 138, 216);
+            mesh_segment(&mut rock_mesh, q0, q1, 1.4, edge);
+            mesh_segment(&mut rock_mesh, q1, q2, 1.4, edge);
+            mesh_segment(&mut rock_mesh, q2, q3, 1.4, edge);
+            mesh_segment(&mut rock_mesh, q3, q0, 1.4, edge);
+            mesh_segment(&mut rock_mesh, q0, q3, 1.2, Color32::from_rgb(242, 253, 255));
+        } else if p.kind == ParticleKind::Ice && p.stress > 0.22 {
+            let r = p.radius * 0.95;
+            let c0 = to_s(p.pos + Vec2::new(-r, -r * 0.6));
+            let c1 = to_s(p.pos + Vec2::new(r * 0.15, r * 0.25));
+            let c2 = to_s(p.pos + Vec2::new(r * 0.9, -r * 0.35));
+            let crack_c = Color32::from_rgb(240, 252, 255);
+            mesh_segment(&mut rock_mesh, c0, c1, 1.4, crack_c);
+            if p.stress > 0.55 {
+                mesh_segment(&mut rock_mesh, c1, c2, 1.4, crack_c);
+            }
         } else if p.kind == ParticleKind::Mud {
             let r = p.radius * scale;
             let c = to_s(p.pos);
@@ -1005,7 +1031,26 @@ pub fn draw_arena(
         mesh_segment(&mut rock_mesh, inner_tl, inner_tr, 2.0, hi);
         mesh_segment(&mut rock_mesh, inner_tl, inner_bl, 2.0, hi);
 
-        if blk.hp < blk.max_hp * 0.65 || h_t > 0.4 {
+        let dmg_frac = if blk.max_hp > 0.0 { (1.0 - blk.hp / blk.max_hp).clamp(0.0, 1.0) } else { 0.0 };
+        if blk.is_ice {
+            let ice_stress = dmg_frac.max(h_t);
+            if ice_stress > 0.16 {
+                let ice_crack = Color32::from_rgb(244, 254, 255);
+                let deep_crack = Color32::from_rgb(42, 112, 178);
+                let c0 = to_s(rot_pt(blk.pos, -hw * 0.55, -hh * 0.42, cos_a, sin_a));
+                let c1 = to_s(rot_pt(blk.pos, -hw * 0.05, 0.0, cos_a, sin_a));
+                let c2 = to_s(rot_pt(blk.pos, hw * 0.55, hh * 0.36, cos_a, sin_a));
+                mesh_segment(&mut rock_mesh, c0, c1, 2.0, deep_crack);
+                mesh_segment(&mut rock_mesh, c0, c1, 1.2, ice_crack);
+                mesh_segment(&mut rock_mesh, c1, c2, 1.8, ice_crack);
+                if ice_stress > 0.45 {
+                    let b0 = to_s(rot_pt(blk.pos, hw * 0.42, -hh * 0.38, cos_a, sin_a));
+                    let b1 = to_s(rot_pt(blk.pos, -hw * 0.36, hh * 0.45, cos_a, sin_a));
+                    mesh_segment(&mut rock_mesh, c1, b0, 1.6, ice_crack);
+                    mesh_segment(&mut rock_mesh, c1, b1, 1.6, deep_crack);
+                }
+            }
+        } else if blk.hp < blk.max_hp * 0.65 || h_t > 0.4 {
             let crack_col = if h_t > 0.4 {
                 Color32::from_rgb(255, 224, 88)
             } else {

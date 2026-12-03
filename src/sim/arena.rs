@@ -27,6 +27,7 @@ struct SimScratch {
     air_tmp: Vec<(u16, u16)>,
     shard_tmp: Vec<(u16, u16)>,
     pass_c_tmp: Vec<(u16, u16)>,
+    ice_shard_spawn: Vec<ElemParticle>,
     debris_scratch: Vec<EarthBlock>,
     wind_vx: Vec<f32>,
     wind_vy: Vec<f32>,
@@ -52,6 +53,7 @@ impl SimScratch {
             air_tmp: Vec::with_capacity(96),
             shard_tmp: Vec::with_capacity(128),
             pass_c_tmp: Vec::with_capacity(MAX_PARTICLES + 64),
+            ice_shard_spawn: Vec::with_capacity(64),
             debris_scratch: Vec::with_capacity(MAX_EARTH_BLOCKS),
             wind_vx: vec![0.0; wn],
             wind_vy: vec![0.0; wn],
@@ -90,6 +92,37 @@ fn next_f32_range(state: &mut u64, lo: f32, hi: f32) -> f32 {
 pub const OBS_DIM: usize = 84;
 pub const MEM_DIM: usize = 16;
 pub const NET_IN: usize = OBS_DIM + MEM_DIM;
+
+#[inline]
+fn append_ice_shards(
+    out: &mut Vec<ElemParticle>,
+    owner: usize,
+    pos: Vec2,
+    base_vel: Vec2,
+    out_dir: Vec2,
+    count: usize,
+    speed: f32,
+    seed: usize,
+) {
+    let dir = if out_dir.len_sq() > 1e-4 { out_dir.normalized() } else { Vec2::new(0.0, -1.0) };
+    let perp = Vec2::new(-dir.y, dir.x);
+    let mid = (count as f32 - 1.0) * 0.5;
+    for k in 0..count {
+        let spread = (k as f32 - mid) * 0.44 + (((seed.wrapping_add(k * 7)) % 5) as f32 * 0.06 - 0.12);
+        let spray = (dir + perp * spread).normalized();
+        let spd = speed * (0.82 + 0.14 * (k % 3) as f32);
+        let mut shard = ElemParticle::new(
+            owner,
+            ParticleKind::IceShard,
+            pos + spray * 7.0,
+            base_vel * 0.42 + spray * spd + Vec2::new(0.0, -40.0),
+            6.0,
+            3.2,
+        );
+        shard.temp = -16.0;
+        out.push(shard);
+    }
+}
 
 fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> {
     if x < STAGE_LEFT || x > STAGE_RIGHT {
@@ -282,6 +315,7 @@ pub struct StaticPlatform {
 pub enum ParticleKind {
     Water,
     Ice,
+    IceShard,
     Fire,
     BlueFire,
     AirWave,
@@ -326,6 +360,7 @@ impl ElemParticle {
         let temp = match kind {
             ParticleKind::Water => 20.0,
             ParticleKind::Ice => -25.0,
+            ParticleKind::IceShard => -18.0,
             ParticleKind::Fire => 380.0,
             ParticleKind::BlueFire => 750.0,
             ParticleKind::AirWave => 20.0,
@@ -1374,6 +1409,7 @@ impl Arena {
                 obs[k + 4] = match p.kind {
                     ParticleKind::Water => -1.0,
                     ParticleKind::Ice => -0.6,
+                    ParticleKind::IceShard => -0.5,
                     ParticleKind::EarthShard => -0.2,
                     ParticleKind::AirWave => 0.2,
                     ParticleKind::Fire => 0.6,
@@ -1457,7 +1493,7 @@ impl Arena {
             }
             if d2_m < 260.0 * 260.0 {
                 match p.kind {
-                    ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
+                    ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => near_water += 1.0,
                     ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
                     ParticleKind::EarthShard => near_earth_shards += 1.0,
                     _ => {}
@@ -1596,7 +1632,7 @@ impl Arena {
             let near1 = d2_1 < 260.0 * 260.0;
             if near0 || near1 {
                 match p.kind {
-                    ParticleKind::Water | ParticleKind::Ice => {
+                    ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => {
                         if near0 { near_water[0] += 1.0; }
                         if near1 { near_water[1] += 1.0; }
                     }
@@ -2388,10 +2424,11 @@ impl Arena {
                     12.0,
                 ));
                 extracted_mud += 1;
-            } else if melt_ice && pkind == ParticleKind::Ice && d2 < 220.0 * 220.0 {
+            } else if melt_ice && matches!(pkind, ParticleKind::Ice | ParticleKind::IceShard) && d2 < 220.0 * 220.0 {
                 let p = &mut self.particles[i];
                 p.kind = ParticleKind::Water;
                 p.temp = 18.0;
+                p.stress = 0.0;
                 p.owner = caster;
                 p.ttl = 12.0;
                 p.vel = (cursor - ppos).normalized() * 165.0;
@@ -4450,11 +4487,13 @@ impl Arena {
                 air_tmp,
                 shard_tmp,
                 pass_c_tmp,
+                ice_shard_spawn,
                 ..
             } = &mut *sc_ref;
 
             part_alive.clear();
             part_alive.resize(len, true);
+            ice_shard_spawn.clear();
 
             #[inline(always)]
             fn pos_to_cell(x: f32, y: f32) -> (usize, usize, usize) {
@@ -4496,7 +4535,7 @@ impl Arena {
                 } else {
                     let base = match p.kind {
                         ParticleKind::Water => 1 << 0,
-                        ParticleKind::Ice => 1 << 1,
+                        ParticleKind::Ice | ParticleKind::IceShard => 1 << 1,
                         ParticleKind::EarthShard => 1 << 2,
                         ParticleKind::Fire | ParticleKind::BlueFire => 1 << 3,
                         ParticleKind::AirWave => 1 << 4,
@@ -4513,7 +4552,7 @@ impl Arena {
                     0b0011_1111
                 } else {
                     match kind {
-                        ParticleKind::Water | ParticleKind::Ice => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
+                        ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2),
                         ParticleKind::EarthShard => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 1) | (1 << 0),
                         ParticleKind::Fire | ParticleKind::BlueFire => (1 << 6) | (1 << 4) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
                         ParticleKind::AirWave => (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0),
@@ -4983,9 +5022,19 @@ impl Arena {
         // --- PASS B: Integrate kinematics, Physical Orbiting Shields, WindField & Collisions ---
         let nb = self.benders.len().min(4);
         let mut b_pos = [Vec2::ZERO; 4];
+        let mut b_vel = [Vec2::ZERO; 4];
+        let mut b_riding = [false; 4];
+        let mut b_iframes = [0.0f32; 4];
+        let mut b_kb_scale = [1.0f32; 4];
         let mut b_opp = [0usize; 4];
         let mut b_opp_pos = [Vec2::ZERO; 4];
         let mut b_opp_iframes = [0.0f32; 4];
+        let mut b_water_sum_v = [Vec2::ZERO; 4];
+        let mut b_water_cnt = [0.0f32; 4];
+        let mut b_water_fast_hits = [0u16; 4];
+        let mut b_water_fast_owner = [0usize; 4];
+        let mut b_water_max_rel = [0.0f32; 4];
+        let mut b_water_plunge = [false; 4];
         let mut fs_active = [false; 4];
         let mut fs_pos = [Vec2::ZERO; 4];
         let mut fs_r2 = [0.0f32; 4];
@@ -4997,6 +5046,10 @@ impl Arena {
         let mut fs_counts = [0u16; 4];
         for bi in 0..nb {
             b_pos[bi] = self.benders[bi].pos;
+            b_vel[bi] = self.benders[bi].vel;
+            b_riding[bi] = self.benders[bi].riding_element;
+            b_iframes[bi] = self.benders[bi].dash_iframes;
+            b_kb_scale[bi] = self.benders[bi].element.knockback_scale();
             let opp = self.nearest_enemy(bi);
             b_opp[bi] = opp;
             b_opp_pos[bi] = self.benders[opp].pos;
@@ -5128,9 +5181,21 @@ impl Arena {
                     p.vel.y += GRAVITY * 0.85 * DT;
                     p.vel += wind_v * (0.40 * DT);
                     p.temp += (15.0 - p.temp) * (0.06 * DT);
+                    p.stress = (p.stress - 0.04 * DT).max(0.0);
                     if p.temp >= 5.0 {
                         p.kind = ParticleKind::Water;
+                        p.stress = 0.0;
                         p.ttl = p.ttl.max(6.0);
+                    }
+                }
+                ParticleKind::IceShard => {
+                    p.vel.y += GRAVITY * 0.94 * DT;
+                    p.vel += wind_v * (0.28 * DT);
+                    p.vel.x *= 0.996;
+                    p.temp += (12.0 - p.temp) * (0.04 * DT);
+                    if p.temp >= 4.0 {
+                        p.kind = ParticleKind::Water;
+                        p.ttl = p.ttl.max(5.5);
                     }
                 }
                 ParticleKind::EarthShard => {
@@ -5216,8 +5281,22 @@ impl Arena {
                         ParticleKind::Ice => {
                             let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                             self.surface_frost[col] = (self.surface_frost[col] + 0.14).min(1.0);
-                            p.vel.y = -p.vel.y * 0.22;
-                            p.vel.x *= 0.85;
+                            if p.vel.y > 290.0 {
+                                p.stress += (p.vel.y - 250.0) * 0.0022;
+                            }
+                            if p.stress >= 1.0 {
+                                part_alive[i] = false;
+                                append_ice_shards(ice_shard_spawn, p.owner, p.pos, p.vel, Vec2::new(p.vel.x * 0.4, -220.0), 2, 240.0, i);
+                                continue;
+                            }
+                            p.vel.y = -p.vel.y * 0.18;
+                            p.vel.x *= 0.975;
+                        }
+                        ParticleKind::IceShard => {
+                            let col = (((p.pos.x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                            self.surface_frost[col] = (self.surface_frost[col] + 0.10).min(1.0);
+                            p.vel.y = -p.vel.y * 0.28;
+                            p.vel.x *= 0.94;
                         }
                         ParticleKind::EarthShard => {
                             p.vel.y = -p.vel.y * 0.22;
@@ -5275,11 +5354,21 @@ impl Arena {
                             ParticleKind::Fire | ParticleKind::BlueFire => {
                                 if blk.is_ice {
                                     if p_kind == ParticleKind::BlueFire {
-                                        blk.heat += 0.36;
-                                        blk.hp -= 36.0;
+                                        blk.heat += 0.42;
+                                        blk.hp -= 44.0;
                                     } else {
                                         blk.heat += 0.14;
-                                        blk.hp -= 7.0;
+                                        blk.hp -= 6.5;
+                                    }
+                                    if (i % 2 == 0) && ice_shard_spawn.len() < 48 {
+                                        ice_shard_spawn.push(ElemParticle::new(
+                                            blk.owner,
+                                            ParticleKind::Water,
+                                            Vec2::new(p_pos.x, blk.pos.y + blk.h * 0.42),
+                                            Vec2::new(p_vel.x * 0.15, 75.0),
+                                            7.8,
+                                            8.0,
+                                        ));
                                     }
                                 } else if !blk.is_obsidian {
                                     blk.heat += if p_kind == ParticleKind::BlueFire { 0.34 } else { 0.085 };
@@ -5296,7 +5385,7 @@ impl Arena {
                                 hit_block = true;
                                 break;
                             }
-                            ParticleKind::Water => {
+                            ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard => {
                                 let (sin_a, cos_a, sin_w, cos_w) = if bi < n_blocks {
                                     let c = blk_cache[bi];
                                     (c.sin_neg, c.cos_neg, c.sin_w, c.cos_w)
@@ -5320,60 +5409,97 @@ impl Arena {
                                         n_lx * cos_w - n_ly * sin_w,
                                         n_lx * sin_w + n_ly * cos_w,
                                     );
-                                    self.particles[i].pos += n * push_d;
-                                    let rel_v = blk.vel - p_vel;
-                                    let rel_n = rel_v.dot(n).max(0.0);
                                     let tang = Vec2::new(-n.y, n.x);
                                     let splash_side = if (i % 2) == 0 { 1.0 } else { -1.0 };
-                                    self.particles[i].vel = blk.vel * 0.92
-                                        + n * (135.0 + rel_n * 0.75)
-                                        + tang * (splash_side * (35.0 + rel_n * 0.25));
-                                    blk.vel += (p_vel - blk.vel) * (0.022 / blk.mass());
-                                    if blk.heat > 0.70 && !blk.is_obsidian {
-                                        blk.is_obsidian = true;
-                                        blk.heat = 0.0;
-                                        blk.max_hp = (blk.max_hp * 2.0).min(240.0);
-                                        blk.hp = blk.max_hp;
-                                        self.particles[i].kind = ParticleKind::Steam;
-                                        self.particles[i].vel = Vec2::new(0.0, -95.0);
-                                        self.particles[i].ttl = 4.0;
-                                        if self.visual_fx {
-                                            self.floating_texts.push(FloatingText {
-                                                pos: blk.pos + Vec2::new(0.0, -34.0),
-                                                text: "OBSIDIAN!".to_string(),
-                                                color: [168, 118, 255],
-                                                life: 0.85,
+                                    if p_kind == ParticleKind::Water {
+                                        self.particles[i].pos += n * push_d;
+                                        let rel_v = p_vel - blk.vel;
+                                        let rel_spd = rel_v.len();
+                                        let mass = blk.mass();
+                                        let imp_scale = (0.095 / mass).min(0.24);
+                                        blk.vel += rel_v * imp_scale;
+                                        if blk.vel.y > 40.0 && n.y < -0.25 {
+                                            blk.vel.y -= (24.0 / mass).min(42.0);
+                                            blk.vel.x *= 0.96;
+                                        }
+                                        let arm = p_pos - blk.pos;
+                                        let torque = (arm.x * rel_v.y - arm.y * rel_v.x) * (0.00018 / mass);
+                                        blk.ang_vel = (blk.ang_vel + torque).clamp(-9.0, 9.0);
+                                        if rel_spd > 260.0 {
+                                            blk.hp -= if blk.is_ice { 2.2 } else { 1.2 };
+                                        }
+                                        let rel_n_blk = (blk.vel - p_vel).dot(n).max(0.0);
+                                        self.particles[i].vel = blk.vel * 0.85
+                                            + n * (115.0 + rel_n_blk * 0.72)
+                                            + tang * (splash_side * (55.0 + rel_n_blk * 0.35))
+                                            + Vec2::new(0.0, -35.0);
+                                        if blk.heat > 0.70 && !blk.is_obsidian {
+                                            blk.is_obsidian = true;
+                                            blk.heat = 0.0;
+                                            blk.max_hp = (blk.max_hp * 2.0).min(240.0);
+                                            blk.hp = blk.max_hp;
+                                            self.particles[i].kind = ParticleKind::Steam;
+                                            self.particles[i].vel = Vec2::new(0.0, -95.0);
+                                            self.particles[i].ttl = 4.0;
+                                            if self.visual_fx {
+                                                self.floating_texts.push(FloatingText {
+                                                    pos: blk.pos + Vec2::new(0.0, -34.0),
+                                                    text: "OBSIDIAN!".to_string(),
+                                                    color: [168, 118, 255],
+                                                    life: 0.85,
+                                                });
+                                            }
+                                        } else if blk.heat > 0.55 {
+                                            self.particles[i].kind = ParticleKind::Steam;
+                                            self.particles[i].vel = Vec2::new(0.0, -90.0);
+                                            self.particles[i].ttl = 4.0;
+                                            blk.heat = (blk.heat - 0.08).max(0.0);
+                                        } else if !blk.is_ice {
+                                            blk.heat = (blk.heat - 0.06).max(0.0);
+                                            blk.wet = (blk.wet + 0.22).min(1.0);
+                                        }
+                                        if self.visual_fx && rel_spd > 160.0 && (i % 3 == 0) {
+                                            let sp_pos = self.particles[i].pos;
+                                            self.vfx.push(VfxSpark {
+                                                pos: sp_pos,
+                                                vel: n * 160.0 + Vec2::new(splash_side * 70.0, -90.0),
+                                                color: [110, 210, 255],
+                                                size: 3.5,
+                                                life: 0.30,
+                                                max_life: 0.30,
+                                                gravity_scale: 0.65,
                                             });
                                         }
-                                    } else if blk.heat > 0.55 {
-                                        self.particles[i].kind = ParticleKind::Steam;
-                                        self.particles[i].vel = Vec2::new(0.0, -90.0);
-                                        self.particles[i].ttl = 4.0;
-                                        blk.heat = (blk.heat - 0.08).max(0.0);
+                                    } else if p_kind == ParticleKind::Ice {
+                                        let rel_v = p_vel - blk.vel;
+                                        let rel_spd = rel_v.len();
+                                        let mass = blk.mass();
+                                        blk.hp -= 4.0 + rel_spd * 0.015;
+                                        blk.vel += rel_v * (0.085 / mass).min(0.22);
+                                        self.particles[i].stress += 0.22 + (rel_spd / 420.0).min(0.95);
+                                        if self.particles[i].stress >= 1.0 {
+                                            part_alive[i] = false;
+                                            append_ice_shards(ice_shard_spawn, p_owner, p_pos, p_vel, n, 2, (rel_spd * 0.55).clamp(150.0, 320.0), i);
+                                            if self.visual_fx {
+                                                self.spawn_vfx_burst(p_pos, [175, 238, 255], 4, 150.0);
+                                            }
+                                        } else {
+                                            self.particles[i].pos += n * push_d;
+                                            self.particles[i].vel = blk.vel * 0.78 + n * (rel_spd * 0.38).max(55.0) + tang * (splash_side * 28.0);
+                                        }
                                     } else {
-                                        blk.heat = (blk.heat - 0.06).max(0.0);
-                                        blk.wet = (blk.wet + 0.22).min(1.0);
+                                        // IceShard rigid crystal impact & chip
+                                        let rel_v = p_vel - blk.vel;
+                                        let rel_spd = rel_v.len();
+                                        if rel_spd > 180.0 {
+                                            blk.hp -= 3.2;
+                                        }
+                                        blk.vel += rel_v * (0.04 / blk.mass());
+                                        self.particles[i].pos += n * push_d;
+                                        self.particles[i].vel = blk.vel * 0.75 + n * (rel_spd * 0.42).max(50.0);
                                     }
-                                    if self.visual_fx && rel_v.len_sq() > 160.0 * 160.0 && (i % 3 == 0) {
-                                        let sp_pos = self.particles[i].pos;
-                                        self.vfx.push(VfxSpark {
-                                            pos: sp_pos,
-                                            vel: n * 160.0 + Vec2::new(splash_side * 70.0, -90.0),
-                                            color: [110, 210, 255],
-                                            size: 3.5,
-                                            life: 0.30,
-                                            max_life: 0.30,
-                                            gravity_scale: 0.65,
-                                        });
-                                    }
+                                    break;
                                 }
-                                break;
-                            }
-                            ParticleKind::Ice => {
-                                blk.hp -= 5.5;
-                                blk.vel += p_vel * (0.04 / blk.mass());
-                                hit_block = true;
-                                break;
                             }
                             ParticleKind::EarthShard => {
                                 let n = Vec2::new(dx, dy).normalized();
@@ -5405,8 +5531,109 @@ impl Arena {
                 continue;
             }
 
-            // Hit opponent bender (skipped during Fire Dash / Earth Burrow i-frames!)
-            if t_iframes <= 0.0
+            // Hit benders: two-way Water hydrodynamics + brittle Ice solids + projectiles
+            if p_kind == ParticleKind::Water {
+                for bi in 0..nb {
+                    if !self.benders[bi].is_alive() {
+                        continue;
+                    }
+                    let owner_surfing = bi == p_owner
+                        && (b_riding[bi] || p_vel.y < -15.0 || p_pos.y >= b_pos[bi].y + BENDER_H * 0.12);
+                    if owner_surfing {
+                        continue;
+                    }
+                    let dx = p_pos.x - b_pos[bi].x;
+                    let dy = p_pos.y - b_pos[bi].y;
+                    let hw = BENDER_W * 0.5 + p_rad;
+                    let hh = BENDER_H * 0.5 + p_rad;
+                    let pen_x = hw - dx.abs();
+                    let pen_y = hh - dy.abs();
+                    if pen_x > 0.0 && pen_y > 0.0 {
+                        let (n, push_d) = if pen_x < pen_y {
+                            (Vec2::new(if dx >= 0.0 { 1.0 } else { -1.0 }, 0.0), pen_x)
+                        } else {
+                            (Vec2::new(0.0, if dy >= 0.0 { 1.0 } else { -1.0 }), pen_y)
+                        };
+                        self.particles[i].pos += n * (push_d + 1.5);
+                        let tang = Vec2::new(-n.y, n.x);
+                        let splash_side = if (i % 2) == 0 { 1.0 } else { -1.0 };
+                        let rel_v = p_vel - b_vel[bi];
+                        let inward = (b_vel[bi] - p_vel).dot(n).max(0.0);
+                        if n.y > 0.5 && b_vel[bi].y > 110.0 {
+                            self.particles[i].vel = Vec2::new(
+                                splash_side * (120.0 + inward * 0.55) + b_vel[bi].x * 0.40,
+                                -78.0 - inward * 0.28,
+                            );
+                        } else {
+                            self.particles[i].vel = b_vel[bi] * 0.60
+                                + n * (110.0 + inward * 0.72)
+                                + tang * (splash_side * (55.0 + rel_v.len() * 0.25))
+                                + Vec2::new(0.0, -45.0);
+                        }
+                        b_water_sum_v[bi] += p_vel;
+                        b_water_cnt[bi] += 1.0;
+                        if b_vel[bi].y > 140.0 {
+                            b_water_plunge[bi] = true;
+                        }
+                        if bi != p_owner && b_iframes[bi] <= 0.0 {
+                            let rel_spd = rel_v.len();
+                            if rel_spd > 150.0 {
+                                b_water_fast_hits[bi] += 1;
+                                b_water_fast_owner[bi] = p_owner;
+                                if rel_spd > b_water_max_rel[bi] {
+                                    b_water_max_rel[bi] = rel_spd;
+                                }
+                            }
+                        }
+                        if self.visual_fx && rel_v.len_sq() > 190.0 * 190.0 && (i % 3 == 0) {
+                            self.spawn_vfx_burst(self.particles[i].pos, [110, 212, 255], 2, 145.0);
+                        }
+                        break;
+                    }
+                }
+            } else if p_kind == ParticleKind::Ice {
+                let dx = p_pos.x - t_pos.x;
+                let dy = p_pos.y - t_pos.y;
+                let hw = BENDER_W * 0.5 + p_rad;
+                let hh = BENDER_H * 0.5 + p_rad;
+                let pen_x = hw - dx.abs();
+                let pen_y = hh - dy.abs();
+                if pen_x > 0.0 && pen_y > 0.0 {
+                    let (n, push_d) = if pen_x < pen_y {
+                        (Vec2::new(if dx >= 0.0 { 1.0 } else { -1.0 }, 0.0), pen_x)
+                    } else {
+                        (Vec2::new(0.0, if dy >= 0.0 { 1.0 } else { -1.0 }), pen_y)
+                    };
+                    let tv = if target < nb { b_vel[target] } else { self.benders[target].vel };
+                    let rel_v = p_vel - tv;
+                    let rel_spd = rel_v.len();
+                    if t_iframes <= 0.0 && rel_spd > 135.0 {
+                        let p_dir = rel_v * (1.0 / rel_spd);
+                        self.benders[target].stuck_ice = (self.benders[target].stuck_ice + 1.15).min(8.0);
+                        let armor_mult = if self.benders[target].crystal_armor > 0.0 { 1.45 } else { 1.0 };
+                        let dmg = ((4.8 + rel_spd * 0.015) * armor_mult).clamp(4.8, 19.0);
+                        self.deal_damage(p_owner, target, dmg, p_dir * 165.0, [144, 224, 255]);
+                        if p_owner < 2 { rewards[p_owner] += dmg * 0.10 + 0.14; }
+                        if target < 2 { rewards[target] -= dmg * 0.07; }
+                        self.particles[i].stress += 0.42 + (rel_spd / 450.0);
+                        if self.particles[i].stress >= 1.0 {
+                            part_alive[i] = false;
+                            append_ice_shards(ice_shard_spawn, p_owner, p_pos, p_vel, n, 2, (rel_spd * 0.55).clamp(160.0, 320.0), i);
+                            self.spawn_vfx_burst(p_pos, [175, 238, 255], 5, 180.0);
+                            continue;
+                        } else {
+                            self.particles[i].pos += n * (push_d + 2.0);
+                            self.particles[i].vel = tv * 0.45 + n * (rel_spd * 0.45).max(80.0);
+                        }
+                    } else {
+                        self.particles[i].pos += n * (push_d + 1.0);
+                        self.particles[i].vel.x *= 0.7;
+                        if pen_x < pen_y {
+                            self.benders[target].pos.x -= n.x * 2.5;
+                        }
+                    }
+                }
+            } else if t_iframes <= 0.0
                 && (p_pos.x - t_pos.x).abs() < BENDER_W * 0.5 + p_rad
                 && (p_pos.y - t_pos.y).abs() < BENDER_H * 0.5 + p_rad
             {
@@ -5414,17 +5641,15 @@ impl Arena {
                 let inv_spd = if speed > 1e-6 { 1.0 / speed } else { 0.0 };
                 let p_dir = if speed > 1e-6 { p_vel * inv_spd } else { Vec2::new(1.0, 0.0) };
                 let (dmg, kb, color, extra_reward) = match p_kind {
-                    ParticleKind::Water => {
-                        self.benders[target].burn_timer = 0.0;
-                        self.benders[target].wet_timer = 3.5;
-                        let d = (2.4 + speed * 0.011).clamp(2.4, 9.5);
-                        (d, p_dir * 130.0, [52, 168, 255], 0.0)
-                    }
-                    ParticleKind::Ice => {
-                        self.benders[target].stuck_ice = (self.benders[target].stuck_ice + 1.15).min(8.0);
-                        let armor_mult = if self.benders[target].crystal_armor > 0.0 { 1.45 } else { 1.0 };
-                        let d = ((4.6 + speed * 0.015) * armor_mult).clamp(4.6, 19.0);
-                        (d, p_dir * 160.0, [144, 224, 255], 0.14)
+                    ParticleKind::IceShard => {
+                        if speed > 120.0 {
+                            self.benders[target].stuck_ice = (self.benders[target].stuck_ice + 0.45).min(8.0);
+                            let armor_mult = if self.benders[target].crystal_armor > 0.0 { 1.35 } else { 1.0 };
+                            let d = ((3.2 + speed * 0.012) * armor_mult).clamp(3.2, 12.5);
+                            (d, p_dir * 115.0, [180, 240, 255], 0.08)
+                        } else {
+                            (0.0, Vec2::ZERO, [180, 240, 255], 0.0)
+                        }
                     }
                     ParticleKind::EarthShard => {
                         let molten = self.particles[i].temp > 220.0;
@@ -5458,10 +5683,10 @@ impl Arena {
                         let edge_damp = if t_pos.x < STAGE_LEFT + 160.0 || t_pos.x > STAGE_RIGHT - 160.0 { 0.65 } else { 1.0 };
                         (1.8, p_dir * (160.0 * edge_damp) + Vec2::new(0.0, -38.0 * edge_damp), [224, 247, 250], 0.04)
                     }
-                    ParticleKind::Steam => (0.0, Vec2::ZERO, [200, 200, 200], 0.0),
+                    ParticleKind::Water | ParticleKind::Ice | ParticleKind::Steam => (0.0, Vec2::ZERO, [200, 200, 200], 0.0),
                 };
-                if p_kind == ParticleKind::EarthShard {
-                    if speed > 180.0 && dmg > 0.0 {
+                if p_kind == ParticleKind::EarthShard || (p_kind == ParticleKind::IceShard && speed <= 120.0) {
+                    if p_kind == ParticleKind::EarthShard && speed > 180.0 && dmg > 0.0 {
                         self.deal_damage(p_owner, target, dmg, kb, color);
                         if p_owner < 2 { rewards[p_owner] += dmg * 0.10 + extra_reward; }
                         if target < 2 { rewards[target] -= dmg * 0.07; }
@@ -5490,6 +5715,32 @@ impl Arena {
         }
         for bi in 0..nb {
             self.benders[bi].fire_sustain_count = fs_counts[bi];
+            if b_water_cnt[bi] > 0.0 && self.benders[bi].is_alive() {
+                let n_drop = b_water_cnt[bi];
+                let avg_w = b_water_sum_v[bi] * (1.0 / n_drop);
+                let kb_s = b_kb_scale[bi];
+                let old_v = self.benders[bi].vel;
+                let drag_alpha = ((n_drop * 0.14).clamp(0.10, 0.72) * kb_s).min(0.85);
+                let mut new_v = old_v + (avg_w - old_v) * drag_alpha;
+                if old_v.y > 120.0 || b_water_plunge[bi] {
+                    new_v.y = (new_v.y - (n_drop * 18.0).min(115.0)).min(old_v.y * 0.78);
+                }
+                if b_water_fast_hits[bi] > 0 {
+                    let att = b_water_fast_owner[bi];
+                    self.benders[bi].burn_timer = 0.0;
+                    self.benders[bi].wet_timer = 3.5;
+                    let hits = (b_water_fast_hits[bi] as f32).min(6.0);
+                    let dmg = (2.0 + (b_water_max_rel[bi] - 150.0) * 0.011 + hits * 0.65).clamp(2.2, 11.5);
+                    let push_dv = new_v - old_v;
+                    let wave_kb = push_dv * (1.0 / kb_s.max(0.1)) + Vec2::new(0.0, -32.0);
+                    self.deal_damage(att, bi, dmg, wave_kb, [52, 168, 255]);
+                    if att < 2 { rewards[att] += dmg * 0.10; }
+                    if bi < 2 { rewards[bi] -= dmg * 0.07; }
+                    self.spawn_vfx_burst(self.benders[bi].pos, [72, 188, 255], 4, 175.0);
+                } else {
+                    self.benders[bi].vel = new_v;
+                }
+            }
         }
 
         // --- PASS C: O(N) Flat CSR Spatial Grid Shield Blocking & Pairwise Elemental Interactions ---
@@ -5606,6 +5857,17 @@ impl Arena {
                                     self.spawn_vfx_burst(s_pos, [80, 190, 255], 4, 120.0);
                                     break 'rows;
                                 }
+                                ParticleKind::Ice | ParticleKind::IceShard => {
+                                    part_alive[shield_idx] = false;
+                                    part_alive[atk_idx] = false;
+                                    if s_kind == ParticleKind::Ice {
+                                        let out = (self.particles[atk_idx].pos - self.benders[s_owner].pos).normalized();
+                                        append_ice_shards(ice_shard_spawn, s_owner, s_pos, self.particles[shield_idx].vel, out, 2, 220.0, shield_idx);
+                                    }
+                                    if s_owner < 2 { rewards[s_owner] += 0.10; }
+                                    self.spawn_vfx_burst(s_pos, [156, 232, 255], 4, 140.0);
+                                    break 'rows;
+                                }
                                 ParticleKind::Fire | ParticleKind::BlueFire => {
                                     part_alive[shield_idx] = false;
                                     part_alive[atk_idx] = false;
@@ -5638,9 +5900,10 @@ impl Arena {
                                         if sh_owner < 2 { rewards[sh_owner] += 0.06; }
                                         continue;
                                     }
-                                    ParticleKind::Ice => {
+                                    ParticleKind::Ice | ParticleKind::IceShard => {
                                         self.particles[atk_idx].kind = ParticleKind::Water;
                                         self.particles[atk_idx].temp = 25.0;
+                                        self.particles[atk_idx].stress = 0.0;
                                         self.particles[atk_idx].vel = (self.particles[atk_idx].pos - sh_pos).normalized() * 140.0;
                                         if sh_kind != ParticleKind::BlueFire {
                                             self.particles[sh_idx].temp -= 150.0;
@@ -5679,12 +5942,13 @@ impl Arena {
                             continue;
                         }
 
-                        // 1b. Water + EarthShard -> displaces water AND fuses into sticky Mud on fast mixing!
+                        // 1b. Water + EarthShard -> Newton's 3rd Law hydrodynamic drag, displacement splash, OR sticky Mud on fast mixing!
                         if (ki == ParticleKind::EarthShard && kj == ParticleKind::Water)
                             || (kj == ParticleKind::EarthShard && ki == ParticleKind::Water)
                         {
                             let (s_idx, w_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
-                            let rel_spd_sq = (self.particles[s_idx].vel - self.particles[w_idx].vel).len_sq();
+                            let rel_v = self.particles[s_idx].vel - self.particles[w_idx].vel;
+                            let rel_spd_sq = rel_v.len_sq();
                             if rel_spd_sq > 210.0 * 210.0 {
                                 self.particles[w_idx].kind = ParticleKind::Mud;
                                 self.particles[w_idx].ttl = 5.5;
@@ -5694,15 +5958,38 @@ impl Arena {
                             } else {
                                 let diff = self.particles[w_idx].pos - self.particles[s_idx].pos;
                                 let n = diff.normalized();
-                                self.particles[w_idx].pos += n * 4.5;
-                                self.particles[w_idx].vel = self.particles[s_idx].vel * 0.8 + n * 110.0;
+                                self.particles[s_idx].vel -= rel_v * 0.24;
+                                self.particles[w_idx].pos += n * 5.0;
+                                self.particles[w_idx].vel += rel_v * 0.42 + n * 95.0;
                                 pi = self.particles[i].pos;
                             }
                             continue;
                         }
                         if oi != oj
-                            && ((ki == ParticleKind::EarthShard && matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave))
-                                || (kj == ParticleKind::EarthShard && matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::Ice | ParticleKind::AirWave)))
+                            && ((ki == ParticleKind::EarthShard && kj == ParticleKind::Ice)
+                                || (kj == ParticleKind::EarthShard && ki == ParticleKind::Ice))
+                        {
+                            let (s_idx, ice_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
+                            let rel_v = self.particles[s_idx].vel - self.particles[ice_idx].vel;
+                            let rel_spd = rel_v.len();
+                            if rel_spd > 150.0 {
+                                self.particles[ice_idx].stress += 0.48 + rel_spd * 0.002;
+                                self.particles[ice_idx].vel += rel_v * 0.35;
+                                self.particles[s_idx].vel = self.particles[s_idx].vel * 0.62;
+                                if self.particles[ice_idx].stress >= 1.0 {
+                                    part_alive[ice_idx] = false;
+                                    let ipos = self.particles[ice_idx].pos;
+                                    let ivel = self.particles[ice_idx].vel;
+                                    let iown = self.particles[ice_idx].owner;
+                                    append_ice_shards(ice_shard_spawn, iown, ipos, ivel, rel_v, 2, (rel_spd * 0.5).clamp(150.0, 300.0), ice_idx);
+                                    self.spawn_vfx_burst(ipos, [175, 238, 255], 4, 150.0);
+                                }
+                            }
+                            continue;
+                        }
+                        if oi != oj
+                            && ((ki == ParticleKind::EarthShard && matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::AirWave))
+                                || (kj == ParticleKind::EarthShard && matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire | ParticleKind::IceShard | ParticleKind::AirWave)))
                         {
                             let (s_idx, atk_idx) = if ki == ParticleKind::EarthShard { (i, j) } else { (j, i) };
                             let atk_v = self.particles[atk_idx].vel;
@@ -5715,8 +6002,8 @@ impl Arena {
                         // 2. REAL Air <-> Fire & Air <-> Water physical clashes!
                         let is_fire_i = matches!(ki, ParticleKind::Fire | ParticleKind::BlueFire);
                         let is_fire_j = matches!(kj, ParticleKind::Fire | ParticleKind::BlueFire);
-                        let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice);
-                        let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice);
+                        let is_wet_i = matches!(ki, ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard);
+                        let is_wet_j = matches!(kj, ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard);
 
                         if (ki == ParticleKind::AirWave && is_fire_j) || (kj == ParticleKind::AirWave && is_fire_i) {
                             let (a_idx, f_idx) = if ki == ParticleKind::AirWave { (i, j) } else { (j, i) };
@@ -5744,13 +6031,46 @@ impl Arena {
                             continue;
                         }
 
-                        // 3. Fire + Water -> Steam
+                        // 3. Fire/BlueFire + Water/Ice -> Steam, Thermal Stress Cracking & Progressive Melting!
                         if (is_fire_i && is_wet_j) || (is_fire_j && is_wet_i) {
                             let (f_idx, w_idx) = if is_fire_i { (i, j) } else { (j, i) };
-                            if self.particles[w_idx].kind == ParticleKind::Ice {
-                                self.particles[w_idx].kind = ParticleKind::Water;
-                                self.particles[w_idx].temp = 25.0;
-                                self.particles[w_idx].ttl = 7.5;
+                            let is_blue = self.particles[f_idx].kind == ParticleKind::BlueFire;
+                            let w_kind = self.particles[w_idx].kind;
+                            if w_kind == ParticleKind::Ice {
+                                if is_blue {
+                                    self.particles[w_idx].temp += 145.0;
+                                    self.particles[w_idx].stress += 1.05;
+                                    let ipos = self.particles[w_idx].pos;
+                                    let ivel = self.particles[w_idx].vel;
+                                    let iown = self.particles[w_idx].owner;
+                                    let fvel = self.particles[f_idx].vel;
+                                    append_ice_shards(ice_shard_spawn, iown, ipos, ivel, fvel, 2, 230.0, w_idx);
+                                    self.particles[w_idx].kind = ParticleKind::Water;
+                                    self.particles[w_idx].temp = 38.0;
+                                    self.particles[w_idx].stress = 0.0;
+                                    self.particles[w_idx].ttl = 7.5;
+                                } else {
+                                    self.particles[w_idx].temp += 12.0;
+                                    self.particles[w_idx].stress += 0.38;
+                                    if self.particles[w_idx].temp >= 5.0 {
+                                        self.particles[w_idx].kind = ParticleKind::Water;
+                                        self.particles[w_idx].stress = 0.0;
+                                        self.particles[w_idx].ttl = 7.5;
+                                    } else if self.particles[w_idx].stress >= 1.0 {
+                                        part_alive[w_idx] = false;
+                                        let ipos = self.particles[w_idx].pos;
+                                        let ivel = self.particles[w_idx].vel;
+                                        let iown = self.particles[w_idx].owner;
+                                        let fvel = self.particles[f_idx].vel;
+                                        append_ice_shards(ice_shard_spawn, iown, ipos, ivel, fvel, 2, 210.0, w_idx);
+                                    }
+                                }
+                            } else if w_kind == ParticleKind::IceShard {
+                                self.particles[w_idx].temp += if is_blue { 110.0 } else { 16.0 };
+                                if self.particles[w_idx].temp >= 4.0 {
+                                    self.particles[w_idx].kind = ParticleKind::Water;
+                                    self.particles[w_idx].ttl = 6.0;
+                                }
                             } else {
                                 self.particles[w_idx].kind = ParticleKind::Steam;
                                 self.particles[w_idx].temp = 120.0;
@@ -5758,8 +6078,8 @@ impl Arena {
                                 self.particles[w_idx].ttl = 0.7;
                                 self.particles[w_idx].shield_orbit = 0.0;
                             }
-                            if self.particles[f_idx].kind == ParticleKind::BlueFire {
-                                self.particles[f_idx].temp -= 240.0;
+                            if is_blue {
+                                self.particles[f_idx].temp -= 140.0;
                                 if self.particles[f_idx].temp < 250.0 {
                                     self.particles[f_idx].kind = ParticleKind::Steam;
                                     self.particles[f_idx].ttl = 0.7;
@@ -5785,6 +6105,14 @@ impl Arena {
             idx += 1;
             keep
         });
+        if !ice_shard_spawn.is_empty() {
+            let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+            if room > 0 {
+                let take = ice_shard_spawn.len().min(room);
+                self.particles.extend(ice_shard_spawn.drain(..take));
+            }
+            ice_shard_spawn.clear();
+        }
         part_alive.clear();
         water_tmp.clear();
         air_tmp.clear();
@@ -5817,18 +6145,61 @@ impl Arena {
             b.angle += b.ang_vel * DT;
             b.ang_vel *= 0.96;
 
+            let drop_ice_melt = b.is_ice && b.heat > 0.32 && (self.step_count as usize + i) % 10 == 0;
+            let b_drip_pos = b.pos + Vec2::new(0.0, b.h * 0.45);
+            let b_drip_vel = b.vel * 0.25 + Vec2::new(0.0, 65.0);
+            let b_drip_owner = b.owner;
+
             if b.ttl <= 0.0 || b.pos.y > WORLD_H + 120.0 || b.pos.x < -120.0 || b.pos.x > WORLD_W + 120.0 {
                 alive[i] = false;
                 continue;
             }
+            if drop_ice_melt && self.particles.len() < MAX_PARTICLES {
+                self.particles.push(ElemParticle::new(
+                    b_drip_owner,
+                    ParticleKind::Water,
+                    b_drip_pos,
+                    b_drip_vel,
+                    7.6,
+                    8.0,
+                ));
+            }
+            let b = &mut self.blocks[i];
 
             if b.heat >= 1.0 || b.hp <= 0.0 {
                 alive[i] = false;
                 let bpos = b.pos;
+                let bvel = b.vel;
                 let bw = b.w;
                 let bowner = b.owner;
                 let b_is_ice = b.is_ice;
                 let b_heat = b.heat;
+                if b_is_ice {
+                    // Brittle Ice fractures into sharp crystal IceShards preserving impact momentum (+ meltwater & steam if heated)!
+                    let out_dir = if bvel.len_sq() > 100.0 { bvel } else { Vec2::new(0.0, -1.0) };
+                    append_ice_shards(&mut self.particles, bowner, bpos, bvel, out_dir, 9, 340.0, self.step_count as usize + i);
+                    if b_heat >= 0.40 {
+                        for k in 0..4 {
+                            let ang = (k as f32) * std::f32::consts::FRAC_PI_2 + 0.3;
+                            let mut w = ElemParticle::new(
+                                bowner,
+                                ParticleKind::Water,
+                                bpos + Vec2::new(ang.cos() * 10.0, ang.sin() * 10.0),
+                                bvel * 0.35 + Vec2::new(ang.cos() * 110.0, 45.0),
+                                8.0,
+                                8.0,
+                            );
+                            w.temp = 24.0;
+                            self.particles.push(w);
+                        }
+                    }
+                    if b_heat >= 0.65 {
+                        self.spawn_particle_cluster(bowner, ParticleKind::Steam, bpos, Vec2::new(0.0, -85.0), 3, 12.0, 0.75);
+                    }
+                    self.trim_particles();
+                    self.spawn_vfx_burst(bpos, [170, 238, 255], 10, 220.0);
+                    continue;
+                }
                 if bw > 30.0 {
                     for s in [-1.0f32, 1.0] {
                         debris_scratch.push(EarthBlock {
@@ -5846,23 +6217,6 @@ impl Arena {
                             is_ice: false, wet: 0.0, is_obsidian: false,
                         });
                     }
-                }
-                if b_is_ice {
-                    // ICE PRISM WALL shatters into 8 sharp flying Ice shards!
-                    for k in 0..8 {
-                        let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
-                        let (sa, ca) = ang.sin_cos();
-                        self.particles.push(ElemParticle::new(
-                            bowner,
-                            ParticleKind::Ice,
-                            bpos + Vec2::new(ca * 12.0, sa * 12.0),
-                            Vec2::new(ca * 440.0, sa * 440.0 - 60.0),
-                            8.0,
-                            3.6,
-                        ));
-                    }
-                    self.spawn_vfx_burst(bpos, [170, 238, 255], 10, 220.0);
-                    continue;
                 }
                 if b_heat >= 0.85 {
                     // Superheated EarthBlock erupts into molten Lava shards & fire!
@@ -6060,11 +6414,15 @@ impl Arena {
 
             // 1. TRUE FLUID WATER & ICE FLIGHT SUPPORT (Cannot jump off liquid water, CAN surf & fly by lifting Water/Ice!)
             let bx = self.benders[i].pos.x;
+            let by = self.benders[i].pos.y;
             let foot = self.benders[i].foot_y();
             let is_water_master = matches!(self.benders[i].element, Element::Water | Element::Avatar);
             let mut support_n = 0;
             let mut avg_vy = 0.0f32;
             let mut avg_vx = 0.0f32;
+            let mut imm_n = 0;
+            let mut imm_vx = 0.0f32;
+            let mut imm_vy = 0.0f32;
             let mut has_earth_shard = false;
             let mut has_slow_ice = false;
             if !self.particles.is_empty() {
@@ -6082,6 +6440,14 @@ impl Arena {
                                 avg_vx += p.vel.x;
                                 avg_vy += p.vel.y;
                             }
+                            if (p.pos.x - bx).abs() < BENDER_W * 0.5 + 16.0
+                                && p.pos.y >= by - BENDER_H * 0.5
+                                && p.pos.y <= foot + 10.0
+                            {
+                                imm_n += 1;
+                                imm_vx += p.vel.x;
+                                imm_vy += p.vel.y;
+                            }
                         }
                         ParticleKind::Ice => {
                             if p.vel.len_sq() <= 140.0 * 140.0 {
@@ -6096,6 +6462,11 @@ impl Arena {
                                 avg_vy += p.vel.y;
                             }
                         }
+                        ParticleKind::IceShard => {
+                            if p.vel.len_sq() <= 140.0 * 140.0 {
+                                has_slow_ice = true;
+                            }
+                        }
                         ParticleKind::EarthShard => {
                             has_earth_shard = true;
                         }
@@ -6104,6 +6475,17 @@ impl Arena {
                 }
             }
             let min_support = if is_water_master { 2 } else { 4 };
+            let active_water_lift = is_water_master && support_n >= min_support && avg_vy < -15.0 * (support_n as f32);
+            if imm_n >= 2 && !active_water_lift {
+                let n = imm_n as f32;
+                let w_vx = imm_vx / n;
+                let w_vy = imm_vy / n;
+                let drag = (n * 0.06).clamp(0.10, 0.52);
+                self.benders[i].vel.x += (w_vx - self.benders[i].vel.x) * (drag * 12.0 * DT).min(0.65);
+                if self.benders[i].vel.y > 120.0 {
+                    self.benders[i].vel.y += (w_vy - self.benders[i].vel.y) * (drag * 9.0 * DT).min(0.55);
+                }
+            }
             if support_n >= min_support {
                 let n = support_n as f32;
                 let w_vx = avg_vx / n;
@@ -6146,6 +6528,9 @@ impl Arena {
                         self.benders[i].vel.x += (blk.vel.x - self.benders[i].vel.x) * (x_couple * DT).min(1.0);
                         self.benders[i].on_ground = true;
                         self.benders[i].riding_element = true;
+                        if blk.is_ice {
+                            self.benders[i].on_ice = true;
+                        }
                     } else if pen_x < pen_y {
                         // Solid side wall push
                         let s = if dx >= 0.0 { 1.0 } else { -1.0 };
@@ -6198,22 +6583,32 @@ impl Arena {
                 }
             }
 
-            // 2c. Slippery Solid Ice platforms (standing on grounded Ice gives low-friction sliding!)
+            // 2c. Slippery Solid Ice platforms & obstacles (standing gives low-friction sliding!)
             if has_slow_ice {
                 for p in &self.particles {
-                    if p.kind != ParticleKind::Ice || p.shield_orbit > 0.0 || p.vel.len_sq() > 140.0 * 140.0 {
+                    if !matches!(p.kind, ParticleKind::Ice | ParticleKind::IceShard)
+                        || p.shield_orbit > 0.0
+                        || p.vel.len_sq() > 140.0 * 140.0
+                    {
                         continue;
                     }
-                    let top = p.pos.y - p.radius;
-                    if (self.benders[i].pos.x - p.pos.x).abs() < BENDER_W * 0.5 + p.radius + 4.0
-                        && prev_foot <= top + 16.0
-                        && self.benders[i].foot_y() >= top - 2.0
-                        && self.benders[i].foot_y() <= top + 18.0
-                    {
-                        self.benders[i].pos.y = top - BENDER_H * 0.5;
-                        self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
-                        self.benders[i].on_ground = true;
-                        self.benders[i].on_ice = true;
+                    let hw = BENDER_W * 0.5 + p.radius;
+                    let hh = BENDER_H * 0.5 + p.radius;
+                    let dx = self.benders[i].pos.x - p.pos.x;
+                    let dy = self.benders[i].pos.y - p.pos.y;
+                    let pen_x = hw - dx.abs();
+                    let pen_y = hh - dy.abs();
+                    if pen_x > 0.0 && pen_y > 0.0 {
+                        let top = p.pos.y - p.radius;
+                        if prev_foot <= top + 16.0 && dy < 0.0 {
+                            self.benders[i].pos.y = top - BENDER_H * 0.5;
+                            self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
+                            self.benders[i].on_ground = true;
+                            self.benders[i].on_ice = true;
+                        } else if p.kind == ParticleKind::Ice && pen_x < pen_y {
+                            let s = if dx >= 0.0 { 1.0 } else { -1.0 };
+                            self.benders[i].pos.x += s * (pen_x * 0.55);
+                        }
                     }
                 }
             }
