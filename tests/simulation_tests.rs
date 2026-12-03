@@ -1493,3 +1493,200 @@ fn v018_swept_anti_tunneling_sensors_sensei_and_checkpoint_compat() {
     }
     assert!(saw_compress, "Fire Tactician Sensei should actively compress gathered regular Fire into Blue Fire");
 }
+
+#[test]
+fn v018_fire_long_fight_never_exhausts_spawns_or_chi() {
+    use elementa_rl::sim::{FLOOR_Y, ParticleKind, STAGE_LEFT};
+    let mut arena = Arena::new(Element::Fire, Element::Water, false);
+    arena.particles.clear();
+    // Flood arena with persistent Water & EarthShards up near MAX_PARTICLES
+    for k in 0..320 {
+        let kind = if k % 2 == 0 { ParticleKind::Water } else { ParticleKind::EarthShard };
+        let x = STAGE_LEFT + 60.0 + ((k * 37) % 1000) as f32;
+        arena.particles.push(ElemParticle::new(1, kind, Vec2::new(x, FLOOR_Y - 12.0), Vec2::ZERO, 7.6, 9999.0));
+    }
+
+    arena.benders[0].pos.x = 920.0;
+
+    // 25 seconds (1500 ticks) of heavy combat with Fire Sustain + BlueFire compression + Flamethrower
+    let mut fire_spawns_during_full = 0usize;
+    let mut min_chi = 100.0f32;
+    for t in 0..1500 {
+        arena.benders[0].hp = 100.0;
+        arena.benders[1].hp = 100.0;
+        while arena.particles.len() < 328 {
+            let k = arena.particles.len();
+            let kind = if k % 2 == 0 { ParticleKind::Water } else { ParticleKind::EarthShard };
+            let x = STAGE_LEFT + 60.0 + ((k * 37) % 400) as f32;
+            arena.particles.push(ElemParticle::new(1, kind, Vec2::new(x, FLOOR_Y - 12.0), Vec2::ZERO, 7.6, 9999.0));
+        }
+        let move_dir = if arena.benders[0].pos.x < 840.0 {
+            2
+        } else if arena.benders[0].pos.x > 1060.0 {
+            0
+        } else {
+            1
+        };
+        let phase = t % 150;
+        let act0 = if phase < 25 {
+            Action { move_dir, bend_mode: 2, cursor_range: 5, cursor_angle: 11, cursor_power: 2, ..Default::default() }
+        } else if phase < 40 {
+            Action { move_dir, bend_mode: 1, cursor_range: 5, cursor_angle: 11, cursor_power: 1, ..Default::default() }
+        } else {
+            Action { move_dir, bend_mode: 0, cursor_range: 4, cursor_angle: 11, cursor_power: 1, ..Default::default() }
+        };
+        let prev_fire = arena
+            .particles
+            .iter()
+            .filter(|p| matches!(p.kind, ParticleKind::Fire | ParticleKind::BlueFire) && p.owner == 0)
+            .count();
+        let had_chi = arena.benders[0].chi >= 2.0;
+        min_chi = min_chi.min(arena.benders[0].chi);
+        arena.step([act0, Action::default()]);
+        assert!(arena.benders[0].is_alive(), "Firebender must stay alive on stage at t={}", t);
+        assert!(
+            arena.benders[0].fire_sustain_count <= 16,
+            "Fire sustain quota must cap at 16 (got {})",
+            arena.benders[0].fire_sustain_count
+        );
+        if (phase == 25 || phase == 28) && had_chi {
+            let now_fire = arena
+                .particles
+                .iter()
+                .filter(|p| matches!(p.kind, ParticleKind::Fire | ParticleKind::BlueFire) && p.owner == 0)
+                .count();
+            if now_fire > prev_fire || now_fire >= 8 {
+                fire_spawns_during_full += 1;
+            }
+        }
+    }
+    assert!(
+        fire_spawns_during_full >= 18,
+        "Fire must continue spawning new Fire even when persistent Water/Shards flood MAX_PARTICLES (ok={}, min_chi={}, end_chi={})",
+        fire_spawns_during_full, min_chi, arena.benders[0].chi
+    );
+
+    // Releasing sustain & idle regen recovers Chi cleanly and Mode 1 immediately summons Fire!
+    for _ in 0..180 {
+        arena.step([Action::default(), Action::default()]);
+        assert!(!arena.benders[0].fire_sustain_active);
+        assert!(!arena.benders[0].fire_compressing);
+    }
+    assert!(arena.benders[0].chi > 70.0, "Chi must regenerate cleanly after sustain (got {})", arena.benders[0].chi);
+    let before = arena.particles.iter().filter(|p| p.kind == ParticleKind::Fire && p.owner == 0).count();
+    arena.step([Action { bend_mode: 1, cursor_angle: 0, cursor_range: 4, cursor_power: 1, ..Default::default() }, Action::default()]);
+    let after = arena.particles.iter().filter(|p| p.kind == ParticleKind::Fire && p.owner == 0).count();
+    assert!(after > before, "Fire Mode 1 must spawn fresh Fire after long fight (before={}, after={})", before, after);
+}
+
+#[test]
+fn v018_earth_blocks_durable_shelter_under_light_hits_and_stacking() {
+    use elementa_rl::sim::ParticleKind;
+    let mut arena = Arena::new(Element::Earth, Element::Fire, false);
+    arena.particles.clear();
+    let base_hp;
+    assert!(arena.carve_earth_block(0, 620.0, 64.0, 52.0, 32.0, Vec2::ZERO));
+    base_hp = arena.blocks[0].hp;
+    assert!(base_hp >= 220.0, "Rebalanced 64x52 EarthBlock should have robust base HP (got {})", base_hp);
+
+    // Stack a second block directly atop it cleanly at low relative speed
+    assert!(arena.carve_earth_block(0, 620.0, 54.0, 44.0, 12.0, Vec2::ZERO));
+    arena.blocks[1].pos = arena.blocks[0].pos + Vec2::new(0.0, -40.0);
+    for _ in 0..45 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert_eq!(arena.blocks.len(), 2, "Resting/stacked EarthBlocks must not chip each other to death");
+    assert!(arena.blocks[0].hp >= base_hp * 0.92, "Stacking must preserve block HP (got {})", arena.blocks[0].hp);
+
+    // Light regular Fire + gentle slow Water should not immediately smash the stone shield
+    arena.blocks.truncate(1);
+    let hp_before = arena.blocks[0].hp;
+    for k in 0..8 {
+        arena.particles.push(ElemParticle::new(
+            1,
+            if k % 2 == 0 { ParticleKind::Fire } else { ParticleKind::Water },
+            arena.blocks[0].pos + Vec2::new(-38.0, (k as f32 - 3.5) * 4.0),
+            Vec2::new(220.0, 0.0),
+            8.0,
+            2.0,
+        ));
+    }
+    for _ in 0..10 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        arena.blocks[0].hp >= hp_before * 0.90,
+        "Gentle water & regular fire must not melt/shatter sturdy stone cover (before={}, after={})",
+        hp_before,
+        arena.blocks[0].hp
+    );
+
+    // Superheated BlueFire does break stone cover!
+    for k in 0..24 {
+        arena.particles.push(ElemParticle::new(
+            1,
+            ParticleKind::BlueFire,
+            arena.blocks[0].pos + Vec2::new(-28.0 - (k % 3) as f32 * 6.0, 0.0),
+            Vec2::new(720.0, 0.0),
+            10.0,
+            2.5,
+        ));
+    }
+    for _ in 0..16 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(
+        arena.blocks.is_empty() || arena.blocks[0].hp < hp_before * 0.5,
+        "Concentrated BlueFire barrages must break or heavily crack stone cover"
+    );
+}
+
+#[test]
+fn v018_air_sustain_containment_vortex_and_deflection() {
+    use elementa_rl::sim::ParticleKind;
+    let mut arena = Arena::new(Element::Air, Element::Fire, false);
+    arena.particles.clear();
+
+    // Sustain Air Containment around cursor for 85 ticks (~1.4s — longer than normal 0.7s blast TTL!)
+    for t in 0..85 {
+        let ang = if t < 45 { 0 } else { 11 };
+        arena.step([
+            Action { bend_mode: 2, cursor_range: 5, cursor_angle: ang, cursor_power: 1, ..Default::default() },
+            Action::default(),
+        ]);
+    }
+    assert!(arena.benders[0].air_sustain_active);
+    assert!(arena.benders[0].air_sustain_count > 0 && arena.benders[0].air_sustain_count <= 16);
+
+    // Verify sustained vortex acts as a live shield against enemy Fire particles
+    let field_c = arena.benders[0].air_sustain_pos;
+    for k in 0..6 {
+        arena.particles.push(ElemParticle::new(
+            1,
+            ParticleKind::Fire,
+            field_c + Vec2::new(14.0 + k as f32 * 3.0, 0.0),
+            Vec2::new(-450.0, 0.0),
+            8.5,
+            2.0,
+        ));
+    }
+    let fire_before = arena.particles.iter().filter(|p| p.kind == ParticleKind::Fire && p.owner == 1).count();
+    for _ in 0..6 {
+        arena.step([
+            Action { bend_mode: 2, cursor_range: 5, cursor_angle: 11, cursor_power: 1, ..Default::default() },
+            Action::default(),
+        ]);
+    }
+    let fire_after = arena.particles.iter().filter(|p| p.kind == ParticleKind::Fire && p.owner == 1).count();
+    assert!(fire_after < fire_before, "Sustained aerodynamic vortex must extinguish/deflect enemy Fire");
+
+    // Sharp flick launch with Mode 1 sends gathered AirWaves flying forward
+    arena.step([
+        Action { bend_mode: 1, cursor_range: 6, cursor_angle: 0, cursor_power: 1, ..Default::default() },
+        Action::default(),
+    ]);
+    assert!(
+        arena.particles.iter().any(|p| p.kind == ParticleKind::AirWave && p.owner == 0 && p.vel.x > 400.0),
+        "Mode 1 launch must flick sustained AirWaves forward at high velocity"
+    );
+}

@@ -1698,6 +1698,25 @@ fn draw_bender(
         }
     }
 
+    if b.air_sustain_active {
+        let ac = to_s(b.air_sustain_pos);
+        let field_r = b.air_sustain_radius.max(70.0) * 0.68;
+        let pulse = 1.0 + (time_sec as f32 * 8.0).sin() * 0.05;
+        let outer_col = Color32::from_rgba_unmultiplied(186, 240, 255, 195);
+        let fill_col = Color32::from_rgba_unmultiplied(150, 224, 255, 22);
+        painter.circle_filled(ac, field_r * scale * pulse, fill_col);
+        painter.circle_stroke(ac, field_r * scale * pulse, Stroke::new(1.5_f32, outer_col));
+        let spin = time_sec as f32 * 4.8;
+        for k in 0..4usize {
+            let a0 = spin + k as f32 * std::f32::consts::FRAC_PI_2;
+            let a1 = a0 + 0.72;
+            let r_arc = field_r * 0.78 * scale;
+            let p0 = Pos2::new(ac.x + a0.cos() * r_arc, ac.y + a0.sin() * r_arc);
+            let p1 = Pos2::new(ac.x + a1.cos() * (r_arc * 0.92), ac.y + a1.sin() * (r_arc * 0.92));
+            painter.line_segment([p0, p1], Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(220, 250, 255, 210)));
+        }
+    }
+
     if b.cursor_dir != CursorDir::None {
         let cur_s = to_s(b.cursor_pos);
         let col = rgb(b.element.primary_rgb(), 235);

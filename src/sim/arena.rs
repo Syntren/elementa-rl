@@ -135,6 +135,7 @@ fn surface_at_depth(terrain_depth: &[f32; TERRAIN_COLS], x: f32) -> Option<f32> 
 
 const MAX_PARTICLES: usize = 340;
 const MAX_EARTH_BLOCKS: usize = 16;
+const MAX_SUSTAINED_PER_BENDER: u16 = 16;
 const MAX_VFX_SPARKS: usize = 140;
 
 /// Factored multi-discrete action matching movement + bending cursor + bend mode.
@@ -541,6 +542,13 @@ pub struct Bender {
     pub fire_compressing: bool,
     pub fire_compress_charge: f32,
     pub fire_sustain_count: u16,
+    /// True while actively sustaining an Air aerodynamic containment vortex
+    pub air_sustain_active: bool,
+    pub air_sustain_pos: Vec2,
+    pub air_sustain_radius: f32,
+    pub air_sustain_vel: Vec2,
+    pub air_sustain_count: u16,
+    pub seismic_spike_cd: f32,
 }
 
 impl Bender {
@@ -597,6 +605,12 @@ impl Bender {
             fire_compressing: false,
             fire_compress_charge: 0.0,
             fire_sustain_count: 0,
+            air_sustain_active: false,
+            air_sustain_pos: pos + Vec2::new(facing * 90.0, 0.0),
+            air_sustain_radius: 112.0,
+            air_sustain_vel: Vec2::ZERO,
+            air_sustain_count: 0,
+            seismic_spike_cd: 0.0,
         }
     }
 
@@ -2164,6 +2178,8 @@ impl Arena {
                 b.cursor_dir = CursorDir::None;
                 b.fire_sustain_active = false;
                 b.fire_compressing = false;
+                b.air_sustain_active = false;
+                b.seismic_spike_cd = (b.seismic_spike_cd - DT).max(0.0);
 
                 // Avatar State removed in v0.11.0 — Aaizen simply masters all 4 elements on equal footing!
                 b.avatar_state = 0.0;
@@ -2175,8 +2191,8 @@ impl Arena {
                 } else {
                     0.0
                 };
-                let base_regen = if act.bend_mode == 0 {
-                    if b.element == Element::Air { 21.0 } else { 32.0 }
+                let base_regen = if act.bend_mode == 0 && act.left_mode == 0 {
+                    if b.element == Element::Air { 22.0 } else { 32.0 }
                 } else {
                     15.0
                 };
@@ -2633,7 +2649,7 @@ impl Arena {
                         4.0,
                     ));
                 }
-                self.trim_particles();
+                self.trim_particles_keep(5);
                 if self.visual_fx {
                     self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "HYDRO LANCE!".to_string(), color: [72, 224, 255], life: 0.85 });
                 }
@@ -2664,7 +2680,7 @@ impl Arena {
                         2.6,
                     ));
                 }
-                self.trim_particles();
+                self.trim_particles_keep(6);
                 self.benders[caster].vel -= dir * 135.0;
                 if self.visual_fx {
                     self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -28.0), text: "SOLAR SPHERE!".to_string(), color: [96, 228, 255], life: 0.85 });
@@ -2694,8 +2710,8 @@ impl Arena {
                     h: 66.0,
                     angle: tilt,
                     ang_vel: dir.x * 2.5,
-                    hp: 145.0,
-                    max_hp: 145.0,
+                    hp: 380.0,
+                    max_hp: 380.0,
                     heat: 0.0,
                     ttl: 12.0,
                     is_ice: false,
@@ -2715,7 +2731,7 @@ impl Arena {
                     let d_k = (dir + Vec2::new(ang.cos() * 0.25, ang.sin() * 0.25)).normalized();
                     self.particles.push(ElemParticle::new(caster, *kind, mid, d_k * 820.0, 10.5, 3.0));
                 }
-                self.trim_particles();
+                self.trim_particles_keep(4);
                 if self.visual_fx {
                     self.floating_texts.push(FloatingText { pos: mid + Vec2::new(0.0, -32.0), text: "ELEMENTAL NOVA!".to_string(), color: [128, 240, 255], life: 0.90 });
                     self.screen_shake = (self.screen_shake + 5.5).min(12.0);
@@ -2788,7 +2804,7 @@ impl Arena {
                         let pt = pos + dir * (k as f32 * 26.0);
                         self.particles.push(ElemParticle::new(caster, ParticleKind::Water, pt, dir * 320.0, 7.2, 5.5));
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(6);
                     let opp = self.nearest_enemy(caster);
                     let tip = pos + dir * 155.0;
                     if (self.benders[opp].pos - tip).len() < 85.0 {
@@ -2844,7 +2860,7 @@ impl Arena {
                             3.6,
                         ));
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(5);
                     let col = (((sx - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                     self.surface_frost[col] = 1.0;
                     let opp = self.nearest_enemy(caster);
@@ -3034,8 +3050,8 @@ impl Arena {
                             h: 44.0,
                             angle: 0.0,
                             ang_vel: 0.0,
-                            hp: 52.0,
-                            max_hp: 52.0,
+                            hp: 180.0,
+                            max_hp: 180.0,
                             heat: 0.0,
                             ttl: 14.0,
                             is_ice: false, wet: 0.0, is_obsidian: false,
@@ -3205,7 +3221,7 @@ impl Arena {
             // === FENIX (FIRE — Buffed Flamethrower + Flame Ring + Blue Fire Jet Flight + Combustion!) ===
             // 1: High-Pressure Continuous Flamethrower Stream (>>>)
             (Element::Fire, 1) => {
-                if !self.spend_chi(caster, 2.2) { return 0.0; }
+                if !self.spend_chi(caster, 1.75) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.push_sfx(SfxEvent::Fire);
                 let spd = 650.0 * power.clamp(0.85, 1.25);
@@ -3213,7 +3229,7 @@ impl Arena {
                     let o = pos + dir * (22.0 + k as f32 * 12.0);
                     self.particles.push(ElemParticle::new(caster, ParticleKind::Fire, o, dir * spd, 8.8, 2.1));
                 }
-                self.trim_particles();
+                self.trim_particles_keep(4);
                 self.push_particles(caster, &[ParticleKind::Fire, ParticleKind::BlueFire], pos, dir, 200.0, spd);
                 self.wind.add_impulse(pos + dir * 50.0, dir * 105.0 + Vec2::new(0.0, -45.0), 95.0);
                 if !self.benders[caster].on_ground {
@@ -3222,8 +3238,10 @@ impl Arena {
             }
             // 2: Fire Sustain Magnetic Field & Blue Fire Compression!
             (Element::Fire, 2) => {
-                let is_compress = power > 1.3;
-                let cost = if is_compress { 2.0 } else { 1.0 };
+                let want_compress = power > 1.3;
+                let has_chi_for_compress = self.benders[caster].chi >= 5.2 || self.benders[caster].fire_compress_charge < 0.72;
+                let is_compress = want_compress && has_chi_for_compress;
+                let cost = if is_compress { 1.15 } else { 0.45 };
                 if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
                 let drained_any = self.fire_drain_heat_from_blocks(caster, cursor);
@@ -3285,10 +3303,16 @@ impl Arena {
 
                 // Blue Fire Compression when sufficient regular Fire mass (>=5) is concentrated under Overdrive!
                 let fire_after = self.count_nearby_particles(&[ParticleKind::Fire], sustain_center, 165.0);
-                if is_compress && fire_after >= 5 {
+                if want_compress && fire_after >= 5 {
                     self.benders[caster].fire_compressing = true;
                     let gain = 0.26 + ((fire_after - 5) as f32 * 0.03).min(0.18);
-                    self.benders[caster].fire_compress_charge = (self.benders[caster].fire_compress_charge + gain).min(1.0);
+                    let next_charge = (self.benders[caster].fire_compress_charge + gain).min(1.0);
+                    // Wait cleanly near threshold if Chi is momentarily recovering so Mode 2 doesn't starve Chi regen!
+                    if next_charge >= 1.0 && self.benders[caster].chi < 4.5 && self.benders[caster].avatar_state <= 0.0 {
+                        self.benders[caster].fire_compress_charge = 0.85;
+                    } else {
+                        self.benders[caster].fire_compress_charge = next_charge;
+                    }
                     // Pre-heat and squeeze gathered fire visibly toward the core
                     for p in &mut self.particles {
                         if p.kind == ParticleKind::Fire && (p.pos - sustain_center).len_sq() < 165.0 * 165.0 {
@@ -3359,7 +3383,7 @@ impl Arena {
                             ));
                         }
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(6);
                     self.push_sfx(SfxEvent::Fire);
                     return 0.0;
                 }
@@ -3445,6 +3469,12 @@ impl Arena {
                 if !self.spend_chi(caster, 3.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 self.push_sfx(SfxEvent::Air);
+                let launch_spd = 940.0 * power.clamp(0.85, 1.25);
+                if self.benders[caster].air_sustain_count > 0 {
+                    let s_pos = self.benders[caster].air_sustain_pos;
+                    self.push_particles(caster, &[ParticleKind::AirWave], s_pos, dir, 190.0, launch_spd);
+                    self.benders[caster].air_sustain_active = false;
+                }
                 if power > 1.3 {
                     // AIR SCYTHE: razor-thin ultra-fast crescent that slices EarthBlocks in half & strips shields!
                     for k in -1..=1 {
@@ -3459,20 +3489,29 @@ impl Arena {
                         p.is_scythe = true;
                         self.particles.push(p);
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(3);
                 } else {
-                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.42, 940.0 * power.clamp(0.85, 1.25), 9.5, 0.72);
+                    self.spawn_air_crescent(caster, pos + dir * 28.0, dir, 5, 0.42, launch_spd, 9.5, 0.72);
                 }
                 self.wind.add_impulse(pos + dir * 70.0, dir * (290.0 * power.clamp(0.85, 1.25)), 145.0);
                 self.deflect_nearby_elements(caster, pos + dir * 40.0, dir, 180.0, 550.0);
             }
-            // 2: Low-cost Air Pull & Cohesive Gas Magnet (< < < O)
+            // 2: Air Pull & Aerodynamic Containment Field (< < < O)
             (Element::Air, 2) => {
-                if !self.spend_chi(caster, 1.2) { return 0.0; }
+                let cost = if power > 1.3 { 1.15 } else { 0.50 };
+                if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                let air_cnt = self.count_nearby_particles(&[ParticleKind::AirWave], cursor, 200.0);
-                if air_cnt < 10 {
-                    self.spawn_particle_cluster(caster, ParticleKind::AirWave, cursor, Vec2::ZERO, 3, 10.5, 2.2);
+                let sustain_r = 112.0 * power.clamp(0.85, 1.35);
+                {
+                    let b = &mut self.benders[caster];
+                    b.air_sustain_active = true;
+                    b.air_sustain_pos = cursor;
+                    b.air_sustain_radius = sustain_r;
+                    b.air_sustain_vel = b.cursor_vel;
+                }
+                let air_cnt = self.count_nearby_particles(&[ParticleKind::AirWave], cursor, 180.0);
+                if air_cnt < 12 {
+                    self.spawn_particle_cluster(caster, ParticleKind::AirWave, cursor, Vec2::ZERO, 3, 10.5, 2.4);
                 }
                 self.magnetize_particles(caster, &[ParticleKind::AirWave], cursor, 280.0 * power.clamp(0.85, 1.35), 22.0 * power, true);
                 self.wind.add_impulse(cursor, dir * (-270.0 * power.clamp(0.85, 1.25)), 165.0);
@@ -3489,6 +3528,11 @@ impl Arena {
             (Element::Air, 3) => {
                 if !self.spend_chi(caster, 4.8) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
+                if self.benders[caster].air_sustain_count > 0 {
+                    let s_pos = self.benders[caster].air_sustain_pos;
+                    self.push_particles(caster, &[ParticleKind::AirWave], s_pos, dir, 210.0, 900.0);
+                    self.benders[caster].air_sustain_active = false;
+                }
                 self.spawn_air_crescent(caster, pos + dir * 26.0, dir, 7, 0.65, 860.0, 10.0, 0.78);
                 self.wind.add_impulse(pos + dir * 90.0, dir * 370.0, 185.0);
                 self.deflect_nearby_elements(caster, pos + dir * 50.0, dir, 225.0, 630.0);
@@ -3628,7 +3672,7 @@ impl Arena {
                         let pt = pos + dir * (k as f32 * 26.0);
                         self.particles.push(ElemParticle::new(caster, ParticleKind::Water, pt, dir * 320.0, 7.2, 5.5));
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(6);
                     let opp = self.nearest_enemy(caster);
                     let tip = pos + dir * 155.0;
                     if (self.benders[opp].pos - tip).len() < 85.0 {
@@ -3810,7 +3854,7 @@ impl Arena {
                             ));
                         }
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(6);
                     self.push_sfx(SfxEvent::Fire);
                 } else {
                     if !self.spend_chi(caster, 2.6) { return 0.0; }
@@ -3831,7 +3875,7 @@ impl Arena {
                         let o = pos + dir * (22.0 + k as f32 * 13.0);
                         self.particles.push(ElemParticle::new(caster, kind, o, dir * spd, 8.5, ttl));
                     }
-                    self.trim_particles();
+                    self.trim_particles_keep(3);
                     if kind == ParticleKind::AirWave {
                         self.wind.add_impulse(pos + dir * 70.0, dir * 280.0, 125.0);
                     }
@@ -3843,15 +3887,64 @@ impl Arena {
         instant_dmg
     }
 
-    /// Evict oldest transient particles first, preserving persistent Water & EarthShards unless over soft cap!
-    fn trim_particles(&mut self) {
-        while self.particles.len() > MAX_PARTICLES {
-            if let Some(pos) = self.particles.iter().position(|p| !matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard)) {
-                self.particles.swap_remove(pos);
+    /// Priority FIFO eviction keeping `protect_tail` newest particles intact and avoiding swap_remove chaos!
+    fn trim_particles_keep(&mut self, protect_tail: usize) {
+        let n = self.particles.len();
+        if n <= MAX_PARTICLES {
+            return;
+        }
+        let mut need = n - MAX_PARTICLES;
+        let keep_start = n.saturating_sub(protect_tail);
+        if keep_start == 0 || n > 512 {
+            self.particles.drain(..need.min(n));
+            return;
+        }
+        let mut drop_flags = [false; 512];
+        for tier in 0u8..=2u8 {
+            if need == 0 {
+                break;
+            }
+            for (i, p) in self.particles[..keep_start].iter().enumerate() {
+                if drop_flags[i] {
+                    continue;
+                }
+                let matches_tier = match tier {
+                    // Tier 0: oldest un-sustained transient flames, steam, wind, ice
+                    0 => {
+                        !p.sustained
+                            && p.shield_orbit <= 0.0
+                            && !matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard)
+                    }
+                    // Tier 1: oldest free Water / EarthShards when buffer is choked so new casts always spawn!
+                    1 => !p.sustained && p.shield_orbit <= 0.0,
+                    // Tier 2: oldest sustained / shield excess
+                    _ => true,
+                };
+                if matches_tier {
+                    drop_flags[i] = true;
+                    need -= 1;
+                    if need == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut write = 0usize;
+        for read in 0..n {
+            if drop_flags[read] {
                 continue;
             }
-            self.particles.swap_remove(0);
+            if write != read {
+                self.particles.swap(write, read);
+            }
+            write += 1;
         }
+        self.particles.truncate(write);
+    }
+
+    /// Evict oldest particles using priority tiers without disturbing freshly appended elements.
+    fn trim_particles(&mut self) {
+        self.trim_particles_keep(0);
     }
 
     /// Spawn physical orbiting shield particles around `caster` (capped at `max_orbit` so it's never infinite!).
@@ -3892,7 +3985,7 @@ impl Arena {
                 p.ttl = p.ttl.max(p.shield_orbit + 0.5);
             }
         }
-        self.trim_particles();
+        self.trim_particles_keep(to_spawn);
     }
 
     #[inline]
@@ -3955,7 +4048,7 @@ impl Arena {
                 ttl,
             ));
         }
-        self.trim_particles();
+        self.trim_particles_keep(n);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4007,7 +4100,7 @@ impl Arena {
             };
             self.particles.push(ElemParticle::new(owner, kind, origin + p_off, p_vel, radius, ttl));
         }
-        self.trim_particles();
+        self.trim_particles_keep(count);
     }
 
     fn push_particles(&mut self, caster: usize, kinds: &[ParticleKind], origin: Vec2, dir: Vec2, radius: f32, speed: f32) {
@@ -4024,15 +4117,15 @@ impl Arena {
 
     /// Compress gathered regular Fire around `center` into superheated, high-impulse Blue Fire!
     fn compress_fire_to_blue(&mut self, caster: usize, center: Vec2, into_orbit: bool) -> f32 {
-        if !self.spend_chi(caster, 7.5) {
-            self.benders[caster].fire_compress_charge = 0.95;
+        if !self.spend_chi(caster, 4.5) {
+            self.benders[caster].fire_compress_charge = 0.72;
             return 0.0;
         }
         self.benders[caster].fire_compress_charge = 0.0;
         let mut converted = 0usize;
         let r2 = 165.0 * 165.0;
         for p in &mut self.particles {
-            if p.kind == ParticleKind::Fire && (p.pos - center).len_sq() <= r2 && converted < 18 {
+            if p.kind == ParticleKind::Fire && (p.pos - center).len_sq() <= r2 && converted < 14 {
                 p.kind = ParticleKind::BlueFire;
                 p.owner = caster;
                 p.temp = 820.0;
@@ -4329,7 +4422,7 @@ impl Arena {
         instant_dmg
     }
 
-    fn carve_earth_block(&mut self, owner: usize, target_x: f32, w: f32, h: f32, dig_depth: f32, vel: Vec2) -> bool {
+    pub fn carve_earth_block(&mut self, owner: usize, target_x: f32, w: f32, h: f32, dig_depth: f32, vel: Vec2) -> bool {
         let x = target_x.clamp(STAGE_LEFT + 22.0, STAGE_RIGHT - 22.0);
         let col = (((x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
         if self.terrain_depth[col] >= MAX_DIG_DEPTH - 6.0 {
@@ -4338,7 +4431,7 @@ impl Arena {
         let spawn_y = FLOOR_Y + self.terrain_depth[col] - h * 0.5 - 4.0;
         self.terrain_depth[col] = (self.terrain_depth[col] + dig_depth).min(MAX_DIG_DEPTH);
         self.smooth_terrain_spikes();
-        let max_hp = (w * h * 0.036).max(26.0);
+        let max_hp = (w * h * 0.095).clamp(75.0, 480.0);
         let bpos = Vec2::new(STAGE_LEFT + (col as f32 + 0.5) * TERRAIN_COL_W, spawn_y);
 
         self.blocks.push(EarthBlock {
@@ -4732,6 +4825,43 @@ impl Arena {
                 let cx = ((x * (1.0 / GRID_CELL)).floor() as isize).clamp(0, (GRID_W - 1) as isize) as usize;
                 let cy = ((y * (1.0 / GRID_CELL)).floor() as isize).clamp(0, (GRID_H - 1) as isize) as usize;
                 (cx, cy, cy * GRID_W + cx)
+            }
+
+            #[inline(always)]
+            fn sustain_swirl_vel(pos: Vec2, center: Vec2, cur_vel: Vec2, target_r: f32, spring_k: f32, swirl: f32) -> Vec2 {
+                let to_c = center - pos;
+                let dist = to_c.len().max(0.5);
+                let n_in = to_c * (1.0 / dist);
+                let tang = Vec2::new(-n_in.y, n_in.x);
+                let rad_err = dist - target_r;
+                cur_vel * 0.82 + n_in * (rad_err * spring_k) + tang * swirl
+            }
+
+            #[inline(always)]
+            fn pick_sustain_field(
+                p_pos: Vec2,
+                nb: usize,
+                active: &[bool; 4],
+                fpos: &[Vec2; 4],
+                fr2: &[f32; 4],
+                pwr: &[f32; 4],
+                counts: &[u16; 4],
+            ) -> Option<usize> {
+                let mut best_dom = -1.0f32;
+                let mut best_bi = None;
+                for bi in 0..nb {
+                    if active[bi] && counts[bi] < MAX_SUSTAINED_PER_BENDER {
+                        let d2 = (p_pos - fpos[bi]).len_sq();
+                        if d2 <= fr2[bi] {
+                            let dom = pwr[bi] / (d2.sqrt() + 35.0);
+                            if dom > best_dom {
+                                best_dom = dom;
+                                best_bi = Some(bi);
+                            }
+                        }
+                    }
+                }
+                best_bi
             }
 
             #[inline]
@@ -5276,6 +5406,11 @@ impl Arena {
         let mut fs_charge = [0.0f32; 4];
         let mut fs_shape = [0usize; 4];
         let mut fs_counts = [0u16; 4];
+        let mut ar_active = [false; 4];
+        let mut ar_pos = [Vec2::ZERO; 4];
+        let mut ar_r2 = [0.0f32; 4];
+        let mut ar_vel = [Vec2::ZERO; 4];
+        let mut ar_counts = [0u16; 4];
         let mut pending_craters = [(0.0f32, 0.0f32, 0.0f32, CraterStyle::Kinetic); 4];
         let mut n_pending_craters = 0usize;
         for bi in 0..nb {
@@ -5297,6 +5432,11 @@ impl Arena {
             fs_comp[bi] = self.benders[bi].fire_compressing;
             fs_charge[bi] = self.benders[bi].fire_compress_charge;
             fs_shape[bi] = self.benders[bi].shape_mode;
+            ar_active[bi] = self.benders[bi].air_sustain_active;
+            ar_pos[bi] = self.benders[bi].air_sustain_pos;
+            let ar_r = self.benders[bi].air_sustain_radius * 1.35;
+            ar_r2[bi] = ar_r * ar_r;
+            ar_vel[bi] = self.benders[bi].air_sustain_vel;
         }
 
         #[derive(Clone, Copy)]
@@ -5337,23 +5477,23 @@ impl Arena {
                 let wind_v = self.wind.sample(p_pos_init);
                 let p_owner_init = self.particles[i].owner;
                 let owner_pos = b_pos[p_owner_init.min(nb.saturating_sub(1))];
-                let p_is_fire = matches!(self.particles[i].kind, ParticleKind::Fire | ParticleKind::BlueFire);
+                let p_kind_init = self.particles[i].kind;
+                let p_is_fire = matches!(p_kind_init, ParticleKind::Fire | ParticleKind::BlueFire);
+                let p_is_air = p_kind_init == ParticleKind::AirWave && !self.particles[i].is_scythe;
                 let p_orbit = self.particles[i].shield_orbit > 0.0;
 
-                // Check capture into active Fire Sustain magnetic containment field
+                // Check capture into active Fire or Air sustain containment field (strict per-bender quota!)
                 let mut captured_by: Option<usize> = None;
-                if p_is_fire && !p_orbit {
-                    let mut best_dom = -1.0f32;
-                    for bi in 0..nb {
-                        if fs_active[bi] {
-                            let d2 = (p_pos_init - fs_pos[bi]).len_sq();
-                            if d2 <= fs_r2[bi] {
-                                let dom = fs_pwr[bi] / (d2.sqrt() + 35.0);
-                                if dom > best_dom {
-                                    best_dom = dom;
-                                    captured_by = Some(bi);
-                                }
-                            }
+                if !p_orbit {
+                    if p_is_fire {
+                        captured_by = pick_sustain_field(p_pos_init, nb, &fs_active, &fs_pos, &fs_r2, &fs_pwr, &fs_counts);
+                        if let Some(cap_bi) = captured_by {
+                            fs_counts[cap_bi] += 1;
+                        }
+                    } else if p_is_air {
+                        captured_by = pick_sustain_field(p_pos_init, nb, &ar_active, &ar_pos, &ar_r2, &fs_pwr, &ar_counts);
+                        if let Some(cap_bi) = captured_by {
+                            ar_counts[cap_bi] += 1;
                         }
                     }
                 }
@@ -5362,9 +5502,8 @@ impl Arena {
                 if let Some(cap_bi) = captured_by {
                     p.owner = cap_bi;
                     p.sustained = true;
-                    // Freeze / continuously refresh lifetime while held inside the magnetic sustain field!
+                    // Freeze / continuously refresh lifetime while held inside the containment field!
                     p.ttl = p.ttl.max(2.4);
-                    fs_counts[cap_bi] += 1;
                 } else {
                     p.sustained = false;
                     if !(matches!(p.kind, ParticleKind::Water | ParticleKind::EarthShard | ParticleKind::Mud | ParticleKind::Steam) && p.shield_orbit <= 0.0) {
@@ -5439,7 +5578,6 @@ impl Arena {
                 }
                 ParticleKind::Fire | ParticleKind::BlueFire => {
                     if let Some(cap_bi) = captured_by {
-                        let c = fs_pos[cap_bi];
                         let target_r = if fs_comp[cap_bi] {
                             (34.0 * (1.0 - 0.72 * fs_charge[cap_bi])).max(8.0)
                         } else if fs_shape[cap_bi] == 2 {
@@ -5449,14 +5587,9 @@ impl Arena {
                         } else {
                             24.0
                         };
-                        let to_c = c - p.pos;
-                        let dist = to_c.len().max(0.5);
-                        let n_in = to_c * (1.0 / dist);
-                        let tang = Vec2::new(-n_in.y, n_in.x);
-                        let rad_err = dist - target_r;
                         let spring_k = if fs_comp[cap_bi] { 32.0 } else { 19.0 };
                         let swirl = if fs_comp[cap_bi] { 340.0 + 180.0 * fs_charge[cap_bi] } else { 220.0 };
-                        let target_vel = fs_vel[cap_bi] * 0.82 + n_in * (rad_err * spring_k) + tang * swirl;
+                        let target_vel = sustain_swirl_vel(p.pos, fs_pos[cap_bi], fs_vel[cap_bi], target_r, spring_k, swirl);
                         p.vel += (target_vel - p.vel) * (15.0 * DT).min(1.0);
                     } else {
                         let buoy = if p.kind == ParticleKind::BlueFire { 165.0 } else { 130.0 };
@@ -5466,8 +5599,18 @@ impl Arena {
                     }
                 }
                 ParticleKind::AirWave => {
-                    p.radius = (p.radius + 3.0 * DT).min(11.5);
-                    p.vel = p.vel * 0.991;
+                    if let Some(cap_bi) = captured_by {
+                        let overdrive = fs_pwr[cap_bi] > 1.3;
+                        let target_r = if overdrive { 24.0 } else { 32.0 };
+                        let spring_k = if overdrive { 28.0 } else { 20.0 };
+                        let swirl = if overdrive { 320.0 } else { 245.0 };
+                        let target_vel = sustain_swirl_vel(p.pos, ar_pos[cap_bi], ar_vel[cap_bi], target_r, spring_k, swirl);
+                        p.vel += (target_vel - p.vel) * (15.0 * DT).min(1.0);
+                        p.radius = (p.radius + 1.5 * DT).clamp(8.5, 11.2);
+                    } else {
+                        p.radius = (p.radius + 3.0 * DT).min(11.5);
+                        p.vel = p.vel * 0.991;
+                    }
                 }
                 ParticleKind::Steam => {
                     p.vel.y = (p.vel.y - 42.0 * DT).max(-95.0);
@@ -5639,13 +5782,16 @@ impl Arena {
                                         ));
                                     }
                                 } else if !blk.is_obsidian {
-                                    blk.heat += if p_kind == ParticleKind::BlueFire { 0.34 } else { 0.085 };
-                                    blk.hp -= if p_kind == ParticleKind::BlueFire { 16.0 } else { 3.5 };
                                     if p_kind == ParticleKind::BlueFire {
+                                        blk.heat += 0.22;
+                                        blk.hp -= 12.0;
                                         blk.vel += p_vel * (0.045 / blk.mass());
+                                    } else {
+                                        // Regular fire only heats solid rock without chipping stone durability
+                                        blk.heat += 0.045;
                                     }
                                 } else if p_kind == ParticleKind::BlueFire {
-                                    blk.hp -= 7.0;
+                                    blk.hp -= 4.5;
                                 }
                                 if (blk.heat >= 1.0 || blk.hp <= 0.0) && p_owner < 2 {
                                     rewards[p_owner] += 0.15;
@@ -5693,8 +5839,9 @@ impl Arena {
                                         let arm = p_pos - blk.pos;
                                         let torque = (arm.x * rel_v.y - arm.y * rel_v.x) * (0.00018 / mass);
                                         blk.ang_vel = (blk.ang_vel + torque).clamp(-9.0, 9.0);
-                                        if rel_spd > 260.0 {
-                                            blk.hp -= if blk.is_ice { 2.2 } else { 1.2 };
+                                        if rel_spd > 430.0 {
+                                            let dmg = ((rel_spd - 430.0) * 0.015).clamp(0.4, 2.8);
+                                            blk.hp -= if blk.is_ice { dmg * 1.4 } else { dmg };
                                         }
                                         let rel_n_blk = (blk.vel - p_vel).dot(n).max(0.0);
                                         self.particles[i].vel = blk.vel * 0.85
@@ -5742,7 +5889,9 @@ impl Arena {
                                         let rel_v = p_vel - blk.vel;
                                         let rel_spd = rel_v.len();
                                         let mass = blk.mass();
-                                        blk.hp -= 4.0 + rel_spd * 0.015;
+                                        if rel_spd > 160.0 {
+                                            blk.hp -= ((rel_spd - 160.0) * 0.025).clamp(1.0, 8.0);
+                                        }
                                         blk.vel += rel_v * (0.085 / mass).min(0.22);
                                         self.particles[i].stress += 0.22 + (rel_spd / 420.0).min(0.95);
                                         if self.particles[i].stress >= 1.0 {
@@ -5759,8 +5908,8 @@ impl Arena {
                                         // IceShard rigid crystal impact & chip
                                         let rel_v = p_vel - blk.vel;
                                         let rel_spd = rel_v.len();
-                                        if rel_spd > 180.0 {
-                                            blk.hp -= 3.2;
+                                        if rel_spd > 300.0 {
+                                            blk.hp -= 2.0;
                                         }
                                         blk.vel += rel_v * (0.04 / blk.mass());
                                         self.particles[i].pos += n * push_d;
@@ -5775,8 +5924,8 @@ impl Arena {
                                 let spd = p_vel.len();
                                 self.particles[i].vel = blk.vel * 0.75 + n * (spd * 0.38).max(45.0);
                                 blk.vel += p_vel * (0.04 / blk.mass());
-                                if spd > 260.0 {
-                                    blk.hp -= 3.0;
+                                if spd > 360.0 {
+                                    blk.hp -= 2.5;
                                 }
                                 break;
                             }
@@ -5993,6 +6142,7 @@ impl Arena {
         }
         for bi in 0..nb {
             self.benders[bi].fire_sustain_count = fs_counts[bi];
+            self.benders[bi].air_sustain_count = ar_counts[bi];
             if b_water_cnt[bi] > 0.0 && self.benders[bi].is_alive() {
                 let n_drop = b_water_cnt[bi];
                 let avg_w = b_water_sum_v[bi] * (1.0 / n_drop);
@@ -6057,7 +6207,7 @@ impl Arena {
                 let mut pi = self.particles[i].pos;
                 let oi = self.particles[i].owner;
                 let orb_i = self.particles[i].shield_orbit > 0.0;
-                let compat = compat_mask(ki, orb_i);
+                let compat = compat_mask(ki, orb_i || self.particles[i].sustained);
                 let cell = cell_u16 as usize;
                 let cy = cell / GRID_W;
                 let cx = cell - cy * GRID_W;
@@ -6157,12 +6307,13 @@ impl Arena {
                             }
                         }
 
-                        // 1a. Sustained Fire Magnetic Field acts as a moving thermal shield!
+                        // 1a. Sustained Fire / Air Containment Field acts as a moving shield!
                         if oi != oj && (sus_i || sus_j) && !(sus_i && sus_j) {
                             let (sh_idx, atk_idx) = if sus_i { (i, j) } else { (j, i) };
                             let sh_kind = self.particles[sh_idx].kind;
                             let sh_owner = self.particles[sh_idx].owner;
                             let sh_pos = self.particles[sh_idx].pos;
+                            let sh_vel = self.particles[sh_idx].vel;
                             let atk_kind = self.particles[atk_idx].kind;
                             if matches!(sh_kind, ParticleKind::Fire | ParticleKind::BlueFire) {
                                 match atk_kind {
@@ -6201,6 +6352,30 @@ impl Arena {
                                     ParticleKind::AirWave | ParticleKind::Fire => {
                                         part_alive[atk_idx] = false;
                                         self.spawn_vfx_burst(sh_pos, [255, 188, 72], 2, 130.0);
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            } else if sh_kind == ParticleKind::AirWave {
+                                let out = (self.particles[atk_idx].pos - sh_pos).normalized();
+                                match atk_kind {
+                                    ParticleKind::Fire => {
+                                        part_alive[atk_idx] = false;
+                                        self.spawn_vfx_burst(sh_pos, [214, 248, 255], 2, 130.0);
+                                        if sh_owner < 2 { rewards[sh_owner] += 0.05; }
+                                        continue;
+                                    }
+                                    ParticleKind::BlueFire => {
+                                        part_alive[sh_idx] = false;
+                                        self.particles[atk_idx].vel = self.particles[atk_idx].vel * 0.52 + out * 240.0;
+                                        if sh_owner < 2 { rewards[sh_owner] += 0.06; }
+                                        continue;
+                                    }
+                                    ParticleKind::Water | ParticleKind::Ice | ParticleKind::IceShard | ParticleKind::EarthShard => {
+                                        self.particles[atk_idx].vel = out * 350.0 + sh_vel * 0.35;
+                                        self.particles[atk_idx].owner = sh_owner;
+                                        self.spawn_vfx_burst(sh_pos, [196, 242, 255], 3, 145.0);
+                                        if sh_owner < 2 { rewards[sh_owner] += 0.06; }
                                         continue;
                                     }
                                     _ => {}
@@ -6628,7 +6803,7 @@ impl Arena {
                 if owner < 2 { rewards[owner] += dmg * 0.10; }
                 if target < 2 { rewards[target] -= dmg * 0.07; }
                 self.blocks[i].vel = self.blocks[i].vel * 0.32;
-                self.blocks[i].hp -= 10.0;
+                self.blocks[i].hp -= 4.0;
                 if self.visual_fx {
                     self.screen_shake = (self.screen_shake + 4.0).min(9.0);
                     self.spawn_vfx_burst(b_pos, [162, 126, 90], 7, 190.0);
@@ -6657,8 +6832,12 @@ impl Arena {
                         self.blocks[j].vel += n * (imp / mj);
                         self.blocks[i].ang_vel += n.y * 1.5;
                         self.blocks[j].ang_vel -= n.y * 1.5;
-                        self.blocks[i].hp -= 3.5;
-                        self.blocks[j].hp -= 3.5;
+                        // Only high-velocity collisions damage blocks (gentle stacking deals 0!)
+                        if -sep > 220.0 {
+                            let hit_dmg = ((-sep - 220.0) * 0.045).min(24.0);
+                            self.blocks[i].hp -= hit_dmg;
+                            self.blocks[j].hp -= hit_dmg;
+                        }
                         let avg_h = (self.blocks[i].heat + self.blocks[j].heat) * 0.5;
                         self.blocks[i].heat = avg_h;
                         self.blocks[j].heat = avg_h;

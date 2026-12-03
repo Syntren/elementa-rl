@@ -160,7 +160,7 @@ impl Element {
             Element::Air => [
                 "Rest",
                 "Air Blast >",
-                "Air Pull <",
+                "Air Pull / Sustain <",
                 "Air Gust >",
                 "Air Ring Shield",
                 "Air Vortex",
