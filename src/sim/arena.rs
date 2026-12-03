@@ -682,6 +682,230 @@ impl Arena {
         a
     }
 
+    /// Deterministic heavy-combat fixture (~280 particles, shields, blocks, vortices, wind, dual cursors)
+    /// used consistently by Criterion and CLI performance benchmarks.
+    pub fn heavy_combat_fixture(visual_fx: bool) -> Self {
+        let mut a = Self::new(Element::Water, Element::Fire, visual_fx);
+        a.benders[0].pos = Vec2::new(760.0, FLOOR_Y - BENDER_H * 0.5);
+        a.benders[1].pos = Vec2::new(1160.0, FLOOR_Y - BENDER_H * 0.5);
+
+        for i in 0..80 {
+            let cluster = if i < 40 { 790.0 } else { 1120.0 };
+            let x = cluster + ((i % 10) as f32 - 4.5) * 14.0;
+            let y = FLOOR_Y - 12.0 - ((i / 10) % 4) as f32 * 14.0;
+            let mut p = ElemParticle::new(
+                if i < 40 { 0 } else { 1 },
+                ParticleKind::Water,
+                Vec2::new(x, y),
+                Vec2::new(((i % 5) as f32 - 2.0) * 45.0, -30.0),
+                8.2,
+                12.0,
+            );
+            if i < 6 {
+                p.owner = 0;
+                p.shield_orbit = 2.5;
+                p.orbit_angle = i as f32 * 1.047;
+            }
+            a.particles.push(p);
+        }
+        for i in 0..40 {
+            let x = 840.0 + (i as f32) * 7.5;
+            let y = 640.0 + ((i % 5) as f32 - 2.0) * 22.0;
+            a.particles.push(ElemParticle::new(
+                i % 2,
+                ParticleKind::AirWave,
+                Vec2::new(x, y),
+                Vec2::new(if i % 2 == 0 { 220.0 } else { -220.0 }, -15.0),
+                9.5,
+                2.0,
+            ));
+        }
+        for i in 0..40 {
+            let x = 780.0 + (i as f32) * 9.5;
+            let y = FLOOR_Y - 18.0 - (i % 4) as f32 * 16.0;
+            let mut p = ElemParticle::new(
+                i % 2,
+                ParticleKind::EarthShard,
+                Vec2::new(x, y),
+                Vec2::new(((i % 7) as f32 - 3.0) * 50.0, -60.0),
+                7.8,
+                9999.0,
+            );
+            if i < 6 {
+                p.owner = 1;
+                p.shield_orbit = 2.5;
+                p.orbit_angle = i as f32 * 1.047;
+            }
+            a.particles.push(p);
+        }
+        for i in 0..40 {
+            let x = 820.0 + (i as f32) * 8.0;
+            let y = 680.0 + (i % 4) as f32 * 18.0;
+            a.particles.push(ElemParticle::new(
+                1,
+                ParticleKind::Fire,
+                Vec2::new(x, y),
+                Vec2::new(-180.0, -40.0),
+                8.8,
+                2.5,
+            ));
+        }
+        for i in 0..20 {
+            let x = 880.0 + (i as f32) * 10.0;
+            let y = 660.0 + (i % 3) as f32 * 18.0;
+            let mut p = ElemParticle::new(
+                1,
+                ParticleKind::BlueFire,
+                Vec2::new(x, y),
+                Vec2::new(-210.0, -25.0),
+                9.0,
+                2.5,
+            );
+            if i < 5 {
+                p.shield_orbit = 2.4;
+                p.orbit_angle = i as f32 * 1.256;
+            }
+            a.particles.push(p);
+        }
+        for i in 0..20 {
+            a.particles.push(ElemParticle::new(
+                0,
+                ParticleKind::Ice,
+                Vec2::new(810.0 + i as f32 * 15.0, 710.0 + (i % 3) as f32 * 12.0),
+                Vec2::new(160.0, -10.0),
+                8.4,
+                4.5,
+            ));
+        }
+        for i in 0..24 {
+            a.particles.push(ElemParticle::new(
+                i % 2,
+                ParticleKind::Steam,
+                Vec2::new(830.0 + i as f32 * 12.0, 560.0 + (i % 4) as f32 * 14.0),
+                Vec2::new(0.0, -40.0),
+                12.0,
+                4.0,
+            ));
+        }
+        for i in 0..16 {
+            a.particles.push(ElemParticle::new(
+                0,
+                ParticleKind::Mud,
+                Vec2::new(870.0 + i as f32 * 12.0, FLOOR_Y - 12.0),
+                Vec2::ZERO,
+                8.4,
+                5.0,
+            ));
+        }
+        for i in 0..10 {
+            a.blocks.push(EarthBlock {
+                owner: i % 2,
+                pos: Vec2::new(720.0 + i as f32 * 52.0, FLOOR_Y - 32.0 - (i % 3) as f32 * 45.0),
+                vel: Vec2::new(((i % 3) as f32 - 1.0) * 85.0, -20.0),
+                w: 44.0,
+                h: 44.0,
+                angle: ((i % 5) as f32 - 2.0) * 0.14,
+                ang_vel: 0.4,
+                hp: 55.0,
+                max_hp: 55.0,
+                heat: if i % 3 == 0 { 0.65 } else { 0.0 },
+                ttl: 12.0,
+                is_ice: i == 9,
+                wet: if i % 2 == 0 { 0.5 } else { 0.0 },
+                is_obsidian: false,
+            });
+        }
+        a.vortices.push(AirVortex {
+            owner: 0,
+            pos: Vec2::new(920.0, 660.0),
+            pull: true,
+            radius: 120.0,
+            ttl: 3.0,
+            on_fire: true,
+        });
+        a.vortices.push(AirVortex {
+            owner: 1,
+            pos: Vec2::new(1020.0, 660.0),
+            pull: false,
+            radius: 115.0,
+            ttl: 3.0,
+            on_fire: false,
+        });
+        a.storm_clouds.push(StormCloud {
+            owner: 1,
+            pos: Vec2::new(960.0, 480.0),
+            radius: 135.0,
+            ttl: 6.0,
+            strike_cd: 0.8,
+        });
+        a.mist_clouds.push(MistCloud {
+            owner: 0,
+            pos: Vec2::new(950.0, 690.0),
+            radius: 140.0,
+            ttl: 3.5,
+        });
+        a.fire_mines.push(FireMine {
+            owner: 1,
+            pos: Vec2::new(900.0, FLOOR_Y - 16.0),
+            ttl: 6.0,
+        });
+        a.wind.add_impulse(Vec2::new(960.0, 680.0), Vec2::new(260.0, -90.0), 220.0);
+        if visual_fx {
+            a.bolts.push(LightningBolt {
+                points: vec![
+                    Vec2::new(960.0, 480.0),
+                    Vec2::new(940.0, 610.0),
+                    Vec2::new(975.0, 740.0),
+                ],
+                life: 0.25,
+            });
+            for k in 0..32 {
+                a.vfx.push(VfxSpark {
+                    pos: Vec2::new(860.0 + k as f32 * 6.0, 700.0),
+                    vel: Vec2::new(((k % 5) as f32 - 2.0) * 40.0, -60.0),
+                    color: [255, 180, 64],
+                    size: 3.5,
+                    life: 0.35,
+                    max_life: 0.35,
+                    gravity_scale: 0.45,
+                });
+            }
+        }
+        a
+    }
+
+    /// Dual-cursor heavy-combat actions matching `heavy_combat_fixture`.
+    pub fn heavy_combat_actions() -> [Action; 2] {
+        [
+            Action {
+                move_dir: 2,
+                jump: 0,
+                cursor_angle: 0,
+                cursor_range: 1,
+                cursor_power: 2,
+                bend_mode: 2,
+                left_angle: 1,
+                left_range: 2,
+                left_power: 1,
+                left_mode: 1,
+                shape_mode: 2,
+            },
+            Action {
+                move_dir: 0,
+                jump: 0,
+                cursor_angle: 6,
+                cursor_range: 1,
+                cursor_power: 2,
+                bend_mode: 1,
+                left_angle: 5,
+                left_range: 2,
+                left_power: 1,
+                left_mode: 2,
+                shape_mode: 2,
+            },
+        ]
+    }
+
     pub fn setup_biome(&mut self) {
         self.terrain_depth = [0.0; TERRAIN_COLS];
         self.surface_scorch = [0.0; TERRAIN_COLS];

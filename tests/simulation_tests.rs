@@ -1,5 +1,5 @@
 use elementa_rl::rl::BrainPool;
-use elementa_rl::sim::{Action, Arena, ElemParticle, Element, ParticleKind, Vec2};
+use elementa_rl::sim::{Action, Arena, EarthBlock, ElemParticle, Element, ParticleKind, Vec2};
 use elementa_rl::tournament::run_video_tournament;
 
 #[test]
@@ -571,7 +571,7 @@ fn v013_dual_cursor_weight_surgery_wet_status_and_muon_work() {
 
 #[test]
 fn v014_steam_persistence_condense_wet_ground_melt_and_heat_drain_work() {
-    use elementa_rl::sim::{Action, Arena, EarthBlock, ElemParticle, Element, ParticleKind, Vec2, FLOOR_Y, STAGE_LEFT, TERRAIN_COL_W};
+    use elementa_rl::sim::{Action, Arena, EarthBlock, ElemParticle, Element, ParticleKind, Vec2, STAGE_LEFT, TERRAIN_COL_W};
 
     // 1. Steam persists inside screen bounds (does NOT vanish from ttl!)
     let mut arena = Arena::new(Element::Water, Element::Fire, false);
@@ -728,8 +728,6 @@ fn v016_flick_dual_synergy_counter_bend_shape_and_tilt_work() {
 
 #[test]
 fn mud_fusion_and_extraction_conserve_earth_shards() {
-    use elementa_rl::sim::{Action, Arena, ElemParticle, Element, ParticleKind, Vec2};
-
     let mut arena = Arena::new(Element::Water, Element::Earth, false);
     arena.particles.clear();
     let origin = arena.benders[0].pos + Vec2::new(80.0, -10.0);
@@ -748,4 +746,285 @@ fn mud_fusion_and_extraction_conserve_earth_shards() {
     }
     let total_earth = arena.particles.iter().filter(|p| matches!(p.kind, ParticleKind::EarthShard | ParticleKind::Mud)).count();
     assert!(total_earth <= 1, "EarthShard count must NEVER duplicate during repeated Mud extraction (got {})!", total_earth);
+}
+
+#[test]
+fn dual_cursor_simultaneous_bending_and_all_element_synergies() {
+    // 1. Both Right and Left hands execute independently (Water R=Wave, L=Far Mist Veil -> Water + Steam)
+    let mut a = Arena::new(Element::Water, Element::Fire, false);
+    let act = Action {
+        move_dir: 1,
+        jump: 0,
+        cursor_angle: 0,
+        cursor_range: 1,
+        cursor_power: 1,
+        bend_mode: 1,
+        left_angle: 6,
+        left_range: 2,
+        left_power: 1,
+        left_mode: 4,
+        shape_mode: 0,
+    };
+    a.step([act, Action::default()]);
+    assert!(a.particles.iter().any(|p| p.kind == ParticleKind::Water), "Right hand should cast Water Wave");
+    assert!(a.particles.iter().any(|p| p.kind == ParticleKind::Steam) && !a.mist_clouds.is_empty(), "Left hand should simultaneously cast Mist Veil");
+
+    // 2. Dual-hand synergy compression for Water (Hydro Lance), Fire (Solar Sphere), Air (Grav Orb), Avatar (Elemental Nova)
+    for (elem, min_vortices) in [
+        (Element::Water, 0),
+        (Element::Fire, 0),
+        (Element::Air, 1),
+        (Element::Avatar, 0),
+    ] {
+        let mut syn = Arena::new(elem, Element::Earth, false);
+        let converge = Action {
+            move_dir: 1,
+            jump: 0,
+            cursor_angle: 0,
+            cursor_range: 1,
+            cursor_power: 1,
+            bend_mode: 1,
+            left_angle: 0,
+            left_range: 1,
+            left_power: 1,
+            left_mode: 1,
+            shape_mode: 0,
+        };
+        syn.step([converge, Action::default()]);
+        assert!(syn.benders[0].synergy_cd > 0.5, "{:?} synergy compression must trigger", elem);
+        assert!(syn.vortices.len() >= min_vortices);
+        if elem != Element::Air {
+            assert!(!syn.particles.is_empty(), "{:?} synergy must emit compressed particles", elem);
+        }
+    }
+}
+
+#[test]
+fn cursor_flick_inertia_magnetism_and_particle_counter_bend() {
+    let mut arena = Arena::new(Element::Water, Element::Water, false);
+    arena.particles.clear();
+
+    // First tick: aim straight up (angle 3) with pull; Second tick: flick right (angle 0) with pull!
+    let aim_up = Action {
+        cursor_angle: 3,
+        cursor_range: 1,
+        cursor_power: 2,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    let flick_right = Action {
+        cursor_angle: 0,
+        cursor_range: 1,
+        cursor_power: 2,
+        bend_mode: 2,
+        ..Default::default()
+    };
+    arena.step([aim_up, Action::default()]);
+    // Place an enemy Water particle right at cursor_pos of bender 0 so counter-bend hijack + flick inertia apply!
+    let target_pt = arena.benders[0].pos + Vec2::new(96.0, 0.0);
+    arena.particles.clear();
+    arena.particles.push(ElemParticle::new(1, ParticleKind::Water, target_pt + Vec2::new(10.0, 0.0), Vec2::ZERO, 8.2, 10.0));
+    arena.step([flick_right, Action::default()]);
+
+    assert!(arena.benders[0].cursor_vel.len() > 100.0 && arena.benders[0].cursor_vel.len() <= 901.0);
+    let p = arena.particles.iter().find(|p| p.kind == ParticleKind::Water).expect("Water particle exists");
+    assert_eq!(p.owner, 0, "Counter-bend magnetism should hijack enemy Water particle");
+    assert!(p.vel.x > 0.0, "Flick inertia & magnetism should pull/fling Water right (vx={})", p.vel.x);
+}
+
+#[test]
+fn flow_shape_modifiers_lance_wall_ring_differ_distinctly() {
+    let run_shape = |shape_mode: usize| -> Vec<ElemParticle> {
+        let mut a = Arena::new(Element::Fire, Element::Water, false);
+        a.particles.clear();
+        let act = Action {
+            cursor_angle: 0,
+            cursor_range: 1,
+            cursor_power: 1,
+            bend_mode: 3,
+            shape_mode,
+            ..Default::default()
+        };
+        a.step([act, Action::default()]);
+        a.particles
+    };
+    let p_lance = run_shape(0);
+    let p_wall = run_shape(1);
+    let p_ring = run_shape(2);
+
+    let y_span = |ps: &[ElemParticle]| -> f32 {
+        let min_y = ps.iter().map(|p| p.pos.y).fold(f32::INFINITY, f32::min);
+        let max_y = ps.iter().map(|p| p.pos.y).fold(f32::NEG_INFINITY, f32::max);
+        max_y - min_y
+    };
+    assert!(y_span(&p_wall) > y_span(&p_lance) + 20.0, "Wall shape must spread vertically wider than Lance");
+    let min_vx_ring = p_ring.iter().map(|p| p.vel.x).fold(f32::INFINITY, f32::min);
+    let max_vx_ring = p_ring.iter().map(|p| p.vel.x).fold(f32::NEG_INFINITY, f32::max);
+    assert!(max_vx_ring - min_vx_ring > 200.0, "Ring shape must impart tangential spin velocities");
+}
+
+#[test]
+fn particle_shields_intercept_projectiles_and_blocks() {
+    // 1. Orbiting Water shield intercepts hostile Fire particle
+    let mut a = Arena::new(Element::Water, Element::Fire, false);
+    let p0 = a.benders[0].pos;
+    let mut sh = ElemParticle::new(0, ParticleKind::Water, p0 + Vec2::new(45.0, 0.0), Vec2::ZERO, 8.0, 4.0);
+    sh.shield_orbit = 3.0;
+    a.particles.push(sh);
+    a.particles.push(ElemParticle::new(1, ParticleKind::Fire, p0 + Vec2::new(50.0, 0.0), Vec2::new(-300.0, 0.0), 8.5, 2.0));
+    a.step([Action::default(), Action::default()]);
+    assert!(
+        a.particles.iter().any(|p| p.kind == ParticleKind::Steam),
+        "Orbiting Water shield must intercept & steam hostile Fire particle"
+    );
+
+    // 2. Orbiting BlueFire shield deflects fast enemy EarthBlock
+    let mut b = Arena::new(Element::Fire, Element::Earth, false);
+    let bp = b.benders[0].pos;
+    let mut bf = ElemParticle::new(0, ParticleKind::BlueFire, bp + Vec2::new(45.0, 0.0), Vec2::ZERO, 9.0, 4.0);
+    bf.shield_orbit = 3.0;
+    b.particles.push(bf);
+    b.blocks.push(EarthBlock {
+        owner: 1,
+        pos: bp + Vec2::new(48.0, 0.0),
+        vel: Vec2::new(-400.0, 0.0),
+        w: 44.0,
+        h: 44.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 60.0,
+        max_hp: 60.0,
+        heat: 0.0,
+        ttl: 8.0,
+        is_ice: false,
+        wet: 0.0,
+        is_obsidian: false,
+    });
+    b.step([Action::default(), Action::default()]);
+    assert_eq!(b.blocks[0].owner, 0, "BlueFire shield must deflect & reclaim enemy EarthBlock");
+    assert!(b.blocks[0].vel.x > 0.0, "Deflected EarthBlock must bounce outward");
+}
+
+#[test]
+fn controlled_water_lift_no_bounce_pit_ejection_and_no_debris_dupe() {
+    // 1. Lifting upward water smoothly lifts bender upward without wild jumping when stationary
+    let mut aw = Arena::new(Element::Water, Element::Fire, false);
+    aw.benders[0].pos = Vec2::new(760.0, 520.0);
+    aw.benders[0].vel = Vec2::ZERO;
+    let fy = aw.benders[0].foot_y();
+    for i in 0..6 {
+        aw.particles.push(ElemParticle::new(
+            0,
+            ParticleKind::Water,
+            Vec2::new(745.0 + i as f32 * 6.0, fy + 8.0),
+            Vec2::new(0.0, -240.0),
+            8.0,
+            5.0,
+        ));
+    }
+    aw.step([Action::default(), Action::default()]);
+    assert!(aw.benders[0].riding_element);
+    assert!(aw.benders[0].vel.y < -20.0 && aw.benders[0].vel.y > -300.0, "Controlled water lift must smoothly carry bender upward (vy={})", aw.benders[0].vel.y);
+
+    // 2. Sideways pit-wall ejection keeps bender above solid soil surface
+    let mut ae = Arena::new(Element::Earth, Element::Water, false);
+    ae.benders[0].pos = Vec2::new(960.0, elementa_rl::sim::FLOOR_Y + 60.0);
+    ae.benders[0].vel = Vec2::ZERO;
+    ae.step([Action::default(), Action::default()]);
+    assert!(
+        ae.benders[0].foot_y() <= elementa_rl::sim::FLOOR_Y + 0.1,
+        "Bender embedded inside solid soil column must be safely ejected upward"
+    );
+
+    // 3. Small EarthBlock (w <= 30) shatter does NOT duplicate into extra debris EarthBlocks
+    ae.blocks.clear();
+    ae.blocks.push(EarthBlock {
+        owner: 0,
+        pos: Vec2::new(960.0, 600.0),
+        vel: Vec2::ZERO,
+        w: 22.0,
+        h: 20.0,
+        angle: 0.0,
+        ang_vel: 0.0,
+        hp: 0.0,
+        max_hp: 16.0,
+        heat: 0.0,
+        ttl: 3.0,
+        is_ice: false,
+        wet: 0.0,
+        is_obsidian: false,
+    });
+    ae.step([Action::default(), Action::default()]);
+    assert!(ae.blocks.is_empty(), "Small debris EarthBlock (w<=30) must not spawn duplicate sub-blocks on shatter");
+}
+
+#[test]
+fn rl_saved_brain_json_colab_compat_and_sensei_levels() {
+    use elementa_rl::rl::trainer::SavedBrain;
+    use elementa_rl::sim::TeacherLevel;
+
+    let mut pool = BrainPool::new();
+    let _ = pool.pretrain_from_sensei(256, 2, TeacherLevel::Novice);
+    let _ = pool.pretrain_from_sensei(256, 2, TeacherLevel::Tactician);
+
+    // Colab notebook expects JSON with keys "element", "net", "stats" -> "reward_history", "winrate_history"
+    let saved = SavedBrain {
+        element: Element::Water,
+        net: pool.nets[0].clone(),
+        stats: pool.stats[0].clone(),
+    };
+    let json = serde_json::to_string(&saved).expect("Serialize SavedBrain");
+    let v: serde_json::Value = serde_json::from_str(&json).expect("Parse JSON");
+    assert_eq!(v["element"], "Water");
+    assert!(v["stats"]["reward_history"].is_array());
+    assert!(v["stats"]["winrate_history"].is_array());
+    let roundtrip: SavedBrain = serde_json::from_str(&json).expect("Deserialize SavedBrain");
+    assert!(roundtrip.net.matches_current_arch());
+
+    // Turbo Neuron Inspector trace check
+    let arena = Arena::heavy_combat_fixture(false);
+    let obs = arena.observe_with_memory(0);
+    let trace = roundtrip.net.forward_trace(&obs);
+    assert!(trace.h1.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    assert!(trace.h2.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    assert!(trace.probs.value.is_finite());
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn gui_rendering_day_evening_night_air_and_podium() {
+    use elementa_rl::sim::{Bender, BENDER_H, FLOOR_Y};
+    use elementa_rl::ui::renderer::{draw_arena, draw_podium_ceremony, TimeOfDay};
+
+    let arena = Arena::heavy_combat_fixture(true);
+    let ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 840.0))),
+        ..Default::default()
+    };
+
+    for tod in [TimeOfDay::Day, TimeOfDay::Evening, TimeOfDay::Night] {
+        let out = ctx.run(raw_input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                draw_arena(ui.painter(), rect, &arena, 1.25, 0.5, 2, 1, Some("TEST"), tod);
+            });
+        });
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!prims.is_empty(), "draw_arena({:?}) must emit render primitives", tod);
+    }
+
+    let medalists = [
+        Bender::new(Element::Fire, Vec2::new(960.0, FLOOR_Y - 210.0 - BENDER_H * 0.5), 1.0),
+        Bender::new(Element::Water, Vec2::new(765.0, FLOOR_Y - 140.0 - BENDER_H * 0.5), 1.0),
+        Bender::new(Element::Air, Vec2::new(1155.0, FLOOR_Y - 100.0 - BENDER_H * 0.5), -1.0),
+    ];
+    let out = ctx.run(raw_input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            draw_podium_ceremony(ui.painter(), rect, &arena, &medalists, "Fenix", 4.0, 4.0, TimeOfDay::Night);
+        });
+    });
+    let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+    assert!(!prims.is_empty(), "draw_podium_ceremony must emit render primitives");
 }
