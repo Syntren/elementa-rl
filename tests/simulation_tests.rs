@@ -1028,3 +1028,17 @@ fn gui_rendering_day_evening_night_air_and_podium() {
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
     assert!(!prims.is_empty(), "draw_podium_ceremony must emit render primitives");
 }
+
+#[test]
+fn fused_observe_both_matches_single_observe() {
+    let mut arena = Arena::heavy_combat_fixture(false);
+    arena.benders[0].mem = [0.25; 16];
+    arena.benders[1].mem = [-0.4; 16];
+    let s0 = arena.observe_with_memory(0);
+    let s1 = arena.observe_with_memory(1);
+    let (f0, f1) = arena.observe_both_with_memory();
+    for i in 0..s0.len() {
+        assert!((s0[i] - f0[i]).abs() < 1e-6, "obs0 mismatch at {}: {} vs {}", i, s0[i], f0[i]);
+        assert!((s1[i] - f1[i]).abs() < 1e-6, "obs1 mismatch at {}: {} vs {}", i, s1[i], f1[i]);
+    }
+}

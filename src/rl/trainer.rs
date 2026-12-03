@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 fn default_elo() -> f32 {
     1000.0
@@ -131,6 +132,7 @@ pub struct BrainPool {
     pub stats: [ElementStats; Element::COUNT],
     /// Rolling Hall-of-Fame historical snapshots (up to 6 per element) for League Self-Play.
     pub history_pool: [Vec<ActorCriticNet>; Element::COUNT],
+    history_arc: Arc<[Vec<ActorCriticNet>; Element::COUNT]>,
     /// Pairwise win-rate tracking `matchup_wins[a][b]` for PFSP opponent prioritization.
     pub matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
     pub matchup_games: [[u64; Element::COUNT]; Element::COUNT],
@@ -160,7 +162,8 @@ impl BrainPool {
         let nets = std::array::from_fn(|_| ActorCriticNet::new(&mut rng));
         let adams = std::array::from_fn(|i| nets[i].new_adam());
         let stats = std::array::from_fn(|_| ElementStats::default());
-        let history_pool = std::array::from_fn(|_| Vec::with_capacity(6));
+        let history_pool: [Vec<ActorCriticNet>; Element::COUNT] = std::array::from_fn(|_| Vec::with_capacity(6));
+        let history_arc = Arc::new(history_pool.clone());
         let mut ppo_cfg = PpoConfig::default();
         ppo_cfg.minibatch_size = minibatch_size.max(32);
 
@@ -194,6 +197,7 @@ impl BrainPool {
             adams,
             stats,
             history_pool,
+            history_arc,
             matchup_wins: [[0; Element::COUNT]; Element::COUNT],
             matchup_games: [[0; Element::COUNT]; Element::COUNT],
             best_elo: [1000.0; Element::COUNT],
@@ -261,10 +265,15 @@ impl BrainPool {
     /// Captures a frozen snapshot of the league so CPU workers can collect rollouts asynchronously
     /// while the GPU/CPU learner updates the previous batch (Double-Buffered APPO!).
     pub fn snapshot_for_rollout(&self) -> RolloutSnapshot {
+        let frozen_history = if (0..Element::COUNT).any(|i| self.history_pool[i].len() != self.history_arc[i].len()) {
+            Arc::new(self.history_pool.clone())
+        } else {
+            Arc::clone(&self.history_arc)
+        };
         RolloutSnapshot {
             frozen_elos: std::array::from_fn(|i| self.stats[i].elo),
-            frozen_nets: self.nets.clone(),
-            frozen_history: self.history_pool.clone(),
+            frozen_nets: Arc::new(self.nets.clone()),
+            frozen_history,
             matchup_wins: self.matchup_wins,
             matchup_games: self.matchup_games,
             pfsp_strength: self.pfsp_strength,
@@ -288,20 +297,26 @@ impl BrainPool {
         steps_per_env: usize,
     ) -> RolloutPackage {
         let frozen_elos = snap.frozen_elos;
-        let frozen_nets = &snap.frozen_nets;
-        let frozen_history = &snap.frozen_history;
+        let frozen_nets = snap.frozen_nets.as_ref();
+        let frozen_history = snap.frozen_history.as_ref();
         let gamma = snap.gamma;
         let lambda = snap.lambda;
         let bot_prob = (0.22 - (snap.total_env_steps as f32 / 3_000_000.0) * 0.17).clamp(0.05, 0.22);
         let decision_steps = (steps_per_env / ACTION_REPEAT).max(16);
 
         let mut plan_rng = rand::thread_rng();
-        let worker_plans: Vec<(Element, OpponentKind)> = (0..num_envs)
+        struct PlannedEnv {
+            e0: Element,
+            opp_kind: OpponentKind,
+            is_boss_rush: bool,
+        }
+
+        let mut planned: Vec<PlannedEnv> = (0..num_envs)
             .map(|env_id| {
                 let e0 = Element::from_index(env_id % Element::COUNT);
                 let opp_elem = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, e0, &mut plan_rng);
                 let roll: f32 = plan_rng.gen();
-                let opp = if roll < bot_prob {
+                let opp_kind = if roll < bot_prob {
                     OpponentKind::CurriculumBot(opp_elem)
                 } else if roll < bot_prob + 0.22 && !frozen_history[opp_elem.index()].is_empty() {
                     let h_idx = plan_rng.gen_range(0..frozen_history[opp_elem.index()].len());
@@ -309,16 +324,39 @@ impl BrainPool {
                 } else {
                     OpponentKind::Live(opp_elem)
                 };
-                (e0, opp)
+                let is_boss_rush = e0 == Element::Avatar && plan_rng.gen_bool(0.14);
+                PlannedEnv { e0, opp_kind, is_boss_rush }
             })
             .collect();
 
-        let worker_outputs: Vec<WorkerBatch> = worker_plans
+        // Schedule heaviest tasks (Boss3v1 4-fighter arenas) FIRST so no straggler stalls Rayon barriers,
+        // and only group into batch-4 chunks when num_envs >= 4 * hw_threads (keeping all CPU threads busy).
+        planned.sort_by_key(|p| (!p.is_boss_rush, p.e0.index()));
+        const MAX_CHUNK: usize = 4;
+        let hw_threads = rayon::current_num_threads().max(1);
+        let chunk_size = if num_envs >= hw_threads * MAX_CHUNK { MAX_CHUNK } else { 1 };
+        let plan_chunks: Vec<Vec<(Element, OpponentKind, bool)>> = planned
+            .chunks(chunk_size)
+            .map(|c| c.iter().map(|p| (p.e0, p.opp_kind, p.is_boss_rush)).collect())
+            .collect();
+
+        let worker_outputs: Vec<WorkerBatch> = plan_chunks
             .into_par_iter()
-            .map(|(initial_e0, initial_opp)| {
+            .map(|chunk| {
+                use crate::sim::NET_IN;
+                struct EnvSlot {
+                    e0: Element,
+                    opp_kind: OpponentKind,
+                    e1: Element,
+                    is_boss_rush: bool,
+                    arena: Arena,
+                    traj0: Vec<Transition>,
+                    traj1: Vec<Transition>,
+                }
+
                 let mut rng = rand::thread_rng();
                 let mut per_elem: [Vec<Transition>; Element::COUNT] =
-                    std::array::from_fn(|_| Vec::with_capacity(decision_steps));
+                    std::array::from_fn(|_| Vec::with_capacity(decision_steps * chunk.len()));
                 let mut wins = [0u64; Element::COUNT];
                 let mut losses = [0u64; Element::COUNT];
                 let mut draws = [0u64; Element::COUNT];
@@ -327,188 +365,276 @@ impl BrainPool {
                 let mut episodes = 0u64;
                 let mut physics_steps = 0u64;
 
-                let mut e0 = initial_e0;
-                let mut opp_kind = initial_opp;
-                let mut e1 = match opp_kind {
-                    OpponentKind::Live(e) | OpponentKind::Historical(e, _) | OpponentKind::CurriculumBot(e) => e,
-                };
-                let mut is_boss_rush = e0 == Element::Avatar && rng.gen_bool(0.14);
-                let mut arena = Arena::new(e0, e1, false);
-                if is_boss_rush {
-                    arena.reset_multi(BattleMode::Boss3v1, [Element::Water, Element::Earth, Element::Fire, Element::Avatar]);
-                }
-                let mut traj0: Vec<Transition> = Vec::with_capacity(decision_steps);
-                let mut traj1: Vec<Transition> = Vec::with_capacity(decision_steps);
+                let mut slots: Vec<EnvSlot> = chunk
+                    .into_iter()
+                    .map(|(e0, opp_kind, is_boss_rush)| {
+                        let e1 = match opp_kind {
+                            OpponentKind::Live(e) | OpponentKind::Historical(e, _) | OpponentKind::CurriculumBot(e) => e,
+                        };
+                        let mut arena = Arena::new(e0, e1, false);
+                        if is_boss_rush {
+                            arena.reset_multi(BattleMode::Boss3v1, [Element::Water, Element::Earth, Element::Fire, Element::Avatar]);
+                        }
+                        EnvSlot {
+                            e0,
+                            opp_kind,
+                            e1,
+                            is_boss_rush,
+                            arena,
+                            traj0: Vec::with_capacity(decision_steps),
+                            traj1: Vec::with_capacity(decision_steps),
+                        }
+                    })
+                    .collect();
+
+                let k_slots = slots.len();
+                let mut obs_buf: [[[f32; NET_IN]; 2]; MAX_CHUNK] = [[[0.0; NET_IN]; 2]; MAX_CHUNK];
+                let mut acts_res: [[Option<(crate::sim::Action, f32, f32)>; 2]; MAX_CHUNK] = [[None; 2]; MAX_CHUNK];
+                let mut world_acts: [[crate::sim::Action; 2]; MAX_CHUNK] = [[crate::sim::Action::default(); 2]; MAX_CHUNK];
 
                 for _ in 0..decision_steps {
-                    if is_boss_rush {
-                        let obs_a = arena.observe_with_memory(3);
-                        let (ca_a, lp_a, v_a, nm_a) = frozen_nets[Element::Avatar.index()].sample_action_mem(&obs_a, &arena.benders[3].mem, &mut rng);
-                        arena.benders[3].mem = nm_a;
-                        let mut acts = [crate::sim::Action::default(); 4];
-                        for bi in 0..3 {
-                            if arena.benders[bi].is_alive() {
-                                let ob = arena.observe_with_memory(bi);
-                                let el = arena.benders[bi].element.index();
-                                let (ca, _, _, nm) = frozen_nets[el].sample_action_mem(&ob, &arena.benders[bi].mem, &mut rng);
-                                arena.benders[bi].mem = nm;
-                                acts[bi] = arena.unmirror_action(bi, ca);
+                    // Bucket live 1v1 requests by Element index for batch-4 inference
+                    let mut buckets: [[(usize, usize); MAX_CHUNK * 2]; Element::COUNT] = [[(0, 0); MAX_CHUNK * 2]; Element::COUNT];
+                    let mut bucket_lens = [0usize; Element::COUNT];
+                    let mut has_1v1 = false;
+
+                    for s in 0..k_slots {
+                        if slots[s].is_boss_rush {
+                            let slot = &mut slots[s];
+                            let obs_a = slot.arena.observe_with_memory(3);
+                            let (ca_a, lp_a, v_a, nm_a) = frozen_nets[Element::Avatar.index()].sample_action_mem(&obs_a, &slot.arena.benders[3].mem, &mut rng);
+                            slot.arena.benders[3].mem = nm_a;
+                            let mut acts = [crate::sim::Action::default(); 4];
+                            for bi in 0..3 {
+                                if slot.arena.benders[bi].is_alive() {
+                                    let ob = slot.arena.observe_with_memory(bi);
+                                    let el = slot.arena.benders[bi].element.index();
+                                    let (ca, _, _, nm) = frozen_nets[el].sample_action_mem(&ob, &slot.arena.benders[bi].mem, &mut rng);
+                                    slot.arena.benders[bi].mem = nm;
+                                    acts[bi] = slot.arena.unmirror_action(bi, ca);
+                                }
+                            }
+                            acts[3] = slot.arena.unmirror_action(3, ca_a);
+                            let prev_step = slot.arena.step_count;
+                            let mut total_r = 0.0f32;
+                            let mut done_b = false;
+                            for _ in 0..ACTION_REPEAT {
+                                let o = slot.arena.step_multi(&acts);
+                                total_r += o.rewards[1];
+                                done_b = o.done;
+                                if done_b { break; }
+                            }
+                            physics_steps += (slot.arena.step_count - prev_step) as u64;
+                            slot.traj0.push(Transition {
+                                obs: obs_a,
+                                action: ca_a,
+                                old_log_prob: lp_a,
+                                value: v_a,
+                                reward: total_r,
+                                done: done_b,
+                                advantage: 0.0,
+                                ret_target: 0.0,
+                            });
+                            if done_b {
+                                episodes += 1;
+                                finalize_trajectory_gae(&mut slot.traj0, 0.0, gamma, lambda);
+                                per_elem[Element::Avatar.index()].append(&mut slot.traj0);
+                                slot.is_boss_rush = false;
+                                slot.e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
+                                slot.e1 = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, slot.e0, &mut rng);
+                                slot.opp_kind = OpponentKind::Live(slot.e1);
+                                slot.arena.reset(slot.e0, slot.e1);
+                            }
+                            continue;
+                        }
+
+                        has_1v1 = true;
+                        let (o0, o1) = slots[s].arena.observe_both_with_memory();
+                        obs_buf[s][0] = o0;
+                        obs_buf[s][1] = o1;
+
+                        let e0_idx = slots[s].e0.index();
+                        buckets[e0_idx][bucket_lens[e0_idx]] = (s, 0);
+                        bucket_lens[e0_idx] += 1;
+
+                        match slots[s].opp_kind {
+                            OpponentKind::Live(e) => {
+                                let ei = e.index();
+                                buckets[ei][bucket_lens[ei]] = (s, 1);
+                                bucket_lens[ei] += 1;
+                            }
+                            OpponentKind::Historical(e, h_idx) => {
+                                let (ca, _, _, nm1) = frozen_history[e.index()][h_idx].sample_action_mem(
+                                    &obs_buf[s][1],
+                                    &slots[s].arena.benders[1].mem,
+                                    &mut rng,
+                                );
+                                slots[s].arena.benders[1].mem = nm1;
+                                acts_res[s][1] = None;
+                                world_acts[s][1] = slots[s].arena.unmirror_action(1, ca);
+                            }
+                            OpponentKind::CurriculumBot(_) => {
+                                let elo0 = frozen_elos[e0_idx];
+                                let lvl = if elo0 < 980.0 {
+                                    TeacherLevel::Novice
+                                } else if elo0 < 1150.0 {
+                                    TeacherLevel::Tactician
+                                } else {
+                                    TeacherLevel::Grandmaster
+                                };
+                                acts_res[s][1] = None;
+                                world_acts[s][1] = slots[s].arena.teacher_action(1, lvl, &mut rng);
                             }
                         }
-                        acts[3] = arena.unmirror_action(3, ca_a);
-                        let prev_step = arena.step_count;
-                        let mut total_r = 0.0f32;
-                        let mut done_b = false;
-                        for _ in 0..ACTION_REPEAT {
-                            let o = arena.step_multi(&acts);
-                            total_r += o.rewards[1];
-                            done_b = o.done;
-                            if done_b { break; }
-                        }
-                        physics_steps += (arena.step_count - prev_step) as u64;
-                        traj0.push(Transition {
-                            obs: obs_a,
-                            action: ca_a,
-                            old_log_prob: lp_a,
-                            value: v_a,
-                            reward: total_r,
-                            done: done_b,
-                            advantage: 0.0,
-                            ret_target: 0.0,
-                        });
-                        if done_b {
-                            episodes += 1;
-                            finalize_trajectory_gae(&mut traj0, 0.0, gamma, lambda);
-                            per_elem[Element::Avatar.index()].append(&mut traj0);
-                            is_boss_rush = false;
-                            e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
-                            e1 = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, e0, &mut rng);
-                            opp_kind = OpponentKind::Live(e1);
-                            arena.reset(e0, e1);
-                        }
+                    }
+
+                    if !has_1v1 {
                         continue;
                     }
-                    let obs0 = arena.observe_with_memory(0);
-                    let obs1 = arena.observe_with_memory(1);
-                    let (can_act0, lp0, v0, nm0) = frozen_nets[e0.index()].sample_action_mem(&obs0, &arena.benders[0].mem, &mut rng);
-                    arena.benders[0].mem = nm0;
-                    let world_act0 = arena.unmirror_action(0, can_act0);
 
-                    let (can_act1_opt, world_act1) = match opp_kind {
-                        OpponentKind::Live(e) => {
-                            let (ca, lp, v, nm1) = frozen_nets[e.index()].sample_action_mem(&obs1, &arena.benders[1].mem, &mut rng);
-                            arena.benders[1].mem = nm1;
-                            (Some((ca, lp, v)), arena.unmirror_action(1, ca))
+                    for el in 0..Element::COUNT {
+                        let cnt = bucket_lens[el];
+                        if cnt == 0 {
+                            continue;
                         }
-                        OpponentKind::Historical(e, h_idx) => {
-                            let (ca, _, _, nm1) = frozen_history[e.index()][h_idx].sample_action_mem(&obs1, &arena.benders[1].mem, &mut rng);
-                            arena.benders[1].mem = nm1;
-                            (None, arena.unmirror_action(1, ca))
+                        let mut pos = 0usize;
+                        while pos + 4 <= cnt {
+                            let (s0, side0) = buckets[el][pos];
+                            let (s1, side1) = buckets[el][pos + 1];
+                            let (s2, side2) = buckets[el][pos + 2];
+                            let (s3, side3) = buckets[el][pos + 3];
+                            let res4 = frozen_nets[el].sample_action_mem_batch_4(
+                                [&obs_buf[s0][side0], &obs_buf[s1][side1], &obs_buf[s2][side2], &obs_buf[s3][side3]],
+                                [
+                                    &slots[s0].arena.benders[side0].mem,
+                                    &slots[s1].arena.benders[side1].mem,
+                                    &slots[s2].arena.benders[side2].mem,
+                                    &slots[s3].arena.benders[side3].mem,
+                                ],
+                                &mut rng,
+                            );
+                            for (q, (ca, lp, v, nm)) in res4.into_iter().enumerate() {
+                                let (sq, sideq) = buckets[el][pos + q];
+                                slots[sq].arena.benders[sideq].mem = nm;
+                                acts_res[sq][sideq] = Some((ca, lp, v));
+                                world_acts[sq][sideq] = slots[sq].arena.unmirror_action(sideq, ca);
+                            }
+                            pos += 4;
                         }
-                        OpponentKind::CurriculumBot(_) => {
-                            let elo0 = frozen_elos[e0.index()];
-                            let lvl = if elo0 < 980.0 {
-                                TeacherLevel::Novice
-                            } else if elo0 < 1150.0 {
-                                TeacherLevel::Tactician
-                            } else {
-                                TeacherLevel::Grandmaster
-                            };
-                            (None, arena.teacher_action(1, lvl, &mut rng))
+                        while pos < cnt {
+                            let (sq, sideq) = buckets[el][pos];
+                            let (ca, lp, v, nm) = frozen_nets[el].sample_action_mem(
+                                &obs_buf[sq][sideq],
+                                &slots[sq].arena.benders[sideq].mem,
+                                &mut rng,
+                            );
+                            slots[sq].arena.benders[sideq].mem = nm;
+                            acts_res[sq][sideq] = Some((ca, lp, v));
+                            world_acts[sq][sideq] = slots[sq].arena.unmirror_action(sideq, ca);
+                            pos += 1;
                         }
-                    };
+                    }
 
-                    let prev_step = arena.step_count;
-                    let outcome = arena.step_repeated([world_act0, world_act1]);
-                    physics_steps += (arena.step_count - prev_step) as u64;
+                    for s in 0..k_slots {
+                        if slots[s].is_boss_rush {
+                            continue;
+                        }
+                        let slot = &mut slots[s];
+                        let Some((can_act0, lp0, v0)) = acts_res[s][0] else { continue; };
+                        let prev_step = slot.arena.step_count;
+                        let outcome = slot.arena.step_repeated(world_acts[s]);
+                        physics_steps += (slot.arena.step_count - prev_step) as u64;
 
-                    traj0.push(Transition {
-                        obs: obs0,
-                        action: can_act0,
-                        old_log_prob: lp0,
-                        value: v0,
-                        reward: outcome.rewards[0],
-                        done: outcome.done,
-                        advantage: 0.0,
-                        ret_target: 0.0,
-                    });
-                    if let Some((can_act1, lp1, v1)) = can_act1_opt {
-                        traj1.push(Transition {
-                            obs: obs1,
-                            action: can_act1,
-                            old_log_prob: lp1,
-                            value: v1,
-                            reward: outcome.rewards[1],
+                        slot.traj0.push(Transition {
+                            obs: obs_buf[s][0],
+                            action: can_act0,
+                            old_log_prob: lp0,
+                            value: v0,
+                            reward: outcome.rewards[0],
                             done: outcome.done,
                             advantage: 0.0,
                             ret_target: 0.0,
                         });
-                    }
+                        if let Some((can_act1, lp1, v1)) = acts_res[s][1] {
+                            slot.traj1.push(Transition {
+                                obs: obs_buf[s][1],
+                                action: can_act1,
+                                old_log_prob: lp1,
+                                value: v1,
+                                reward: outcome.rewards[1],
+                                done: outcome.done,
+                                advantage: 0.0,
+                                ret_target: 0.0,
+                            });
+                        }
 
-                    if outcome.done {
-                        episodes += 1;
-                        finalize_trajectory_gae(&mut traj0, 0.0, gamma, lambda);
-                        per_elem[e0.index()].append(&mut traj0);
-                        if !traj1.is_empty() {
-                            finalize_trajectory_gae(&mut traj1, 0.0, gamma, lambda);
-                            per_elem[e1.index()].append(&mut traj1);
-                        }
-                        for s in 0..7 {
-                            mode_uses[e0.index()][s] += arena.benders[0].mode_uses[s];
-                            if matches!(opp_kind, OpponentKind::Live(_)) {
-                                mode_uses[e1.index()][s] += arena.benders[1].mode_uses[s];
+                        if outcome.done {
+                            episodes += 1;
+                            finalize_trajectory_gae(&mut slot.traj0, 0.0, gamma, lambda);
+                            per_elem[slot.e0.index()].append(&mut slot.traj0);
+                            if !slot.traj1.is_empty() {
+                                finalize_trajectory_gae(&mut slot.traj1, 0.0, gamma, lambda);
+                                per_elem[slot.e1.index()].append(&mut slot.traj1);
                             }
-                        }
-                        let live_pvp = matches!(opp_kind, OpponentKind::Live(_));
-                        match outcome.winner {
-                            Some(0) => {
-                                wins[e0.index()] += 1;
-                                if live_pvp {
-                                    losses[e1.index()] += 1;
-                                    elo_results.push((e0.index(), e1.index(), 1.0));
+                            for m_idx in 0..7 {
+                                mode_uses[slot.e0.index()][m_idx] += slot.arena.benders[0].mode_uses[m_idx];
+                                if matches!(slot.opp_kind, OpponentKind::Live(_)) {
+                                    mode_uses[slot.e1.index()][m_idx] += slot.arena.benders[1].mode_uses[m_idx];
                                 }
                             }
-                            Some(1) => {
-                                losses[e0.index()] += 1;
-                                if live_pvp {
-                                    wins[e1.index()] += 1;
-                                    elo_results.push((e0.index(), e1.index(), 0.0));
+                            let live_pvp = matches!(slot.opp_kind, OpponentKind::Live(_));
+                            match outcome.winner {
+                                Some(0) => {
+                                    wins[slot.e0.index()] += 1;
+                                    if live_pvp {
+                                        losses[slot.e1.index()] += 1;
+                                        elo_results.push((slot.e0.index(), slot.e1.index(), 1.0));
+                                    }
+                                }
+                                Some(1) => {
+                                    losses[slot.e0.index()] += 1;
+                                    if live_pvp {
+                                        wins[slot.e1.index()] += 1;
+                                        elo_results.push((slot.e0.index(), slot.e1.index(), 0.0));
+                                    }
+                                }
+                                _ => {
+                                    draws[slot.e0.index()] += 1;
+                                    if live_pvp {
+                                        draws[slot.e1.index()] += 1;
+                                        elo_results.push((slot.e0.index(), slot.e1.index(), 0.5));
+                                    }
                                 }
                             }
-                            _ => {
-                                draws[e0.index()] += 1;
-                                if live_pvp {
-                                    draws[e1.index()] += 1;
-                                    elo_results.push((e0.index(), e1.index(), 0.5));
-                                }
-                            }
+                            slot.e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
+                            slot.e1 = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, slot.e0, &mut rng);
+                            let roll: f32 = rng.gen();
+                            slot.opp_kind = if roll < bot_prob {
+                                OpponentKind::CurriculumBot(slot.e1)
+                            } else if roll < bot_prob + 0.22 && !frozen_history[slot.e1.index()].is_empty() {
+                                let h_idx = rng.gen_range(0..frozen_history[slot.e1.index()].len());
+                                OpponentKind::Historical(slot.e1, h_idx)
+                            } else {
+                                OpponentKind::Live(slot.e1)
+                            };
+                            slot.arena.reset(slot.e0, slot.e1);
                         }
-                        e0 = Element::from_index(rng.gen_range(0..Element::COUNT));
-                        e1 = pick_pfsp_from_tables(&snap.matchup_wins, &snap.matchup_games, snap.pfsp_strength, e0, &mut rng);
-                        let roll: f32 = rng.gen();
-                        opp_kind = if roll < bot_prob {
-                            OpponentKind::CurriculumBot(e1)
-                        } else if roll < bot_prob + 0.22 && !frozen_history[e1.index()].is_empty() {
-                            let h_idx = rng.gen_range(0..frozen_history[e1.index()].len());
-                            OpponentKind::Historical(e1, h_idx)
-                        } else {
-                            OpponentKind::Live(e1)
-                        };
-                        arena.reset(e0, e1);
                     }
                 }
 
-                if !traj0.is_empty() {
-                    let bi0 = if is_boss_rush { 3 } else { 0 };
-                    let el0 = if is_boss_rush { Element::Avatar.index() } else { e0.index() };
-                    let next_v0 = frozen_nets[el0].forward(&arena.observe_with_memory(bi0)).value;
-                    finalize_trajectory_gae(&mut traj0, next_v0, gamma, lambda);
-                    per_elem[el0].append(&mut traj0);
-                }
-                if !traj1.is_empty() {
-                    let next_v1 = frozen_nets[e1.index()].forward(&arena.observe_with_memory(1)).value;
-                    finalize_trajectory_gae(&mut traj1, next_v1, gamma, lambda);
-                    per_elem[e1.index()].append(&mut traj1);
+                for slot in &mut slots {
+                    if !slot.traj0.is_empty() {
+                        let bi0 = if slot.is_boss_rush { 3 } else { 0 };
+                        let el0 = if slot.is_boss_rush { Element::Avatar.index() } else { slot.e0.index() };
+                        let next_v0 = frozen_nets[el0].forward(&slot.arena.observe_with_memory(bi0)).value;
+                        finalize_trajectory_gae(&mut slot.traj0, next_v0, gamma, lambda);
+                        per_elem[el0].append(&mut slot.traj0);
+                    }
+                    if !slot.traj1.is_empty() {
+                        let next_v1 = frozen_nets[slot.e1.index()].forward(&slot.arena.observe_with_memory(1)).value;
+                        finalize_trajectory_gae(&mut slot.traj1, next_v1, gamma, lambda);
+                        per_elem[slot.e1.index()].append(&mut slot.traj1);
+                    }
                 }
 
                 WorkerBatch {
@@ -530,6 +656,7 @@ impl BrainPool {
     /// Consumes a collected `RolloutPackage` and runs the GPU/CPU PPO+Muon update + Elo/PFSP bookkeeping.
     pub fn apply_rollout_and_update(&mut self, pkg: RolloutPackage) -> UpdateMetrics {
         self.train_iters += 1;
+        let mut hof_dirty = false;
         for e in 0..Element::COUNT {
             let new_peak = self.stats[e].elo > self.best_elo[e] + 25.0;
             if new_peak {
@@ -540,7 +667,11 @@ impl BrainPool {
                 if self.history_pool[e].len() > 10 {
                     self.history_pool[e].remove(1);
                 }
+                hof_dirty = true;
             }
+        }
+        if hof_dirty {
+            self.history_arc = Arc::new(self.history_pool.clone());
         }
         let worker_outputs = pkg.worker_outputs;
         let mut merged: [Vec<Transition>; Element::COUNT] = std::array::from_fn(|_| Vec::new());
@@ -989,14 +1120,26 @@ impl BrainPool {
         level: TeacherLevel,
     ) -> (f32, f32) {
         let samples_per_elem = samples_per_elem.max(256);
-        let datasets: Vec<Vec<BcSample>> = Element::ALL
-            .par_iter()
-            .map(|&elem| {
+        let chunks_per_elem = 4usize;
+        let tasks: Vec<(usize, usize, usize)> = (0..Element::COUNT)
+            .flat_map(|ei| {
+                let base = samples_per_elem / chunks_per_elem;
+                let rem = samples_per_elem % chunks_per_elem;
+                (0..chunks_per_elem).map(move |c| {
+                    (ei, c, base + usize::from(c < rem))
+                })
+            })
+            .collect();
+
+        let partial: Vec<(usize, Vec<BcSample>)> = tasks
+            .into_par_iter()
+            .map(|(ei, chunk_idx, target_n)| {
+                let elem = Element::from_index(ei);
                 let mut rng = rand::thread_rng();
-                let mut out = Vec::with_capacity(samples_per_elem);
-                let mut opp_i = (elem.index() + 1) % Element::COUNT;
+                let mut out = Vec::with_capacity(target_n);
+                let mut opp_i = (ei + 1 + chunk_idx) % Element::COUNT;
                 let mut arena = Arena::new(elem, Element::from_index(opp_i), false);
-                while out.len() < samples_per_elem {
+                while out.len() < target_n {
                     let obs0 = arena.observe_with_memory(0);
                     let w0 = arena.teacher_action(0, level, &mut rng);
                     let ca0 = if arena.should_mirror(0) { w0.mirrored() } else { w0 };
@@ -1009,9 +1152,15 @@ impl BrainPool {
                         arena.reset(elem, Element::from_index(opp_i));
                     }
                 }
-                out
+                (ei, out)
             })
             .collect();
+
+        let mut datasets: [Vec<BcSample>; Element::COUNT] =
+            std::array::from_fn(|_| Vec::with_capacity(samples_per_elem));
+        for (ei, mut part) in partial {
+            datasets[ei].append(&mut part);
+        }
 
         let results: Vec<(f32, f32)> = self
             .nets
@@ -1089,8 +1238,7 @@ impl BrainPool {
                     let (i0, i1) = if swapped { (b, a) } else { (a, b) };
                     let mut arena = Arena::new(Element::from_index(i0), Element::from_index(i1), false);
                     loop {
-                        let obs0 = arena.observe_with_memory(0);
-                        let obs1 = arena.observe_with_memory(1);
+                        let (obs0, obs1) = arena.observe_both_with_memory();
                         let (ca0, _, _, nm0) = self.nets[i0].sample_action_mem(&obs0, &arena.benders[0].mem, &mut rng);
                         let (ca1, _, _, nm1) = self.nets[i1].sample_action_mem(&obs1, &arena.benders[1].mem, &mut rng);
                         arena.benders[0].mem = nm0;
@@ -1202,6 +1350,7 @@ impl BrainPool {
                 self.matchup_games = meta.matchup_games;
             }
         }
+        self.history_arc = Arc::new(self.history_pool.clone());
         self.total_env_steps = self.stats.iter().map(|s| s.total_steps).sum::<u64>() / 2;
         Ok(loaded)
     }
@@ -1228,8 +1377,8 @@ struct WorkerBatch {
 #[derive(Clone)]
 pub struct RolloutSnapshot {
     pub frozen_elos: [f32; Element::COUNT],
-    pub frozen_nets: [ActorCriticNet; Element::COUNT],
-    pub frozen_history: [Vec<ActorCriticNet>; Element::COUNT],
+    pub frozen_nets: Arc<[ActorCriticNet; Element::COUNT]>,
+    pub frozen_history: Arc<[Vec<ActorCriticNet>; Element::COUNT]>,
     pub matchup_wins: [[u64; Element::COUNT]; Element::COUNT],
     pub matchup_games: [[u64; Element::COUNT]; Element::COUNT],
     pub pfsp_strength: f32,

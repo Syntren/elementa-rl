@@ -801,7 +801,7 @@ impl ElementaApp {
                     Ok(g) => g.snapshot_for_rollout(),
                     Err(_) => return,
                 };
-                let shared_rs = Arc::new(std::sync::RwLock::new(init_rs));
+                let shared_rs = Arc::new(std::sync::RwLock::new(Arc::new(init_rs)));
                 let (tx, rx) = std::sync::mpsc::sync_channel(3);
 
                 let per_prod_envs = (envs / 2).max(4);
@@ -812,7 +812,7 @@ impl ElementaApp {
                     thread::spawn(move || {
                         while f_p.load(Ordering::Relaxed) {
                             let cur_rs = match rs_p.read() {
-                                Ok(r) => r.clone(),
+                                Ok(r) => Arc::clone(&*r),
                                 Err(_) => break,
                             };
                             let pkg = BrainPool::collect_rollout_from_snapshot(&cur_rs, per_prod_envs, horizon);
@@ -837,7 +837,7 @@ impl ElementaApp {
                         let steps_before = guard.total_env_steps;
                         guard.apply_rollout_and_update(pkg);
                         if let Ok(mut w) = shared_rs.write() {
-                            *w = guard.snapshot_for_rollout();
+                            *w = Arc::new(guard.snapshot_for_rollout());
                         }
                         let dt = t0.elapsed().as_secs_f32().max(0.001);
                         let delta = guard.total_env_steps.saturating_sub(steps_before);

@@ -101,3 +101,32 @@ Additional end-to-end CLI baselines (`/usr/bin/time -v`):
 | `peak_rss_hwm` (`perf` suite) | 122.34 MB | **109.04 MB** | **−13.3 MB** |
 
 - All 31 tests in `tests/simulation_tests.rs` pass under `RUSTFLAGS="-C target-cpu=native -D warnings"`, along with `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets`.
+
+---
+
+## Stage 2: 84-Dim Sensors, VecEnv & Parallelism
+
+### 1. Optimizations Implemented
+- **Single-Pass 84-Dim `observe` & Fused `observe_both_with_memory` (`src/sim/arena.rs`):**
+  - Fused all 3 `particles` scans (`orbit` + `near_*` + `own_*`, top-3 nearest hostile projectiles, and `steam_cloud_cnt` fog-of-war) and both `blocks` scans into **1 pass** each, using early-reject distance checks, reciprocal multiplications instead of divisions, and `len_sq()` instead of `sqrt()` in Mist Veil and `teacher_action` threat detection.
+  - Added [`Arena::observe_both_with_memory`](src/sim/arena.rs) sharing a single particle/block/vortex/mist pass across both 1v1 fighters (verified exact equivalence against separate `observe_with_memory` calls via new `fused_observe_both_matches_single_observe` test) and wired it into [`collect_rollout_from_snapshot`](src/rl/trainer.rs), [`benchmark_balance`](src/rl/trainer.rs), and [`play_series`](src/tournament.rs).
+- **Zero-Copy Anti-Forgetting HoF & Rollout Snapshot (`src/rl/trainer.rs`, `src/ui/app.rs`):**
+  - Switched `RolloutSnapshot::frozen_history` (up to 50 networks ≈ 13.6 MB) and `frozen_nets` to `Arc<...>` backed by cached `BrainPool::history_arc`, and wrapped `RolloutSnapshot` in `Arc<RolloutSnapshot>` in `ElementaApp` Turbo threads so worker threads clone 8-byte pointers instead of deep-copying 50 networks per batch.
+- **Work-Balanced Parallelism & Sensei 20-Task Parallelization (`src/rl/trainer.rs`):**
+  - Parallelized `pretrain_from_sensei` dataset collection across 20 parallel arenas (4 chunks per element) instead of 5 tasks, saturating all 8 logical CPU cores.
+  - Experimentally evaluated worker chunking in `collect_rollout_from_snapshot`: forcing `chunk_size=4` (only 4 tasks for 16 envs on a 4C/8T CPU) reduced CPU utilization to `351%` and regressed wall time (`3.80s` vs `2.77s`), so we implemented LPT (Longest Processing Time first: scheduling heavy Boss3v1 4-fighter arenas first) plus adaptive batch-4 chunking only when `num_envs >= hw_threads * 4`, eliminating Rayon barrier stalls while saturating all hardware threads.
+
+### 2. Measured Stage 2 Results
+
+| Metric | Stage 0 Baseline | Stage 1 | Stage 2 Optimized | Speedup vs Baseline |
+|---|---:|---:|---:|---:|
+| `observe_84/heavy` (Criterion) | 1,393.1 ns | — | **609.1 ns** | **2.29×** |
+| `observe_84/heavy_100_mem` (Criterion) | 1,264.8 ns | — | **747.0 ns** | **1.69×** |
+| `observe_84/heavy` (CLI `perf`) | 1,358.1 ns | 1,183.2 ns | **665.9 ns** (`1.50M/s`) | **2.04×** |
+| `vec_env/16x1024` (CLI `perf`) | 325.91 ms (50.3k/s) | 241.74 ms | **192.33 ms** (`85.2k/s`) | **1.69×** |
+| `rl_sensei_bc/1024x5x4ep` (CLI `perf`) | 1,512.36 ms (13.5k/s) | 1,061.83 ms | **636.97 ms** (`32.2k/s`) | **2.37×** |
+| `pretrain --samples 4096 --epochs 10 --level 3` | 9.25 s | — | **4.88 s** (acc 91.8%) | **1.90×** |
+| `e2e_train/cpu_16x1024` (CLI `perf`) | 1,145.58 ms (14.3k/s) | — | **780.16 ms** (`21.0k/s`) | **1.47×** |
+| `train --device cpu --steps 32768` | 3.38 s (14,603/s) | — | **2.77 s** (`17,775/s`) | **1.22×** |
+
+- All 32 tests in `tests/simulation_tests.rs` pass under `RUSTFLAGS="-C target-cpu=native -D warnings"` along with `--no-default-features`, `--no-default-features --features gpu`, and `--all-targets`.

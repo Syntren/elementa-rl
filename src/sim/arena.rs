@@ -1211,14 +1211,40 @@ impl Arena {
         }
     }
 
-    /// Build 84-dim full tactical canonical observation vector for fighter `agent_idx` (0 or 1).
-    /// Agents see opponent shield, opponent cursor & Push/Pull cast direction, own elemental matter
-    /// centroid/velocity, 2 EarthBlocks (full 2D vel + ownership), 3 hostile projectiles (with element
-    /// type & orbit-shield flag), nearest AirVortex, and 4 terrain/pit depth probes!
-    pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
+    #[inline(always)]
+    fn build_obs_from_scan(
+        &self,
+        agent_idx: usize,
+        opp_idx: usize,
+        self_orbit: f32,
+        opp_orbit: f32,
+        near_water: f32,
+        near_fire: f32,
+        near_earth_shards: f32,
+        own_sum_x: f32,
+        own_sum_y: f32,
+        own_sum_vx: f32,
+        own_sum_vy: f32,
+        own_cnt: f32,
+        near_blk_cnt: usize,
+        top_blk: [(f32, usize); 2],
+        top_p: [(f32, usize); 3],
+        best_vortex: Option<usize>,
+        in_enemy_mist: bool,
+        steam_cloud_cnt: usize,
+    ) -> [f32; OBS_DIM] {
+        const INV_WORLD_W: f32 = 1.0 / WORLD_W;
+        const INV_WORLD_H: f32 = 1.0 / WORLD_H;
+        const INV_500: f32 = 1.0 / 500.0;
+        const INV_600: f32 = 1.0 / 600.0;
+        const INV_700: f32 = 1.0 / 700.0;
+        const INV_200: f32 = 1.0 / 200.0;
+        const INV_145: f32 = 1.0 / 145.0;
+        const INV_COL_W: f32 = 1.0 / TERRAIN_COL_W;
+
         let me = &self.benders[agent_idx];
-        let opp = &self.benders[self.nearest_enemy(agent_idx)];
-        let mirror = self.should_mirror(agent_idx);
+        let opp = &self.benders[opp_idx];
+        let mirror = opp.pos.x < me.pos.x;
         let sx = if mirror { -1.0f32 } else { 1.0f32 };
 
         let mx = if mirror { WORLD_W - me.pos.x } else { me.pos.x };
@@ -1227,79 +1253,43 @@ impl Arena {
         let mut obs = [0.0f32; OBS_DIM];
         let mut k = 0;
 
-        // Pre-scan orbit shield counts and own elemental matter centroid
-        let mut self_orbit = 0.0f32;
-        let mut opp_orbit = 0.0f32;
-        let mut near_water = 0.0f32;
-        let mut near_fire = 0.0f32;
-        let mut near_earth_shards = 0.0f32;
-        let mut own_sum_x = 0.0f32;
-        let mut own_sum_y = 0.0f32;
-        let mut own_sum_vx = 0.0f32;
-        let mut own_sum_vy = 0.0f32;
-        let mut own_cnt = 0.0f32;
-
-        for p in &self.particles {
-            if p.shield_orbit > 0.0 {
-                if p.owner == agent_idx {
-                    self_orbit += 1.0;
-                } else {
-                    opp_orbit += 1.0;
-                }
-            }
-            if (p.pos - me.pos).len_sq() < 260.0 * 260.0 {
-                match p.kind {
-                    ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
-                    ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
-                    ParticleKind::EarthShard => near_earth_shards += 1.0,
-                    _ => {}
-                }
-            }
-            if p.owner == agent_idx && p.kind != ParticleKind::Steam && p.shield_orbit <= 0.0 {
-                own_sum_x += p.pos.x - me.pos.x;
-                own_sum_y += p.pos.y - me.pos.y;
-                own_sum_vx += p.vel.x;
-                own_sum_vy += p.vel.y;
-                own_cnt += 1.0;
-            }
-        }
-
         // 1. Self state (18)
-        obs[k] = (mx / WORLD_W) * 2.0 - 1.0; k += 1;
-        obs[k] = (me.pos.y / WORLD_H) * 2.0 - 1.0; k += 1;
-        obs[k] = (me.vel.x * sx / 500.0).clamp(-1.5, 1.5); k += 1;
-        obs[k] = (me.vel.y / 500.0).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (mx * INV_WORLD_W) * 2.0 - 1.0; k += 1;
+        obs[k] = (me.pos.y * INV_WORLD_H) * 2.0 - 1.0; k += 1;
+        obs[k] = (me.vel.x * sx * INV_500).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (me.vel.y * INV_500).clamp(-1.5, 1.5); k += 1;
         obs[k] = me.hp / me.max_hp; k += 1;
-        obs[k] = me.chi / 100.0; k += 1;
+        obs[k] = me.chi * 0.01; k += 1;
         obs[k] = if me.on_ground { 1.0 } else { -1.0 }; k += 1;
         obs[k] = if me.riding_element { 1.0 } else { 0.0 }; k += 1;
-        obs[k] = (me.stuck_ice / 8.0).clamp(0.0, 1.0); k += 1;
-        obs[k] = (self_orbit / 6.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = (me.stuck_ice * 0.125).clamp(0.0, 1.0); k += 1;
+        obs[k] = (self_orbit * (1.0 / 6.0)).clamp(0.0, 1.0); k += 1;
         obs[k] = if me.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
-        obs[k] = ((mx - STAGE_LEFT) / 500.0).clamp(-0.6, 2.0); k += 1;
-        obs[k] = ((STAGE_RIGHT - mx) / 500.0).clamp(-0.6, 2.0); k += 1;
+        obs[k] = ((mx - STAGE_LEFT) * INV_500).clamp(-0.6, 2.0); k += 1;
+        obs[k] = ((STAGE_RIGHT - mx) * INV_500).clamp(-0.6, 2.0); k += 1;
         obs[k + me.element.index()] = 1.0;
         k += Element::COUNT;
 
-        // 2. Opponent full tactical state (21): kinematics, shield, Avatar State, cursor aim & cast dir!
+        // 2. Opponent full tactical state (21)
         let rel_x = ox - mx;
         let rel_y = opp.pos.y - me.pos.y;
         let dist = (rel_x * rel_x + rel_y * rel_y).sqrt().max(1.0);
-        obs[k] = (rel_x / WORLD_W).clamp(-1.5, 1.5); k += 1;
-        obs[k] = (rel_y / WORLD_H).clamp(-1.5, 1.5); k += 1;
-        obs[k] = rel_x / dist; k += 1;
-        obs[k] = rel_y / dist; k += 1;
-        obs[k] = (dist / 800.0).clamp(0.0, 1.5); k += 1;
-        obs[k] = (opp.vel.x * sx / 500.0).clamp(-1.5, 1.5); k += 1;
-        obs[k] = (opp.vel.y / 500.0).clamp(-1.5, 1.5); k += 1;
+        let inv_dist = 1.0 / dist;
+        obs[k] = (rel_x * INV_WORLD_W).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (rel_y * INV_WORLD_H).clamp(-1.5, 1.5); k += 1;
+        obs[k] = rel_x * inv_dist; k += 1;
+        obs[k] = rel_y * inv_dist; k += 1;
+        obs[k] = (dist * (1.0 / 800.0)).clamp(0.0, 1.5); k += 1;
+        obs[k] = (opp.vel.x * sx * INV_500).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (opp.vel.y * INV_500).clamp(-1.5, 1.5); k += 1;
         obs[k] = opp.hp / opp.max_hp; k += 1;
-        obs[k] = opp.chi / 100.0; k += 1;
+        obs[k] = opp.chi * 0.01; k += 1;
         obs[k] = if opp.on_ground || opp.riding_element { 1.0 } else { -1.0 }; k += 1;
-        obs[k] = (opp.stuck_ice / 8.0).clamp(0.0, 1.0); k += 1;
-        obs[k] = (opp_orbit / 6.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = (opp.stuck_ice * 0.125).clamp(0.0, 1.0); k += 1;
+        obs[k] = (opp_orbit * (1.0 / 6.0)).clamp(0.0, 1.0); k += 1;
         obs[k] = if opp.avatar_state > 0.0 { 1.0 } else { 0.0 }; k += 1;
-        obs[k] = (((opp.cursor_pos.x - opp.pos.x) * sx) / 200.0).clamp(-1.5, 1.5); k += 1;
-        obs[k] = ((opp.cursor_pos.y - opp.pos.y) / 200.0).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (((opp.cursor_pos.x - opp.pos.x) * sx) * INV_200).clamp(-1.5, 1.5); k += 1;
+        obs[k] = ((opp.cursor_pos.y - opp.pos.y) * INV_200).clamp(-1.5, 1.5); k += 1;
         obs[k] = match opp.cursor_dir {
             CursorDir::Push => 1.0,
             CursorDir::Pull => -1.0,
@@ -1309,83 +1299,57 @@ impl Arena {
         k += Element::COUNT;
 
         // 3. Terrain / Pit Probes (4) & Local Gas Wind (2) = 6
-        let depth_norm = |wx: f32| -> f32 {
+        #[inline(always)]
+        fn depth_norm_inner(depth: &[f32; TERRAIN_COLS], wx: f32) -> f32 {
             if wx < STAGE_LEFT || wx > STAGE_RIGHT {
                 1.0
             } else {
-                let col = (((wx - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
-                (self.terrain_depth[col] / 145.0).clamp(0.0, 1.0)
+                let col = (((wx - STAGE_LEFT) * INV_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                (depth[col] * INV_145).clamp(0.0, 1.0)
             }
-        };
-        obs[k] = depth_norm(me.pos.x); k += 1;
-        obs[k] = depth_norm(me.pos.x + 48.0 * sx); k += 1;
-        obs[k] = depth_norm(me.pos.x + 96.0 * sx); k += 1;
-        obs[k] = depth_norm(me.pos.x - 48.0 * sx); k += 1;
+        }
+        obs[k] = depth_norm_inner(&self.terrain_depth, me.pos.x); k += 1;
+        obs[k] = depth_norm_inner(&self.terrain_depth, me.pos.x + 48.0 * sx); k += 1;
+        obs[k] = depth_norm_inner(&self.terrain_depth, me.pos.x + 96.0 * sx); k += 1;
+        obs[k] = depth_norm_inner(&self.terrain_depth, me.pos.x - 48.0 * sx); k += 1;
         let local_wind = self.wind.sample(me.pos);
-        obs[k] = (local_wind.x * sx / 400.0).clamp(-1.5, 1.5); k += 1;
-        obs[k] = (local_wind.y / 400.0).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (local_wind.x * sx * (1.0 / 400.0)).clamp(-1.5, 1.5); k += 1;
+        obs[k] = (local_wind.y * (1.0 / 400.0)).clamp(-1.5, 1.5); k += 1;
 
         // 4. Own Elemental Matter Centroid & Nearby Density (7)
-        obs[k] = (near_water / 16.0).clamp(0.0, 1.0); k += 1;
-        obs[k] = (near_fire / 16.0).clamp(0.0, 1.0); k += 1;
-        let near_blk_cnt = self.blocks.iter().filter(|b| (b.pos - me.pos).len_sq() < 260.0 * 260.0).count();
-        obs[k] = ((near_blk_cnt as f32 + near_earth_shards * 0.25) / 4.0).clamp(0.0, 1.0); k += 1;
+        obs[k] = (near_water * 0.0625).clamp(0.0, 1.0); k += 1;
+        obs[k] = (near_fire * 0.0625).clamp(0.0, 1.0); k += 1;
+        obs[k] = ((near_blk_cnt as f32 + near_earth_shards * 0.25) * 0.25).clamp(0.0, 1.0); k += 1;
         if own_cnt > 0.5 {
-            obs[k] = ((own_sum_x / own_cnt) * sx / WORLD_W).clamp(-1.5, 1.5);
-            obs[k + 1] = ((own_sum_y / own_cnt) / WORLD_H).clamp(-1.5, 1.5);
-            obs[k + 2] = ((own_sum_vx / own_cnt) * sx / 600.0).clamp(-1.5, 1.5);
-            obs[k + 3] = ((own_sum_vy / own_cnt) / 600.0).clamp(-1.5, 1.5);
+            let inv_own = 1.0 / own_cnt;
+            obs[k] = (own_sum_x * inv_own * sx * INV_WORLD_W).clamp(-1.5, 1.5);
+            obs[k + 1] = (own_sum_y * inv_own * INV_WORLD_H).clamp(-1.5, 1.5);
+            obs[k + 2] = (own_sum_vx * inv_own * sx * INV_600).clamp(-1.5, 1.5);
+            obs[k + 3] = (own_sum_vy * inv_own * INV_600).clamp(-1.5, 1.5);
         }
         k += 4;
 
-        // 5. Nearest 2 EarthBlocks — ZERO-ALLOC stack selection (no Vec/sort!)
-        let mut top_blk: [(f32, usize); 2] = [(f32::INFINITY, usize::MAX); 2];
-        for (bi, b) in self.blocks.iter().enumerate() {
-            let d2 = (b.pos - me.pos).len_sq();
-            if d2 < top_blk[0].0 {
-                top_blk[1] = top_blk[0];
-                top_blk[0] = (d2, bi);
-            } else if d2 < top_blk[1].0 {
-                top_blk[1] = (d2, bi);
-            }
-        }
+        // 5. Nearest 2 EarthBlocks
         for &(_, bi) in &top_blk {
             if bi != usize::MAX {
                 let b = &self.blocks[bi];
-                obs[k] = (((b.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
-                obs[k + 1] = ((b.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
-                obs[k + 2] = (b.vel.x * sx / 600.0).clamp(-1.5, 1.5);
-                obs[k + 3] = (b.vel.y / 600.0).clamp(-1.5, 1.5);
+                obs[k] = (((b.pos.x - me.pos.x) * sx) * INV_WORLD_W).clamp(-1.5, 1.5);
+                obs[k + 1] = ((b.pos.y - me.pos.y) * INV_WORLD_H).clamp(-1.5, 1.5);
+                obs[k + 2] = (b.vel.x * sx * INV_600).clamp(-1.5, 1.5);
+                obs[k + 3] = (b.vel.y * INV_600).clamp(-1.5, 1.5);
                 obs[k + 4] = if b.owner != agent_idx { 1.0 } else { -1.0 };
             }
             k += 5;
         }
 
-        // 6. Nearest 3 hostile particles — ZERO-ALLOC stack selection (no Vec/sort!)
-        let mut top_p: [(f32, usize); 3] = [(f32::INFINITY, usize::MAX); 3];
-        for (pi, p) in self.particles.iter().enumerate() {
-            if p.owner == agent_idx || p.kind == ParticleKind::Steam {
-                continue;
-            }
-            let d2 = (p.pos - me.pos).len_sq();
-            if d2 < top_p[0].0 {
-                top_p[2] = top_p[1];
-                top_p[1] = top_p[0];
-                top_p[0] = (d2, pi);
-            } else if d2 < top_p[1].0 {
-                top_p[2] = top_p[1];
-                top_p[1] = (d2, pi);
-            } else if d2 < top_p[2].0 {
-                top_p[2] = (d2, pi);
-            }
-        }
+        // 6. Nearest 3 hostile particles
         for &(_, pi) in &top_p {
             if pi != usize::MAX {
                 let p = &self.particles[pi];
-                obs[k] = (((p.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
-                obs[k + 1] = ((p.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
-                obs[k + 2] = (p.vel.x * sx / 700.0).clamp(-1.5, 1.5);
-                obs[k + 3] = (p.vel.y / 700.0).clamp(-1.5, 1.5);
+                obs[k] = (((p.pos.x - me.pos.x) * sx) * INV_WORLD_W).clamp(-1.5, 1.5);
+                obs[k + 1] = ((p.pos.y - me.pos.y) * INV_WORLD_H).clamp(-1.5, 1.5);
+                obs[k + 2] = (p.vel.x * sx * INV_700).clamp(-1.5, 1.5);
+                obs[k + 3] = (p.vel.y * INV_700).clamp(-1.5, 1.5);
                 obs[k + 4] = match p.kind {
                     ParticleKind::Water => -1.0,
                     ParticleKind::Ice => -0.6,
@@ -1402,34 +1366,16 @@ impl Arena {
         }
 
         // 7. Nearest Active AirVortex (4)
-        if let Some(v) = self
-            .vortices
-            .iter()
-            .min_by(|a, b| {
-                (a.pos - me.pos)
-                    .len_sq()
-                    .partial_cmp(&(b.pos - me.pos).len_sq())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        {
+        if let Some(vi) = best_vortex {
+            let v = &self.vortices[vi];
             obs[k] = 1.0;
-            obs[k + 1] = (((v.pos.x - me.pos.x) * sx) / WORLD_W).clamp(-1.5, 1.5);
-            obs[k + 2] = ((v.pos.y - me.pos.y) / WORLD_H).clamp(-1.5, 1.5);
+            obs[k + 1] = (((v.pos.x - me.pos.x) * sx) * INV_WORLD_W).clamp(-1.5, 1.5);
+            obs[k + 2] = ((v.pos.y - me.pos.y) * INV_WORLD_H).clamp(-1.5, 1.5);
             obs[k + 3] = if v.pull { 1.0 } else { -1.0 };
         }
         k += 4;
 
         debug_assert_eq!(k, OBS_DIM);
-        // Mist Veil / Sandstorm / Dense Steam Fog-of-War sensor blur!
-        let in_enemy_mist = self.mist_clouds.iter().any(|m| m.owner != agent_idx && (m.pos - me.pos).len() < m.radius);
-        let steam_cloud_cnt = self
-            .particles
-            .iter()
-            .filter(|p| {
-                p.kind == ParticleKind::Steam
-                    && ((p.pos - me.pos).len_sq() < 125.0 * 125.0 || (p.pos - opp.pos).len_sq() < 125.0 * 125.0)
-            })
-            .count();
         if in_enemy_mist || steam_cloud_cnt >= 3 {
             let amp = if in_enemy_mist { 0.22 } else { 0.16 };
             let phase = (self.step_count as f32 * 0.73 + agent_idx as f32).sin() * amp;
@@ -1440,6 +1386,138 @@ impl Arena {
         obs
     }
 
+    /// Build 84-dim full tactical canonical observation vector for fighter `agent_idx` (0 or 1).
+    /// Agents see opponent shield, opponent cursor & Push/Pull cast direction, own elemental matter
+    /// centroid/velocity, 2 EarthBlocks (full 2D vel + ownership), 3 hostile projectiles (with element
+    /// type & orbit-shield flag), nearest AirVortex, and 4 terrain/pit depth probes!
+    pub fn observe(&self, agent_idx: usize) -> [f32; OBS_DIM] {
+        let opp_idx = self.nearest_enemy(agent_idx);
+        let me_pos = self.benders[agent_idx].pos;
+        let opp_pos = self.benders[opp_idx].pos;
+
+        let mut self_orbit = 0.0f32;
+        let mut opp_orbit = 0.0f32;
+        let mut near_water = 0.0f32;
+        let mut near_fire = 0.0f32;
+        let mut near_earth_shards = 0.0f32;
+        let mut own_sum_x = 0.0f32;
+        let mut own_sum_y = 0.0f32;
+        let mut own_sum_vx = 0.0f32;
+        let mut own_sum_vy = 0.0f32;
+        let mut own_cnt = 0.0f32;
+        let mut top_p: [(f32, usize); 3] = [(f32::INFINITY, usize::MAX); 3];
+        let mut steam_cloud_cnt = 0usize;
+
+        for (pi, p) in self.particles.iter().enumerate() {
+            let dx_m = p.pos.x - me_pos.x;
+            let dy_m = p.pos.y - me_pos.y;
+            let d2_m = dx_m * dx_m + dy_m * dy_m;
+            if p.kind == ParticleKind::Steam {
+                if steam_cloud_cnt < 3 {
+                    if d2_m < 125.0 * 125.0 {
+                        steam_cloud_cnt += 1;
+                    } else {
+                        let dx_o = p.pos.x - opp_pos.x;
+                        let dy_o = p.pos.y - opp_pos.y;
+                        if dx_o * dx_o + dy_o * dy_o < 125.0 * 125.0 {
+                            steam_cloud_cnt += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            let is_shield = p.shield_orbit > 0.0;
+            if is_shield {
+                if p.owner == agent_idx {
+                    self_orbit += 1.0;
+                } else {
+                    opp_orbit += 1.0;
+                }
+            }
+            if d2_m < 260.0 * 260.0 {
+                match p.kind {
+                    ParticleKind::Water | ParticleKind::Ice => near_water += 1.0,
+                    ParticleKind::Fire | ParticleKind::BlueFire => near_fire += 1.0,
+                    ParticleKind::EarthShard => near_earth_shards += 1.0,
+                    _ => {}
+                }
+            }
+            if p.owner == agent_idx {
+                if !is_shield {
+                    own_sum_x += dx_m;
+                    own_sum_y += dy_m;
+                    own_sum_vx += p.vel.x;
+                    own_sum_vy += p.vel.y;
+                    own_cnt += 1.0;
+                }
+            } else if d2_m < top_p[2].0 {
+                if d2_m < top_p[0].0 {
+                    top_p[2] = top_p[1];
+                    top_p[1] = top_p[0];
+                    top_p[0] = (d2_m, pi);
+                } else if d2_m < top_p[1].0 {
+                    top_p[2] = top_p[1];
+                    top_p[1] = (d2_m, pi);
+                } else {
+                    top_p[2] = (d2_m, pi);
+                }
+            }
+        }
+
+        let mut near_blk_cnt = 0usize;
+        let mut top_blk: [(f32, usize); 2] = [(f32::INFINITY, usize::MAX); 2];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let d2 = (b.pos - me_pos).len_sq();
+            if d2 < 260.0 * 260.0 {
+                near_blk_cnt += 1;
+            }
+            if d2 < top_blk[1].0 {
+                if d2 < top_blk[0].0 {
+                    top_blk[1] = top_blk[0];
+                    top_blk[0] = (d2, bi);
+                } else {
+                    top_blk[1] = (d2, bi);
+                }
+            }
+        }
+
+        let mut best_vortex = None;
+        let mut best_v_d2 = f32::INFINITY;
+        for (vi, v) in self.vortices.iter().enumerate() {
+            let d2 = (v.pos - me_pos).len_sq();
+            if d2 < best_v_d2 {
+                best_v_d2 = d2;
+                best_vortex = Some(vi);
+            }
+        }
+
+        let in_enemy_mist = self
+            .mist_clouds
+            .iter()
+            .any(|m| m.owner != agent_idx && (m.pos - me_pos).len_sq() < m.radius * m.radius);
+
+        self.build_obs_from_scan(
+            agent_idx,
+            opp_idx,
+            self_orbit,
+            opp_orbit,
+            near_water,
+            near_fire,
+            near_earth_shards,
+            own_sum_x,
+            own_sum_y,
+            own_sum_vx,
+            own_sum_vy,
+            own_cnt,
+            near_blk_cnt,
+            top_blk,
+            top_p,
+            best_vortex,
+            in_enemy_mist,
+            steam_cloud_cnt,
+        )
+    }
+
     /// Full 100-dim input `[84 tactical vision | 16 gated recurrent memory]` for v0.9 networks!
     pub fn observe_with_memory(&self, agent_idx: usize) -> [f32; NET_IN] {
         let base = self.observe(agent_idx);
@@ -1447,6 +1525,167 @@ impl Arena {
         full[..OBS_DIM].copy_from_slice(&base);
         full[OBS_DIM..].copy_from_slice(&self.benders[agent_idx].mem);
         full
+    }
+
+    /// Fused dual-agent 100-dim observations for 1v1 duels: scans particles, blocks, vortices,
+    /// and mist clouds ONCE for both fighters instead of 2×N times.
+    pub fn observe_both_with_memory(&self) -> ([f32; NET_IN], [f32; NET_IN]) {
+        if self.benders.len() != 2 || self.benders[0].team == self.benders[1].team {
+            return (self.observe_with_memory(0), self.observe_with_memory(1));
+        }
+        let p0 = self.benders[0].pos;
+        let p1 = self.benders[1].pos;
+
+        let mut orbit = [0.0f32; 2];
+        let mut near_water = [0.0f32; 2];
+        let mut near_fire = [0.0f32; 2];
+        let mut near_shards = [0.0f32; 2];
+        let mut own_sum_x = [0.0f32; 2];
+        let mut own_sum_y = [0.0f32; 2];
+        let mut own_sum_vx = [0.0f32; 2];
+        let mut own_sum_vy = [0.0f32; 2];
+        let mut own_cnt = [0.0f32; 2];
+        let mut top_p0: [(f32, usize); 3] = [(f32::INFINITY, usize::MAX); 3];
+        let mut top_p1: [(f32, usize); 3] = [(f32::INFINITY, usize::MAX); 3];
+        let mut steam_cnt = 0usize;
+
+        for (pi, p) in self.particles.iter().enumerate() {
+            let dx0 = p.pos.x - p0.x;
+            let dy0 = p.pos.y - p0.y;
+            let d2_0 = dx0 * dx0 + dy0 * dy0;
+            let dx1 = p.pos.x - p1.x;
+            let dy1 = p.pos.y - p1.y;
+            let d2_1 = dx1 * dx1 + dy1 * dy1;
+            if p.kind == ParticleKind::Steam {
+                if steam_cnt < 3 && (d2_0 < 125.0 * 125.0 || d2_1 < 125.0 * 125.0) {
+                    steam_cnt += 1;
+                }
+                continue;
+            }
+            let owner = p.owner;
+            let is_shield = p.shield_orbit > 0.0;
+            if is_shield {
+                if owner == 0 {
+                    orbit[0] += 1.0;
+                } else {
+                    orbit[1] += 1.0;
+                }
+            }
+            let near0 = d2_0 < 260.0 * 260.0;
+            let near1 = d2_1 < 260.0 * 260.0;
+            if near0 || near1 {
+                match p.kind {
+                    ParticleKind::Water | ParticleKind::Ice => {
+                        if near0 { near_water[0] += 1.0; }
+                        if near1 { near_water[1] += 1.0; }
+                    }
+                    ParticleKind::Fire | ParticleKind::BlueFire => {
+                        if near0 { near_fire[0] += 1.0; }
+                        if near1 { near_fire[1] += 1.0; }
+                    }
+                    ParticleKind::EarthShard => {
+                        if near0 { near_shards[0] += 1.0; }
+                        if near1 { near_shards[1] += 1.0; }
+                    }
+                    _ => {}
+                }
+            }
+            if owner == 0 {
+                if !is_shield {
+                    own_sum_x[0] += dx0;
+                    own_sum_y[0] += dy0;
+                    own_sum_vx[0] += p.vel.x;
+                    own_sum_vy[0] += p.vel.y;
+                    own_cnt[0] += 1.0;
+                }
+                if d2_1 < top_p1[2].0 {
+                    if d2_1 < top_p1[0].0 {
+                        top_p1[2] = top_p1[1];
+                        top_p1[1] = top_p1[0];
+                        top_p1[0] = (d2_1, pi);
+                    } else if d2_1 < top_p1[1].0 {
+                        top_p1[2] = top_p1[1];
+                        top_p1[1] = (d2_1, pi);
+                    } else {
+                        top_p1[2] = (d2_1, pi);
+                    }
+                }
+            } else {
+                if owner == 1 && !is_shield {
+                    own_sum_x[1] += dx1;
+                    own_sum_y[1] += dy1;
+                    own_sum_vx[1] += p.vel.x;
+                    own_sum_vy[1] += p.vel.y;
+                    own_cnt[1] += 1.0;
+                }
+                if d2_0 < top_p0[2].0 {
+                    if d2_0 < top_p0[0].0 {
+                        top_p0[2] = top_p0[1];
+                        top_p0[1] = top_p0[0];
+                        top_p0[0] = (d2_0, pi);
+                    } else if d2_0 < top_p0[1].0 {
+                        top_p0[2] = top_p0[1];
+                        top_p0[1] = (d2_0, pi);
+                    } else {
+                        top_p0[2] = (d2_0, pi);
+                    }
+                }
+            }
+        }
+
+        let mut near_blk = [0usize; 2];
+        let mut top_blk0: [(f32, usize); 2] = [(f32::INFINITY, usize::MAX); 2];
+        let mut top_blk1: [(f32, usize); 2] = [(f32::INFINITY, usize::MAX); 2];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let d2_0 = (b.pos - p0).len_sq();
+            let d2_1 = (b.pos - p1).len_sq();
+            if d2_0 < 260.0 * 260.0 { near_blk[0] += 1; }
+            if d2_1 < 260.0 * 260.0 { near_blk[1] += 1; }
+            if d2_0 < top_blk0[1].0 {
+                if d2_0 < top_blk0[0].0 { top_blk0[1] = top_blk0[0]; top_blk0[0] = (d2_0, bi); }
+                else { top_blk0[1] = (d2_0, bi); }
+            }
+            if d2_1 < top_blk1[1].0 {
+                if d2_1 < top_blk1[0].0 { top_blk1[1] = top_blk1[0]; top_blk1[0] = (d2_1, bi); }
+                else { top_blk1[1] = (d2_1, bi); }
+            }
+        }
+
+        let mut best_v0 = None;
+        let mut best_v0_d2 = f32::INFINITY;
+        let mut best_v1 = None;
+        let mut best_v1_d2 = f32::INFINITY;
+        for (vi, v) in self.vortices.iter().enumerate() {
+            let d2_0 = (v.pos - p0).len_sq();
+            let d2_1 = (v.pos - p1).len_sq();
+            if d2_0 < best_v0_d2 { best_v0_d2 = d2_0; best_v0 = Some(vi); }
+            if d2_1 < best_v1_d2 { best_v1_d2 = d2_1; best_v1 = Some(vi); }
+        }
+
+        let mut mist = [false; 2];
+        for m in &self.mist_clouds {
+            let r2 = m.radius * m.radius;
+            if m.owner != 0 && (m.pos - p0).len_sq() < r2 { mist[0] = true; }
+            if m.owner != 1 && (m.pos - p1).len_sq() < r2 { mist[1] = true; }
+        }
+
+        let base0 = self.build_obs_from_scan(
+            0, 1, orbit[0], orbit[1], near_water[0], near_fire[0], near_shards[0],
+            own_sum_x[0], own_sum_y[0], own_sum_vx[0], own_sum_vy[0], own_cnt[0],
+            near_blk[0], top_blk0, top_p0, best_v0, mist[0], steam_cnt,
+        );
+        let base1 = self.build_obs_from_scan(
+            1, 0, orbit[1], orbit[0], near_water[1], near_fire[1], near_shards[1],
+            own_sum_x[1], own_sum_y[1], own_sum_vx[1], own_sum_vy[1], own_cnt[1],
+            near_blk[1], top_blk1, top_p1, best_v1, mist[1], steam_cnt,
+        );
+        let mut full0 = [0.0f32; NET_IN];
+        full0[..OBS_DIM].copy_from_slice(&base0);
+        full0[OBS_DIM..].copy_from_slice(&self.benders[0].mem);
+        let mut full1 = [0.0f32; NET_IN];
+        full1[..OBS_DIM].copy_from_slice(&base1);
+        full1[OBS_DIM..].copy_from_slice(&self.benders[1].mem);
+        (full0, full1)
     }
 
     pub fn step_repeated(&mut self, actions: [Action; 2]) -> StepOutcome {
@@ -1597,12 +1836,12 @@ impl Arena {
             }
         }
 
-        // Threat detection
+        // Threat detection (branch-minimal squared-distance scans, no sqrt)
         let incoming_proj = self.particles.iter().any(|p| {
-            p.owner != idx && p.shield_orbit <= 0.0 && p.kind != ParticleKind::Steam && (p.pos - me.pos).len() < 145.0
+            p.owner != idx && p.shield_orbit <= 0.0 && p.kind != ParticleKind::Steam && (p.pos - me.pos).len_sq() < 145.0 * 145.0
         });
         let incoming_blk = self.blocks.iter().any(|b| {
-            b.owner != idx && b.vel.len() > 140.0 && (b.pos - me.pos).len() < 185.0
+            b.owner != idx && b.vel.len_sq() > 140.0 * 140.0 && (b.pos - me.pos).len_sq() < 185.0 * 185.0
         });
         let enemy_shield = opp.shield_timer > 0.0;
         let opp_near_cliff = opp.pos.x < STAGE_LEFT + 190.0 || opp.pos.x > STAGE_RIGHT - 190.0;
@@ -1683,7 +1922,7 @@ impl Arena {
                     // Seismic Ripple!
                     return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
                 }
-                let has_blk = self.blocks.iter().any(|b| !b.is_ice && (b.pos - me.pos).len() < 260.0);
+                let has_blk = self.blocks.iter().any(|b| !b.is_ice && (b.pos - me.pos).len_sq() < 260.0 * 260.0);
                 let (m, pwr) = if has_blk && rng.gen_bool(0.45) { (5, 2) } else if rng.gen_bool(0.35) { (1, 2) } else { (3, 2) };
                 Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
