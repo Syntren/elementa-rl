@@ -14,6 +14,8 @@ const META_CELLS: usize = META_W * META_H;
 
 struct MetaLayer {
     grid: Vec<f32>,
+    x_min: usize,
+    x_max: usize,
     y_min: usize,
     y_max: usize,
     dirty: bool,
@@ -23,6 +25,8 @@ impl MetaLayer {
     fn new() -> Self {
         Self {
             grid: vec![0.0f32; META_CELLS],
+            x_min: META_W,
+            x_max: 0,
             y_min: META_H,
             y_max: 0,
             dirty: false,
@@ -38,6 +42,8 @@ impl MetaLayer {
             } else {
                 self.grid.fill(0.0);
             }
+            self.x_min = META_W;
+            self.x_max = 0;
             self.y_min = META_H;
             self.y_max = 0;
             self.dirty = false;
@@ -45,9 +51,33 @@ impl MetaLayer {
     }
 }
 
+struct BgCache {
+    key: (TimeOfDay, u32, u32, u32, u32),
+    sky_mesh: Mesh,
+    mtn_mesh: Mesh,
+}
+
+struct BedrockCache {
+    key: (TimeOfDay, u32, u32, u32),
+    mesh: Mesh,
+}
+
+struct SoilCache {
+    key: (TimeOfDay, u32, u32, u32),
+    depth: [f32; TERRAIN_COLS],
+    scorch: [f32; TERRAIN_COLS],
+    frost: [f32; TERRAIN_COLS],
+    wet: [f32; TERRAIN_COLS],
+    glow: [f32; TERRAIN_COLS],
+    mesh: Mesh,
+}
+
 struct RenderScratch {
     layers: [MetaLayer; 6], // 0:water, 1:ice, 2:fire, 3:bfire, 4:air, 5:steam
     pts: Vec<Pos2>,
+    bg_cache: Option<BgCache>,
+    bedrock_cache: Option<BedrockCache>,
+    soil_cache: Option<SoilCache>,
 }
 
 impl RenderScratch {
@@ -55,6 +85,9 @@ impl RenderScratch {
         Self {
             layers: std::array::from_fn(|_| MetaLayer::new()),
             pts: Vec::with_capacity(32),
+            bg_cache: None,
+            bedrock_cache: None,
+            soil_cache: None,
         }
     }
 
@@ -67,6 +100,15 @@ impl RenderScratch {
 
 thread_local! {
     static RENDER_SCRATCH: RefCell<RenderScratch> = RefCell::new(RenderScratch::new());
+}
+
+#[inline]
+fn alloc_mesh(vert_cap: usize, idx_cap: usize) -> Mesh {
+    Mesh {
+        vertices: Vec::with_capacity(vert_cap),
+        indices: Vec::with_capacity(idx_cap),
+        ..Default::default()
+    }
 }
 
 const DISC12: [(f32, f32); 12] = [
@@ -99,6 +141,15 @@ fn mesh_disc(mesh: &mut Mesh, c: Pos2, r: f32, color: Color32) {
         let next = if k == 11 { 1 } else { k + 2 };
         mesh.indices.extend_from_slice(&[base, base + k + 1, base + next]);
     }
+}
+
+#[inline(always)]
+fn mesh_tri(mesh: &mut Mesh, p0: Pos2, p1: Pos2, p2: Pos2, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: p0, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex { pos: p1, uv: WHITE_UV, color });
+    mesh.vertices.push(Vertex { pos: p2, uv: WHITE_UV, color });
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
 }
 
 #[inline(always)]
@@ -142,6 +193,27 @@ fn mesh_segment(mesh: &mut Mesh, a: Pos2, b: Pos2, width: f32, color: Color32) {
     );
 }
 
+#[inline]
+fn mesh_ridge(
+    mesh: &mut Mesh,
+    pts: &[Vec2],
+    bottom_y: f32,
+    fill: Color32,
+    rim: Option<(f32, Color32)>,
+    to_s: &impl Fn(Vec2) -> Pos2,
+) {
+    for w in pts.windows(2) {
+        let a = to_s(w[0]);
+        let b = to_s(w[1]);
+        let br = to_s(Vec2::new(w[1].x, bottom_y));
+        let bl = to_s(Vec2::new(w[0].x, bottom_y));
+        mesh_quad(mesh, a, b, br, bl, fill);
+        if let Some((width, col)) = rim {
+            mesh_segment(mesh, a, b, width, col);
+        }
+    }
+}
+
 #[inline(always)]
 fn mesh_rect_outline(mesh: &mut Mesh, r: EguiRect, width: f32, color: Color32) {
     let hw = width * 0.5;
@@ -168,290 +240,282 @@ impl TimeOfDay {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_scenic_background(
     painter: &Painter,
     time_of_day: TimeOfDay,
     time_sec: f64,
+    ox: f32,
+    oy: f32,
     scale: f32,
     cam_offset_x: f32,
     to_s: &impl Fn(Vec2) -> Pos2,
     rect_s: &impl Fn(f32, f32, f32, f32) -> EguiRect,
 ) {
-    // 1. Smooth vertex-interpolated atmospheric sky gradient + subtle auroral / horizon bloom
-    let stops: [(f32, Color32); 5] = match time_of_day {
-        TimeOfDay::Day => [
-            (0.0, Color32::from_rgb(56, 108, 174)),
-            (260.0, Color32::from_rgb(94, 146, 206)),
-            (540.0, Color32::from_rgb(144, 190, 232)),
-            (780.0, Color32::from_rgb(198, 224, 244)),
-            (WORLD_H, Color32::from_rgb(138, 170, 204)),
-        ],
-        TimeOfDay::Evening => [
-            (0.0, Color32::from_rgb(28, 20, 62)),
-            (250.0, Color32::from_rgb(84, 38, 92)),
-            (520.0, Color32::from_rgb(174, 72, 86)),
-            (770.0, Color32::from_rgb(248, 148, 82)),
-            (WORLD_H, Color32::from_rgb(104, 58, 76)),
-        ],
-        TimeOfDay::Night => [
-            (0.0, Color32::from_rgb(6, 10, 26)),
-            (260.0, Color32::from_rgb(12, 18, 44)),
-            (540.0, Color32::from_rgb(20, 30, 64)),
-            (780.0, Color32::from_rgb(30, 44, 84)),
-            (WORLD_H, Color32::from_rgb(14, 20, 40)),
-        ],
-    };
-    let mut sky_mesh = Mesh::default();
-    for s in 0..stops.len() - 1 {
-        let (y0, c0) = stops[s];
-        let (y1, c1) = stops[s + 1];
-        mesh_vgrad_rect(&mut sky_mesh, rect_s(0.0, y0, WORLD_W, y1 - y0 + 1.0), c0, c1);
-    }
-    if time_of_day == TimeOfDay::Night {
-        // Soft polar aurora ribbon + 84 multi-hued twinkling stars batched into sky_mesh
-        let wave = (time_sec as f32 * 0.45).sin() * 26.0;
-        mesh_vgrad_rect(
-            &mut sky_mesh,
-            rect_s(0.0, 90.0 + wave * 0.3, WORLD_W, 130.0),
-            Color32::from_rgba_unmultiplied(36, 148, 132, 0),
-            Color32::from_rgba_unmultiplied(54, 186, 158, 22),
-        );
-        mesh_vgrad_rect(
-            &mut sky_mesh,
-            rect_s(0.0, 220.0 + wave * 0.3, WORLD_W, 90.0),
-            Color32::from_rgba_unmultiplied(54, 186, 158, 22),
-            Color32::from_rgba_unmultiplied(36, 148, 132, 0),
-        );
-        for i in 0..84usize {
-            let sx = ((i * 197 + 73) % 1880) as f32 + 20.0;
-            let sy = ((i * 113 + 31) % 470) as f32 + 16.0;
-            let tw = (time_sec as f32 * (1.5 + (i % 5) as f32 * 0.55) + i as f32).sin() * 0.5 + 0.5;
-            let alpha = (75.0 + tw * 175.0) as u8;
-            let sz = if i % 7 == 0 { 3.6 } else if i % 3 == 0 { 2.6 } else { 1.8 };
-            let col = match i % 4 {
-                0 => Color32::from_rgba_unmultiplied(255, 238, 196, alpha),
-                1 => Color32::from_rgba_unmultiplied(192, 226, 255, alpha),
-                _ => Color32::from_rgba_unmultiplied(232, 242, 255, alpha),
+    let cache_key = (time_of_day, ox.to_bits(), oy.to_bits(), scale.to_bits(), cam_offset_x.to_bits());
+    RENDER_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let hit = sc.bg_cache.as_ref().is_some_and(|c| c.key == cache_key);
+        if !hit {
+            // 1. Static smooth vertex-interpolated atmospheric sky gradient
+            let stops: [(f32, Color32); 5] = match time_of_day {
+                TimeOfDay::Day => [
+                    (0.0, Color32::from_rgb(56, 108, 174)),
+                    (260.0, Color32::from_rgb(94, 146, 206)),
+                    (540.0, Color32::from_rgb(144, 190, 232)),
+                    (780.0, Color32::from_rgb(198, 224, 244)),
+                    (WORLD_H, Color32::from_rgb(138, 170, 204)),
+                ],
+                TimeOfDay::Evening => [
+                    (0.0, Color32::from_rgb(28, 20, 62)),
+                    (250.0, Color32::from_rgb(84, 38, 92)),
+                    (520.0, Color32::from_rgb(174, 72, 86)),
+                    (770.0, Color32::from_rgb(248, 148, 82)),
+                    (WORLD_H, Color32::from_rgb(104, 58, 76)),
+                ],
+                TimeOfDay::Night => [
+                    (0.0, Color32::from_rgb(6, 10, 26)),
+                    (260.0, Color32::from_rgb(12, 18, 44)),
+                    (540.0, Color32::from_rgb(20, 30, 64)),
+                    (780.0, Color32::from_rgb(30, 44, 84)),
+                    (WORLD_H, Color32::from_rgb(14, 20, 40)),
+                ],
             };
-            sky_mesh.add_colored_rect(rect_s(sx, sy, sz, sz), col);
-        }
-    }
-    painter.add(Shape::mesh(sky_mesh));
+            let mut sky_mesh = alloc_mesh(16, 24);
+            for s in 0..stops.len() - 1 {
+                let (y0, c0) = stops[s];
+                let (y1, c1) = stops[s + 1];
+                mesh_vgrad_rect(&mut sky_mesh, rect_s(0.0, y0, WORLD_W, y1 - y0 + 1.0), c0, c1);
+            }
 
-    // 2. Celestial body + atmospheric solar/lunar scattering halo
-    let par_sun = cam_offset_x * 0.015;
-    match time_of_day {
-        TimeOfDay::Day => {
-            let sun_c = to_s(Vec2::new(1020.0 - par_sun, 182.0));
-            painter.circle_filled(sun_c, 220.0 * scale, Color32::from_rgba_unmultiplied(255, 252, 228, 14));
-            painter.circle_filled(sun_c, 138.0 * scale, Color32::from_rgba_unmultiplied(255, 252, 232, 32));
-            painter.circle_filled(sun_c, 84.0 * scale, Color32::from_rgba_unmultiplied(255, 254, 242, 68));
-            painter.circle_filled(sun_c, 48.0 * scale, Color32::from_rgba_unmultiplied(255, 255, 248, 220));
-        }
-        TimeOfDay::Evening => {
-            let sun_c = to_s(Vec2::new(980.0 - par_sun, 515.0));
-            painter.circle_filled(sun_c, 310.0 * scale, Color32::from_rgba_unmultiplied(255, 118, 52, 22));
-            painter.circle_filled(sun_c, 185.0 * scale, Color32::from_rgba_unmultiplied(255, 162, 72, 46));
-            painter.circle_filled(sun_c, 110.0 * scale, Color32::from_rgba_unmultiplied(255, 210, 112, 110));
-            painter.circle_filled(sun_c, 68.0 * scale, Color32::from_rgba_unmultiplied(255, 238, 176, 225));
-        }
-        TimeOfDay::Night => {
-            let moon_c = to_s(Vec2::new(1420.0 - par_sun, 176.0));
-            painter.circle_filled(moon_c, 160.0 * scale, Color32::from_rgba_unmultiplied(146, 188, 255, 16));
-            painter.circle_filled(moon_c, 86.0 * scale, Color32::from_rgba_unmultiplied(192, 220, 255, 36));
-            painter.circle_filled(moon_c, 42.0 * scale, Color32::from_rgb(236, 244, 255));
-            painter.circle_filled(
-                to_s(Vec2::new(1438.0 - par_sun, 164.0)),
-                35.0 * scale,
-                Color32::from_rgb(10, 15, 38),
-            );
-        }
-    }
+            // 4. Static Parallax Multi-Layered Alpine Ranges, Snow Caps, Mist Fog, Pagoda & Pines
+            let (far_col, far_rim, snow_col, snow_shade, mid_col, mid_rim, near_col, haze_col) = match time_of_day {
+                TimeOfDay::Day => (
+                    Color32::from_rgb(122, 148, 180),
+                    Color32::from_rgb(176, 202, 232),
+                    Color32::from_rgb(246, 250, 255),
+                    Color32::from_rgb(198, 218, 240),
+                    Color32::from_rgb(86, 110, 140),
+                    Color32::from_rgb(128, 156, 188),
+                    Color32::from_rgb(56, 76, 102),
+                    Color32::from_rgba_unmultiplied(186, 212, 236, 56),
+                ),
+                TimeOfDay::Evening => (
+                    Color32::from_rgb(112, 64, 98),
+                    Color32::from_rgb(224, 134, 116),
+                    Color32::from_rgb(255, 214, 176),
+                    Color32::from_rgb(184, 124, 134),
+                    Color32::from_rgb(74, 42, 76),
+                    Color32::from_rgb(176, 94, 104),
+                    Color32::from_rgb(44, 28, 54),
+                    Color32::from_rgba_unmultiplied(244, 148, 96, 48),
+                ),
+                TimeOfDay::Night => (
+                    Color32::from_rgb(24, 35, 64),
+                    Color32::from_rgb(64, 88, 136),
+                    Color32::from_rgb(154, 178, 214),
+                    Color32::from_rgb(92, 116, 154),
+                    Color32::from_rgb(17, 25, 48),
+                    Color32::from_rgb(44, 62, 98),
+                    Color32::from_rgb(12, 18, 34),
+                    Color32::from_rgba_unmultiplied(36, 54, 94, 64),
+                ),
+            };
 
-    // 3. Multi-layered volumetric clouds + ambient atmospheric specks batched into one Mesh
-    let (cloud_hi, cloud_mid, cloud_shadow, speck_col) = match time_of_day {
-        TimeOfDay::Day => (
-            Color32::from_rgba_unmultiplied(252, 254, 255, 230),
-            Color32::from_rgba_unmultiplied(226, 236, 248, 210),
-            Color32::from_rgba_unmultiplied(176, 198, 224, 185),
-            Color32::from_rgba_unmultiplied(255, 252, 220, 95),
-        ),
-        TimeOfDay::Evening => (
-            Color32::from_rgba_unmultiplied(255, 216, 158, 215),
-            Color32::from_rgba_unmultiplied(238, 152, 118, 195),
-            Color32::from_rgba_unmultiplied(134, 72, 102, 180),
-            Color32::from_rgba_unmultiplied(255, 196, 110, 135),
-        ),
-        TimeOfDay::Night => (
-            Color32::from_rgba_unmultiplied(84, 106, 148, 130),
-            Color32::from_rgba_unmultiplied(54, 70, 108, 135),
-            Color32::from_rgba_unmultiplied(26, 36, 64, 145),
-            Color32::from_rgba_unmultiplied(154, 245, 178, 145),
-        ),
-    };
-    let mut cloud_mesh = Mesh::default();
-    for (cx, cy, cw, spd) in [
-        (140.0, 108.0, 235.0, 5.2),
-        (560.0, 178.0, 185.0, 3.4),
-        (1040.0, 92.0, 265.0, 6.0),
-        (1460.0, 210.0, 195.0, 4.1),
-        (1780.0, 128.0, 170.0, 3.0),
-    ] {
-        let drift = ((time_sec as f32 * spd) % (WORLD_W + 320.0)) - 160.0;
-        let x = (cx + drift * 0.28 - cam_offset_x * 0.025).rem_euclid(WORLD_W - 100.0);
-        cloud_mesh.add_colored_rect(rect_s(x + cw * 0.16, cy - 22.0, cw * 0.56, 14.0), cloud_hi);
-        cloud_mesh.add_colored_rect(rect_s(x + cw * 0.06, cy - 10.0, cw * 0.84, 16.0), cloud_mid);
-        cloud_mesh.add_colored_rect(rect_s(x, cy + 4.0, cw, 16.0), cloud_mid);
-        cloud_mesh.add_colored_rect(rect_s(x + 8.0, cy + 20.0, cw - 12.0, 7.0), cloud_shadow);
-    }
-    // 26 subtle drifting atmospheric dust motes / fireflies
-    for i in 0..26usize {
-        let t = time_sec as f32;
-        let sx = ((i as f32 * 73.1 + t * (14.0 + (i % 4) as f32 * 4.5)).rem_euclid(WORLD_W - 80.0)) + 40.0;
-        let sy = 460.0 + ((i * 59) % 320) as f32 + (t * (1.4 + (i % 3) as f32 * 0.6) + i as f32).sin() * 16.0;
-        let sz = if time_of_day == TimeOfDay::Night { 3.5 } else { 2.5 };
-        cloud_mesh.add_colored_rect(rect_s(sx, sy, sz, sz), speck_col);
-    }
-    painter.add(Shape::mesh(cloud_mesh));
+            let mut mtn_mesh = alloc_mesh(256, 384);
+            let p_far = -cam_offset_x * 0.025;
+            let p_mid = -cam_offset_x * 0.055;
+            let p_near = -cam_offset_x * 0.095;
 
-    // 4. Parallax Multi-Layered Alpine Ranges with Rim Highlights & Aerial Perspective Fog
-    let (far_col, far_rim, snow_col, snow_shade, mid_col, mid_rim, near_col, haze_col) = match time_of_day {
-        TimeOfDay::Day => (
-            Color32::from_rgb(122, 148, 180),
-            Color32::from_rgb(176, 202, 232),
-            Color32::from_rgb(246, 250, 255),
-            Color32::from_rgb(198, 218, 240),
-            Color32::from_rgb(86, 110, 140),
-            Color32::from_rgb(128, 156, 188),
-            Color32::from_rgb(56, 76, 102),
-            Color32::from_rgba_unmultiplied(186, 212, 236, 56),
-        ),
-        TimeOfDay::Evening => (
-            Color32::from_rgb(112, 64, 98),
-            Color32::from_rgb(224, 134, 116),
-            Color32::from_rgb(255, 214, 176),
-            Color32::from_rgb(184, 124, 134),
-            Color32::from_rgb(74, 42, 76),
-            Color32::from_rgb(176, 94, 104),
-            Color32::from_rgb(44, 28, 54),
-            Color32::from_rgba_unmultiplied(244, 148, 96, 48),
-        ),
-        TimeOfDay::Night => (
-            Color32::from_rgb(24, 35, 64),
-            Color32::from_rgb(64, 88, 136),
-            Color32::from_rgb(154, 178, 214),
-            Color32::from_rgb(92, 116, 154),
-            Color32::from_rgb(17, 25, 48),
-            Color32::from_rgb(44, 62, 98),
-            Color32::from_rgb(12, 18, 34),
-            Color32::from_rgba_unmultiplied(36, 54, 94, 64),
-        ),
-    };
-
-    let p_far = -cam_offset_x * 0.025;
-    let p_mid = -cam_offset_x * 0.055;
-    let p_near = -cam_offset_x * 0.095;
-
-    let far_pts = [
-        Vec2::new(0.0, 520.0),
-        Vec2::new(260.0 + p_far, 345.0),
-        Vec2::new(540.0 + p_far, 478.0),
-        Vec2::new(960.0 + p_far, 215.0),
-        Vec2::new(1340.0 + p_far, 460.0),
-        Vec2::new(1640.0 + p_far, 326.0),
-        Vec2::new(WORLD_W, 470.0),
-    ];
-    let mut far_mtn = Vec::with_capacity(far_pts.len() + 2);
-    far_mtn.push(to_s(Vec2::new(0.0, WORLD_H)));
-    for &p in &far_pts {
-        far_mtn.push(to_s(p));
-    }
-    far_mtn.push(to_s(Vec2::new(WORLD_W, WORLD_H)));
-    painter.add(Shape::convex_polygon(far_mtn, far_col, Stroke::NONE));
-    for w in far_pts.windows(2) {
-        painter.line_segment([to_s(w[0]), to_s(w[1])], Stroke::new(2.0 * scale, far_rim));
-    }
-
-    // Two-tone sunlit & shaded Alpine glacier peaks
-    for (px, py) in [(960.0f32 + p_far, 215.0f32), (260.0 + p_far, 345.0), (1640.0 + p_far, 326.0)] {
-        let left_cap = vec![
-            to_s(Vec2::new(px, py)),
-            to_s(Vec2::new(px - 48.0, py + 64.0)),
-            to_s(Vec2::new(px - 12.0, py + 52.0)),
-            to_s(Vec2::new(px + 2.0, py + 68.0)),
-        ];
-        let right_cap = vec![
-            to_s(Vec2::new(px, py)),
-            to_s(Vec2::new(px + 2.0, py + 68.0)),
-            to_s(Vec2::new(px + 22.0, py + 56.0)),
-            to_s(Vec2::new(px + 48.0, py + 60.0)),
-        ];
-        painter.add(Shape::convex_polygon(left_cap, snow_col, Stroke::NONE));
-        painter.add(Shape::convex_polygon(right_cap, snow_shade, Stroke::NONE));
-    }
-
-    // Atmospheric mist veil between Far and Mid ranges
-    let mut fog_mesh = Mesh::default();
-    mesh_vgrad_rect(&mut fog_mesh, rect_s(0.0, 490.0, WORLD_W, 180.0), Color32::TRANSPARENT, haze_col);
-    painter.add(Shape::mesh(fog_mesh));
-
-    let mid_pts = [
-        Vec2::new(0.0, 650.0),
-        Vec2::new(380.0 + p_mid, 502.0),
-        Vec2::new(720.0 + p_mid, 662.0),
-        Vec2::new(1180.0 + p_mid, 518.0),
-        Vec2::new(1520.0 + p_mid, 622.0),
-        Vec2::new(WORLD_W, 560.0),
-    ];
-    let mut mid_mtn = Vec::with_capacity(mid_pts.len() + 2);
-    mid_mtn.push(to_s(Vec2::new(0.0, WORLD_H)));
-    for &p in &mid_pts {
-        mid_mtn.push(to_s(p));
-    }
-    mid_mtn.push(to_s(Vec2::new(WORLD_W, WORLD_H)));
-    painter.add(Shape::convex_polygon(mid_mtn, mid_col, Stroke::NONE));
-    for w in mid_pts.windows(2) {
-        painter.line_segment([to_s(w[0]), to_s(w[1])], Stroke::new(1.8 * scale, mid_rim));
-    }
-
-    // Distant Air-Temple Pagoda silhouette perched on the left ridge
-    let tx = 362.0 + p_mid;
-    let ty = 466.0;
-    painter.rect_filled(rect_s(tx + 8.0, ty + 14.0, 20.0, 26.0), Rounding::ZERO, near_col);
-    painter.rect_filled(rect_s(tx, ty + 10.0, 36.0, 6.0), Rounding::ZERO, near_col);
-    painter.rect_filled(rect_s(tx + 5.0, ty + 2.0, 26.0, 5.0), Rounding::ZERO, near_col);
-    painter.rect_filled(rect_s(tx + 15.0, ty - 7.0, 6.0, 10.0), Rounding::ZERO, near_col);
-    if time_of_day != TimeOfDay::Day {
-        let lc = to_s(Vec2::new(tx + 18.0, ty + 24.0));
-        painter.circle_filled(lc, 18.0 * scale, Color32::from_rgba_unmultiplied(255, 196, 86, 56));
-        painter.rect_filled(rect_s(tx + 16.0, ty + 22.0, 4.0, 5.0), Rounding::ZERO, Color32::from_rgb(255, 224, 128));
-    }
-
-    let near_mtn = vec![
-        to_s(Vec2::new(0.0, WORLD_H)),
-        to_s(Vec2::new(0.0, 745.0)),
-        to_s(Vec2::new(310.0 + p_near, 648.0)),
-        to_s(Vec2::new(660.0 + p_near, 770.0)),
-        to_s(Vec2::new(1040.0 + p_near, 676.0)),
-        to_s(Vec2::new(1460.0 + p_near, 742.0)),
-        to_s(Vec2::new(WORLD_W, 690.0)),
-        to_s(Vec2::new(WORLD_W, WORLD_H)),
-    ];
-    painter.add(Shape::convex_polygon(near_mtn, near_col, Stroke::NONE));
-
-    // Layered evergreen pine silhouettes along the lower ridges
-    for px in [110.0, 155.0, 240.0, 285.0, 1680.0, 1745.0, 1815.0] {
-        let pxx = px + p_near;
-        let base_y = 740.0;
-        for (h_off, w_half) in [(48.0, 12.0), (28.0, 16.0)] {
-            let tree = vec![
-                to_s(Vec2::new(pxx, base_y - h_off)),
-                to_s(Vec2::new(pxx - w_half, base_y - (h_off - 28.0).max(0.0))),
-                to_s(Vec2::new(pxx + w_half, base_y - (h_off - 28.0).max(0.0))),
+            let far_pts = [
+                Vec2::new(0.0, 520.0),
+                Vec2::new(260.0 + p_far, 345.0),
+                Vec2::new(540.0 + p_far, 478.0),
+                Vec2::new(960.0 + p_far, 215.0),
+                Vec2::new(1340.0 + p_far, 460.0),
+                Vec2::new(1640.0 + p_far, 326.0),
+                Vec2::new(WORLD_W, 470.0),
             ];
-            painter.add(Shape::convex_polygon(tree, near_col, Stroke::NONE));
+            mesh_ridge(&mut mtn_mesh, &far_pts, WORLD_H, far_col, Some((2.0 * scale, far_rim)), to_s);
+
+            for (px, py) in [(960.0f32 + p_far, 215.0f32), (260.0 + p_far, 345.0), (1640.0 + p_far, 326.0)] {
+                let p_top = to_s(Vec2::new(px, py));
+                let p_bot = to_s(Vec2::new(px + 2.0, py + 68.0));
+                mesh_quad(
+                    &mut mtn_mesh,
+                    p_top,
+                    to_s(Vec2::new(px - 48.0, py + 64.0)),
+                    to_s(Vec2::new(px - 12.0, py + 52.0)),
+                    p_bot,
+                    snow_col,
+                );
+                mesh_quad(
+                    &mut mtn_mesh,
+                    p_top,
+                    p_bot,
+                    to_s(Vec2::new(px + 22.0, py + 56.0)),
+                    to_s(Vec2::new(px + 48.0, py + 60.0)),
+                    snow_shade,
+                );
+            }
+
+            mesh_vgrad_rect(&mut mtn_mesh, rect_s(0.0, 490.0, WORLD_W, 180.0), Color32::TRANSPARENT, haze_col);
+
+            let mid_pts = [
+                Vec2::new(0.0, 650.0),
+                Vec2::new(380.0 + p_mid, 502.0),
+                Vec2::new(720.0 + p_mid, 662.0),
+                Vec2::new(1180.0 + p_mid, 518.0),
+                Vec2::new(1520.0 + p_mid, 622.0),
+                Vec2::new(WORLD_W, 560.0),
+            ];
+            mesh_ridge(&mut mtn_mesh, &mid_pts, WORLD_H, mid_col, Some((1.8 * scale, mid_rim)), to_s);
+
+            let tx = 362.0 + p_mid;
+            let ty = 466.0;
+            mtn_mesh.add_colored_rect(rect_s(tx + 8.0, ty + 14.0, 20.0, 26.0), near_col);
+            mtn_mesh.add_colored_rect(rect_s(tx, ty + 10.0, 36.0, 6.0), near_col);
+            mtn_mesh.add_colored_rect(rect_s(tx + 5.0, ty + 2.0, 26.0, 5.0), near_col);
+            mtn_mesh.add_colored_rect(rect_s(tx + 15.0, ty - 7.0, 6.0, 10.0), near_col);
+            if time_of_day != TimeOfDay::Day {
+                mesh_disc(&mut mtn_mesh, to_s(Vec2::new(tx + 18.0, ty + 24.0)), 18.0 * scale, Color32::from_rgba_unmultiplied(255, 196, 86, 56));
+                mtn_mesh.add_colored_rect(rect_s(tx + 16.0, ty + 22.0, 4.0, 5.0), Color32::from_rgb(255, 224, 128));
+            }
+
+            let near_pts = [
+                Vec2::new(0.0, 745.0),
+                Vec2::new(310.0 + p_near, 648.0),
+                Vec2::new(660.0 + p_near, 770.0),
+                Vec2::new(1040.0 + p_near, 676.0),
+                Vec2::new(1460.0 + p_near, 742.0),
+                Vec2::new(WORLD_W, 690.0),
+            ];
+            mesh_ridge(&mut mtn_mesh, &near_pts, WORLD_H, near_col, None, to_s);
+
+            for px in [110.0, 155.0, 240.0, 285.0, 1680.0, 1745.0, 1815.0] {
+                let pxx = px + p_near;
+                let base_y = 740.0;
+                for (h_off, w_half) in [(48.0, 12.0), (28.0, 16.0)] {
+                    mesh_tri(
+                        &mut mtn_mesh,
+                        to_s(Vec2::new(pxx, base_y - h_off)),
+                        to_s(Vec2::new(pxx - w_half, base_y - (h_off - 28.0).max(0.0))),
+                        to_s(Vec2::new(pxx + w_half, base_y - (h_off - 28.0).max(0.0))),
+                        near_col,
+                    );
+                }
+            }
+
+            sc.bg_cache = Some(BgCache {
+                key: cache_key,
+                sky_mesh,
+                mtn_mesh,
+            });
         }
-    }
+
+        let cache = sc.bg_cache.as_ref().unwrap();
+        painter.add(Shape::mesh(cache.sky_mesh.clone()));
+
+        // 2 & 3. Dynamic aurora, twinkling stars, solar/lunar halo, drifting clouds & motes batched into 1 Mesh
+        let t = time_sec as f32;
+        let mut sky_fx_mesh = alloc_mesh(600, 960);
+        if time_of_day == TimeOfDay::Night {
+            let wave = (t * 0.45).sin() * 26.0;
+            mesh_vgrad_rect(
+                &mut sky_fx_mesh,
+                rect_s(0.0, 90.0 + wave * 0.3, WORLD_W, 130.0),
+                Color32::from_rgba_unmultiplied(36, 148, 132, 0),
+                Color32::from_rgba_unmultiplied(54, 186, 158, 22),
+            );
+            mesh_vgrad_rect(
+                &mut sky_fx_mesh,
+                rect_s(0.0, 220.0 + wave * 0.3, WORLD_W, 90.0),
+                Color32::from_rgba_unmultiplied(54, 186, 158, 22),
+                Color32::from_rgba_unmultiplied(36, 148, 132, 0),
+            );
+            for i in 0..84usize {
+                let sx = ((i * 197 + 73) % 1880) as f32 + 20.0;
+                let sy = ((i * 113 + 31) % 470) as f32 + 16.0;
+                let tw = (t * (1.5 + (i % 5) as f32 * 0.55) + i as f32).sin() * 0.5 + 0.5;
+                let alpha = (75.0 + tw * 175.0) as u8;
+                let sz = if i % 7 == 0 { 3.6 } else if i % 3 == 0 { 2.6 } else { 1.8 };
+                let col = match i % 4 {
+                    0 => Color32::from_rgba_unmultiplied(255, 238, 196, alpha),
+                    1 => Color32::from_rgba_unmultiplied(192, 226, 255, alpha),
+                    _ => Color32::from_rgba_unmultiplied(232, 242, 255, alpha),
+                };
+                sky_fx_mesh.add_colored_rect(rect_s(sx, sy, sz, sz), col);
+            }
+        }
+
+        let par_sun = cam_offset_x * 0.015;
+        match time_of_day {
+            TimeOfDay::Day => {
+                let sun_c = to_s(Vec2::new(1020.0 - par_sun, 182.0));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 220.0 * scale, Color32::from_rgba_unmultiplied(255, 252, 228, 14));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 138.0 * scale, Color32::from_rgba_unmultiplied(255, 252, 232, 32));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 84.0 * scale, Color32::from_rgba_unmultiplied(255, 254, 242, 68));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 48.0 * scale, Color32::from_rgba_unmultiplied(255, 255, 248, 220));
+            }
+            TimeOfDay::Evening => {
+                let sun_c = to_s(Vec2::new(980.0 - par_sun, 515.0));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 310.0 * scale, Color32::from_rgba_unmultiplied(255, 118, 52, 22));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 185.0 * scale, Color32::from_rgba_unmultiplied(255, 162, 72, 46));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 110.0 * scale, Color32::from_rgba_unmultiplied(255, 210, 112, 110));
+                mesh_disc(&mut sky_fx_mesh, sun_c, 68.0 * scale, Color32::from_rgba_unmultiplied(255, 238, 176, 225));
+            }
+            TimeOfDay::Night => {
+                let moon_c = to_s(Vec2::new(1420.0 - par_sun, 176.0));
+                mesh_disc(&mut sky_fx_mesh, moon_c, 160.0 * scale, Color32::from_rgba_unmultiplied(146, 188, 255, 16));
+                mesh_disc(&mut sky_fx_mesh, moon_c, 86.0 * scale, Color32::from_rgba_unmultiplied(192, 220, 255, 36));
+                mesh_disc(&mut sky_fx_mesh, moon_c, 42.0 * scale, Color32::from_rgb(236, 244, 255));
+                mesh_disc(&mut sky_fx_mesh, to_s(Vec2::new(1438.0 - par_sun, 164.0)), 35.0 * scale, Color32::from_rgb(10, 15, 38));
+            }
+        }
+
+        let (cloud_hi, cloud_mid, cloud_shadow, speck_col) = match time_of_day {
+            TimeOfDay::Day => (
+                Color32::from_rgba_unmultiplied(252, 254, 255, 230),
+                Color32::from_rgba_unmultiplied(226, 236, 248, 210),
+                Color32::from_rgba_unmultiplied(176, 198, 224, 185),
+                Color32::from_rgba_unmultiplied(255, 252, 220, 95),
+            ),
+            TimeOfDay::Evening => (
+                Color32::from_rgba_unmultiplied(255, 216, 158, 215),
+                Color32::from_rgba_unmultiplied(238, 152, 118, 195),
+                Color32::from_rgba_unmultiplied(134, 72, 102, 180),
+                Color32::from_rgba_unmultiplied(255, 196, 110, 135),
+            ),
+            TimeOfDay::Night => (
+                Color32::from_rgba_unmultiplied(84, 106, 148, 130),
+                Color32::from_rgba_unmultiplied(54, 70, 108, 135),
+                Color32::from_rgba_unmultiplied(26, 36, 64, 145),
+                Color32::from_rgba_unmultiplied(154, 245, 178, 145),
+            ),
+        };
+        for (cx, cy, cw, spd) in [
+            (140.0, 108.0, 235.0, 5.2),
+            (560.0, 178.0, 185.0, 3.4),
+            (1040.0, 92.0, 265.0, 6.0),
+            (1460.0, 210.0, 195.0, 4.1),
+            (1780.0, 128.0, 170.0, 3.0),
+        ] {
+            let drift = ((t * spd) % (WORLD_W + 320.0)) - 160.0;
+            let x = (cx + drift * 0.28 - cam_offset_x * 0.025).rem_euclid(WORLD_W - 100.0);
+            sky_fx_mesh.add_colored_rect(rect_s(x + cw * 0.16, cy - 22.0, cw * 0.56, 14.0), cloud_hi);
+            sky_fx_mesh.add_colored_rect(rect_s(x + cw * 0.06, cy - 10.0, cw * 0.84, 16.0), cloud_mid);
+            sky_fx_mesh.add_colored_rect(rect_s(x, cy + 4.0, cw, 16.0), cloud_mid);
+            sky_fx_mesh.add_colored_rect(rect_s(x + 8.0, cy + 20.0, cw - 12.0, 7.0), cloud_shadow);
+        }
+        for i in 0..26usize {
+            let sx = ((i as f32 * 73.1 + t * (14.0 + (i % 4) as f32 * 4.5)).rem_euclid(WORLD_W - 80.0)) + 40.0;
+            let sy = 460.0 + ((i * 59) % 320) as f32 + (t * (1.4 + (i % 3) as f32 * 0.6) + i as f32).sin() * 16.0;
+            let sz = if time_of_day == TimeOfDay::Night { 3.5 } else { 2.5 };
+            sky_fx_mesh.add_colored_rect(rect_s(sx, sy, sz, sz), speck_col);
+        }
+        painter.add(Shape::mesh(sky_fx_mesh));
+        painter.add(Shape::mesh(cache.mtn_mesh.clone()));
+    });
 }
 
 
@@ -494,6 +558,8 @@ fn splat_field(layer: &mut MetaLayer, pos: Vec2, radius: f32, weight: f32) {
     let y0 = y0_i as usize;
     let y1 = y1_i as usize;
     layer.dirty = true;
+    layer.x_min = layer.x_min.min(x0);
+    layer.x_max = layer.x_max.max(x1);
     layer.y_min = layer.y_min.min(y0);
     layer.y_max = layer.y_max.max(y1);
 
@@ -516,10 +582,10 @@ fn splat_field(layer: &mut MetaLayer, pos: Vec2, radius: f32, weight: f32) {
     }
 }
 
-/// 4-tier horizontal run-length merged pixel-art metaball renderer batched into a single `egui::Mesh`!
+/// 4-tier horizontal run-length merged pixel-art metaball renderer appended into a batched `egui::Mesh`!
 #[allow(clippy::too_many_arguments)]
 fn draw_metaball_layer_4(
-    painter: &Painter,
+    mesh: &mut Mesh,
     layer: &MetaLayer,
     ox: f32,
     oy: f32,
@@ -533,11 +599,13 @@ fn draw_metaball_layer_4(
     c3: Color32,
     c4: Color32,
 ) {
-    if !layer.dirty || layer.y_min > layer.y_max || layer.y_max >= META_H {
+    if !layer.dirty || layer.y_min > layer.y_max || layer.y_max >= META_H || layer.x_min > layer.x_max {
         return;
     }
     let grid = &layer.grid;
     let cs = META_CELL * scale;
+    let gx0 = layer.x_min & !7;
+    let gx1 = ((layer.x_max + 8) & !7).min(META_W);
     let classify = |v: f32| -> u8 {
         if v >= t4 {
             4
@@ -551,12 +619,11 @@ fn draw_metaball_layer_4(
             0
         }
     };
-    let mut mesh = Mesh::default();
     let v_t1 = wide::f32x8::splat(t1);
     for gy in layer.y_min..=layer.y_max {
         let row = gy * META_W;
-        let row_slice = &grid[row..row + META_W];
-        // Fast SIMD empty-row skip (META_W = 240 = 30 x f32x8)
+        let row_slice = &grid[row + gx0..row + gx1];
+        // Fast SIMD empty-row skip bounded strictly to splatted horizontal span
         let mut row_active = false;
         for chunk in row_slice.chunks_exact(8) {
             let v = wide::f32x8::new([
@@ -572,16 +639,17 @@ fn draw_metaball_layer_4(
             continue;
         }
         let py = oy + gy as f32 * cs;
-        let mut gx = 0;
-        while gx < META_W {
-            let tier = classify(row_slice[gx]);
+        let mut gx = gx0;
+        let end_gx = (layer.x_max + 1).min(META_W);
+        while gx < end_gx {
+            let tier = classify(grid[row + gx]);
             if tier == 0 {
                 gx += 1;
                 continue;
             }
             let start = gx;
             gx += 1;
-            while gx < META_W && classify(row_slice[gx]) == tier {
+            while gx < end_gx && classify(grid[row + gx]) == tier {
                 gx += 1;
             }
             let col = match tier {
@@ -596,9 +664,6 @@ fn draw_metaball_layer_4(
             );
             mesh.add_colored_rect(rect, col);
         }
-    }
-    if !mesh.indices.is_empty() {
-        painter.add(Shape::mesh(mesh));
     }
 }
 
@@ -644,9 +709,9 @@ pub fn draw_arena(
     } else {
         0.0
     };
-    draw_scenic_background(painter, time_of_day, time_sec, scale, cam_offset_x, &to_s, &rect_s);
+    draw_scenic_background(painter, time_of_day, time_sec, ox, oy, scale, cam_offset_x, &to_s, &rect_s);
 
-    // 3. Geological Stratified Dirt Stage + Basalt Bedrock Layer
+    // 3. Cached Indestructible Basalt Bedrock + Stratified Soil/Surface Layer
     let (dirt_top_col, dirt_mid_col, dirt_deep_col, brick_line_col, grass_hi, grass_lo, bedrock_col, bedrock_dark) = match time_of_day {
         TimeOfDay::Day => (
             Color32::from_rgb(124, 90, 60),
@@ -680,151 +745,186 @@ pub fn draw_arena(
         ),
     };
 
-    let mut terrain_mesh = Mesh::default();
-    let cliff_col = Color32::from_rgb(28, 22, 20);
-    let basalt_line_col = Color32::from_rgb(16, 18, 26);
-    let slate_cap_col = Color32::from_rgb(92, 106, 130);
-    let fleck_col = Color32::from_rgb(84, 132, 164);
-    let ember_col = Color32::from_rgb(255, 118, 32);
-    let flower_col = Color32::from_rgb(248, 220, 96);
-    let inv_scale = 1.0 / scale.max(0.1);
-    let brick_t = 1.2 * inv_scale;
-    let basalt_t = 1.4 * inv_scale;
-    let cliff_t = 2.0 * inv_scale;
-
-    for col in 0..TERRAIN_COLS {
-        let depth = arena.terrain_depth[col].min(MAX_DIG_DEPTH);
-        let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
-        let top_y = FLOOR_Y + depth;
-
-        // Stratified soil layers down to BEDROCK_Y
-        let soil_h = (BEDROCK_Y - top_y).max(0.0);
-        if soil_h > 0.5 {
-            let h1 = soil_h.min(34.0);
-            mesh_vgrad_rect(&mut terrain_mesh, rect_s(x, top_y, TERRAIN_COL_W + 0.6, h1), dirt_top_col, dirt_mid_col);
-            if soil_h > 34.0 {
-                let h2 = (soil_h - 34.0).min(42.0);
-                terrain_mesh.add_colored_rect(rect_s(x, top_y + 34.0, TERRAIN_COL_W + 0.6, h2), dirt_mid_col);
-                // Mineral strata vein accent
-                if col % 2 == 0 {
-                    terrain_mesh.add_colored_rect(rect_s(x + 3.0, top_y + 42.0, TERRAIN_COL_W - 6.0, 3.0), dirt_top_col);
+    let t_key = (time_of_day, ox.to_bits(), oy.to_bits(), scale.to_bits());
+    RENDER_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let inv_scale = 1.0 / scale.max(0.1);
+        let basalt_t = 1.4 * inv_scale;
+        let bedrock_hit = sc.bedrock_cache.as_ref().is_some_and(|c| c.key == t_key);
+        if !bedrock_hit {
+            let mut b_mesh = alloc_mesh(1600, 2400);
+            let basalt_line_col = Color32::from_rgb(16, 18, 26);
+            let slate_cap_col = Color32::from_rgb(92, 106, 130);
+            let fleck_col = Color32::from_rgb(84, 132, 164);
+            let bed_h = WORLD_H - BEDROCK_Y;
+            for col in 0..TERRAIN_COLS {
+                let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
+                mesh_vgrad_rect(&mut b_mesh, rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, bed_h), bedrock_col, bedrock_dark);
+                b_mesh.add_colored_rect(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, 5.5), slate_cap_col);
+                for r_i in 0..4usize {
+                    let by = BEDROCK_Y + 5.5 + r_i as f32 * 30.0;
+                    b_mesh.add_colored_rect(rect_s(x, by - basalt_t * 0.5, TERRAIN_COL_W, basalt_t), basalt_line_col);
+                    let bvx = x + if (col + r_i) % 2 == 0 { TERRAIN_COL_W * 0.6 } else { TERRAIN_COL_W * 0.3 };
+                    let bvh = (by + 30.0).min(WORLD_H) - by;
+                    if bvh > 0.0 {
+                        b_mesh.add_colored_rect(rect_s(bvx - basalt_t * 0.5, by, basalt_t, bvh), basalt_line_col);
+                    }
+                }
+                if col % 3 == 0 {
+                    b_mesh.add_colored_rect(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.5, 4.0), fleck_col);
                 }
             }
-            if soil_h > 76.0 {
-                mesh_vgrad_rect(&mut terrain_mesh, rect_s(x, top_y + 76.0, TERRAIN_COL_W + 0.6, soil_h - 76.0), dirt_mid_col, dirt_deep_col);
-            }
-            let tile_h = 28.0;
-            let mut ty = top_y + 16.0;
-            let mut row_i = 0;
-            while ty < BEDROCK_Y {
-                terrain_mesh.add_colored_rect(rect_s(x, ty - brick_t * 0.5, TERRAIN_COL_W, brick_t), brick_line_col);
-                let vx = x + if (col + row_i) % 2 == 0 { TERRAIN_COL_W * 0.5 } else { TERRAIN_COL_W * 0.25 };
-                let vh = (ty + tile_h).min(BEDROCK_Y) - ty;
-                if vh > 0.0 {
-                    terrain_mesh.add_colored_rect(rect_s(vx - brick_t * 0.5, ty, brick_t, vh), brick_line_col);
+            sc.bedrock_cache = Some(BedrockCache { key: t_key, mesh: b_mesh });
+        }
+
+        let soil_hit = sc.soil_cache.as_ref().is_some_and(|c| {
+            c.key == t_key
+                && c.depth == arena.terrain_depth
+                && c.scorch == arena.surface_scorch
+                && c.frost == arena.surface_frost
+                && c.wet == arena.surface_wet
+                && c.glow == arena.crater_glow
+        });
+        if !soil_hit {
+            let mut terrain_mesh = alloc_mesh(2048, 3072);
+            let cliff_col = Color32::from_rgb(28, 22, 20);
+            let ember_col = Color32::from_rgb(255, 118, 32);
+            let flower_col = Color32::from_rgb(248, 220, 96);
+            let brick_t = 1.2 * inv_scale;
+            let cliff_t = 2.0 * inv_scale;
+
+            for col in 0..TERRAIN_COLS {
+                let depth = arena.terrain_depth[col].min(MAX_DIG_DEPTH);
+                let x = STAGE_LEFT + col as f32 * TERRAIN_COL_W;
+                let top_y = FLOOR_Y + depth;
+
+                let soil_h = (BEDROCK_Y - top_y).max(0.0);
+                if soil_h > 0.5 {
+                    let h1 = soil_h.min(34.0);
+                    mesh_vgrad_rect(&mut terrain_mesh, rect_s(x, top_y, TERRAIN_COL_W + 0.6, h1), dirt_top_col, dirt_mid_col);
+                    if soil_h > 34.0 {
+                        let h2 = (soil_h - 34.0).min(42.0);
+                        terrain_mesh.add_colored_rect(rect_s(x, top_y + 34.0, TERRAIN_COL_W + 0.6, h2), dirt_mid_col);
+                        if col % 2 == 0 {
+                            terrain_mesh.add_colored_rect(rect_s(x + 3.0, top_y + 42.0, TERRAIN_COL_W - 6.0, 3.0), dirt_top_col);
+                        }
+                    }
+                    if soil_h > 76.0 {
+                        mesh_vgrad_rect(&mut terrain_mesh, rect_s(x, top_y + 76.0, TERRAIN_COL_W + 0.6, soil_h - 76.0), dirt_mid_col, dirt_deep_col);
+                    }
+                    let tile_h = 28.0;
+                    let mut ty = top_y + 16.0;
+                    let mut row_i = 0;
+                    while ty < BEDROCK_Y {
+                        terrain_mesh.add_colored_rect(rect_s(x, ty - brick_t * 0.5, TERRAIN_COL_W, brick_t), brick_line_col);
+                        let vx = x + if (col + row_i) % 2 == 0 { TERRAIN_COL_W * 0.5 } else { TERRAIN_COL_W * 0.25 };
+                        let vh = (ty + tile_h).min(BEDROCK_Y) - ty;
+                        if vh > 0.0 {
+                            terrain_mesh.add_colored_rect(rect_s(vx - brick_t * 0.5, ty, brick_t, vh), brick_line_col);
+                        }
+                        ty += tile_h;
+                        row_i += 1;
+                    }
                 }
-                ty += tile_h;
-                row_i += 1;
-            }
-        }
 
-        // Indestructible Basalt Bedrock Layer (BEDROCK_Y .. WORLD_H)
-        let bed_h = WORLD_H - BEDROCK_Y;
-        mesh_vgrad_rect(&mut terrain_mesh, rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, bed_h), bedrock_col, bedrock_dark);
-        terrain_mesh.add_colored_rect(rect_s(x, BEDROCK_Y, TERRAIN_COL_W + 0.6, 5.5), slate_cap_col);
-        for r_i in 0..4usize {
-            let by = BEDROCK_Y + 5.5 + r_i as f32 * 30.0;
-            terrain_mesh.add_colored_rect(rect_s(x, by - basalt_t * 0.5, TERRAIN_COL_W, basalt_t), basalt_line_col);
-            let bvx = x + if (col + r_i) % 2 == 0 { TERRAIN_COL_W * 0.6 } else { TERRAIN_COL_W * 0.3 };
-            let bvh = (by + 30.0).min(WORLD_H) - by;
-            if bvh > 0.0 {
-                terrain_mesh.add_colored_rect(rect_s(bvx - basalt_t * 0.5, by, basalt_t, bvh), basalt_line_col);
-            }
-        }
-        if col % 3 == 0 {
-            terrain_mesh.add_colored_rect(rect_s(x + 12.0, BEDROCK_Y + 18.0, 5.5, 4.0), fleck_col);
-        }
+                let sc_v = arena.surface_scorch[col].clamp(0.0, 1.0);
+                let fr = arena.surface_frost[col].clamp(0.0, 1.0);
+                let wt = arena.surface_wet[col].clamp(0.0, 1.0);
+                let gl = arena.crater_glow[col].clamp(0.0, 1.0);
+                if depth < 5.0 {
+                    let g_col = if fr > 0.25 {
+                        Color32::from_rgb(
+                            lerp_u8(grass_hi.r(), 210, fr),
+                            lerp_u8(grass_hi.g(), 242, fr),
+                            lerp_u8(grass_hi.b(), 255, fr),
+                        )
+                    } else if sc_v > 0.15 {
+                        Color32::from_rgb(
+                            lerp_u8(grass_hi.r(), 46, sc_v),
+                            lerp_u8(grass_hi.g(), 32, sc_v),
+                            lerp_u8(grass_hi.b(), 28, sc_v),
+                        )
+                    } else if wt > 0.20 {
+                        Color32::from_rgb(
+                            lerp_u8(grass_hi.r(), 42, wt * 0.78),
+                            lerp_u8(grass_hi.g(), 124, wt * 0.78),
+                            lerp_u8(grass_hi.b(), 196, wt * 0.78),
+                        )
+                    } else {
+                        grass_hi
+                    };
+                    terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 9.5), g_col);
+                    terrain_mesh.add_colored_rect(rect_s(x, top_y + 9.5, TERRAIN_COL_W + 0.6, 5.0), grass_lo);
+                    if fr > 0.35 {
+                        terrain_mesh.add_colored_rect(rect_s(x + 2.0, top_y - 2.0, TERRAIN_COL_W - 4.0, 3.0), Color32::from_rgb(230, 248, 255));
+                    } else if wt > 0.35 {
+                        terrain_mesh.add_colored_rect(rect_s(x + 4.0, top_y + 1.0, TERRAIN_COL_W - 8.0, 2.5), Color32::from_rgba_unmultiplied(150, 224, 255, 195));
+                    }
+                    if sc_v > 0.45 || gl > 0.25 {
+                        let emb = Color32::from_rgb(
+                            lerp_u8(ember_col.r(), 255, gl),
+                            lerp_u8(ember_col.g(), 150, gl),
+                            lerp_u8(ember_col.b(), 42, gl),
+                        );
+                        terrain_mesh.add_colored_rect(rect_s(x + 10.0, top_y + 2.0, 9.0, 3.5), emb);
+                    }
+                    if sc_v < 0.35 && wt < 0.35 && gl < 0.25 {
+                        terrain_mesh.add_colored_rect(rect_s(x + 5.0, top_y - 5.0, 4.0, 5.0), grass_hi);
+                        terrain_mesh.add_colored_rect(rect_s(x + 14.0, top_y - 3.5, 3.5, 3.5), grass_lo);
+                        terrain_mesh.add_colored_rect(rect_s(x + 25.0, top_y - 4.5, 4.0, 4.5), grass_hi);
+                        if col % 5 == 2 && time_of_day != TimeOfDay::Night {
+                            terrain_mesh.add_colored_rect(rect_s(x + 17.0, top_y - 6.5, 4.0, 3.5), flower_col);
+                        }
+                    }
+                } else {
+                    let base_cap = if fr > 0.25 {
+                        Color32::from_rgb(lerp_u8(dirt_top_col.r(), 175, fr), lerp_u8(dirt_top_col.g(), 224, fr), lerp_u8(dirt_top_col.b(), 250, fr))
+                    } else if wt > 0.20 {
+                        Color32::from_rgb(lerp_u8(dirt_top_col.r(), 42, wt * 0.72), lerp_u8(dirt_top_col.g(), 96, wt * 0.72), lerp_u8(dirt_top_col.b(), 148, wt * 0.72))
+                    } else if sc_v > 0.12 {
+                        Color32::from_rgb(lerp_u8(dirt_top_col.r(), 36, sc_v), lerp_u8(dirt_top_col.g(), 26, sc_v), lerp_u8(dirt_top_col.b(), 22, sc_v))
+                    } else {
+                        dirt_deep_col
+                    };
+                    terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 8.5), base_cap);
+                    if gl > 0.12 {
+                        let glow_c = Color32::from_rgba_unmultiplied(255, lerp_u8(120, 210, gl), 36, (gl * 235.0) as u8);
+                        terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y + 1.5, 11.0, 3.0), glow_c);
+                        terrain_mesh.add_colored_rect(rect_s(x + 24.0, top_y + 3.0, 7.0, 2.5), glow_c);
+                    }
+                }
 
-        // Surface crust & foliage: Scorched craters + Embers + Wet sheen + Frost rim + Multi-blade grass
-        let sc = arena.surface_scorch[col].clamp(0.0, 1.0);
-        let fr = arena.surface_frost[col].clamp(0.0, 1.0);
-        let wt = arena.surface_wet[col].clamp(0.0, 1.0);
-        let gl = arena.crater_glow[col].clamp(0.0, 1.0);
-        if depth < 5.0 {
-            let g_col = if fr > 0.25 {
-                Color32::from_rgb(
-                    lerp_u8(grass_hi.r(), 210, fr),
-                    lerp_u8(grass_hi.g(), 242, fr),
-                    lerp_u8(grass_hi.b(), 255, fr),
-                )
-            } else if sc > 0.15 {
-                Color32::from_rgb(
-                    lerp_u8(grass_hi.r(), 46, sc),
-                    lerp_u8(grass_hi.g(), 32, sc),
-                    lerp_u8(grass_hi.b(), 28, sc),
-                )
-            } else if wt > 0.20 {
-                Color32::from_rgb(
-                    lerp_u8(grass_hi.r(), 42, wt * 0.78),
-                    lerp_u8(grass_hi.g(), 124, wt * 0.78),
-                    lerp_u8(grass_hi.b(), 196, wt * 0.78),
-                )
-            } else {
-                grass_hi
-            };
-            terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 9.5), g_col);
-            terrain_mesh.add_colored_rect(rect_s(x, top_y + 9.5, TERRAIN_COL_W + 0.6, 5.0), grass_lo);
-            if fr > 0.35 {
-                terrain_mesh.add_colored_rect(rect_s(x + 2.0, top_y - 2.0, TERRAIN_COL_W - 4.0, 3.0), Color32::from_rgb(230, 248, 255));
-            } else if wt > 0.35 {
-                terrain_mesh.add_colored_rect(rect_s(x + 4.0, top_y + 1.0, TERRAIN_COL_W - 8.0, 2.5), Color32::from_rgba_unmultiplied(150, 224, 255, 195));
-            }
-            if sc > 0.45 || gl > 0.25 {
-                let emb = Color32::from_rgb(
-                    lerp_u8(ember_col.r(), 255, gl),
-                    lerp_u8(ember_col.g(), 150, gl),
-                    lerp_u8(ember_col.b(), 42, gl),
-                );
-                terrain_mesh.add_colored_rect(rect_s(x + 10.0, top_y + 2.0, 9.0, 3.5), emb);
-            }
-            if sc < 0.35 && wt < 0.35 && gl < 0.25 {
-                terrain_mesh.add_colored_rect(rect_s(x + 5.0, top_y - 5.0, 4.0, 5.0), grass_hi);
-                terrain_mesh.add_colored_rect(rect_s(x + 14.0, top_y - 3.5, 3.5, 3.5), grass_lo);
-                terrain_mesh.add_colored_rect(rect_s(x + 25.0, top_y - 4.5, 4.0, 4.5), grass_hi);
-                if col % 5 == 2 && time_of_day != TimeOfDay::Night {
-                    terrain_mesh.add_colored_rect(rect_s(x + 17.0, top_y - 6.5, 4.0, 3.5), flower_col);
+                let left_open = col == 0 || arena.terrain_depth[col - 1] > depth + 10.0;
+                let right_open = col + 1 == TERRAIN_COLS || arena.terrain_depth[col + 1] > depth + 10.0;
+                if left_open {
+                    terrain_mesh.add_colored_rect(rect_s(x - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
+                }
+                if right_open {
+                    terrain_mesh.add_colored_rect(rect_s(x + TERRAIN_COL_W - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
                 }
             }
-        } else {
-            let base_cap = if fr > 0.25 {
-                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 175, fr), lerp_u8(dirt_top_col.g(), 224, fr), lerp_u8(dirt_top_col.b(), 250, fr))
-            } else if wt > 0.20 {
-                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 42, wt * 0.72), lerp_u8(dirt_top_col.g(), 96, wt * 0.72), lerp_u8(dirt_top_col.b(), 148, wt * 0.72))
-            } else if sc > 0.12 {
-                Color32::from_rgb(lerp_u8(dirt_top_col.r(), 36, sc), lerp_u8(dirt_top_col.g(), 26, sc), lerp_u8(dirt_top_col.b(), 22, sc))
-            } else {
-                dirt_deep_col
-            };
-            terrain_mesh.add_colored_rect(rect_s(x, top_y, TERRAIN_COL_W + 0.6, 8.5), base_cap);
-            if gl > 0.12 {
-                let glow_c = Color32::from_rgba_unmultiplied(255, lerp_u8(120, 210, gl), 36, (gl * 235.0) as u8);
-                terrain_mesh.add_colored_rect(rect_s(x + 7.0, top_y + 1.5, 11.0, 3.0), glow_c);
-                terrain_mesh.add_colored_rect(rect_s(x + 24.0, top_y + 3.0, 7.0, 2.5), glow_c);
-            }
+            sc.soil_cache = Some(SoilCache {
+                key: t_key,
+                depth: arena.terrain_depth,
+                scorch: arena.surface_scorch,
+                frost: arena.surface_frost,
+                wet: arena.surface_wet,
+                glow: arena.crater_glow,
+                mesh: terrain_mesh,
+            });
         }
 
-        let left_open = col == 0 || arena.terrain_depth[col - 1] > depth + 10.0;
-        let right_open = col + 1 == TERRAIN_COLS || arena.terrain_depth[col + 1] > depth + 10.0;
-        if left_open {
-            terrain_mesh.add_colored_rect(rect_s(x - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
+        if let Some(bc) = sc.bedrock_cache.as_ref() {
+            if !bc.mesh.indices.is_empty() {
+                painter.add(Shape::mesh(bc.mesh.clone()));
+            }
         }
-        if right_open {
-            terrain_mesh.add_colored_rect(rect_s(x + TERRAIN_COL_W - cliff_t * 0.5, top_y, cliff_t, WORLD_H - top_y), cliff_col);
+        if let Some(tc) = sc.soil_cache.as_ref() {
+            if !tc.mesh.indices.is_empty() {
+                painter.add(Shape::mesh(tc.mesh.clone()));
+            }
         }
-    }
-    if !terrain_mesh.indices.is_empty() {
-        painter.add(Shape::mesh(terrain_mesh));
-    }
+    });
 
     // 3b. Air Temple Floating Stone Platforms
     for plat in &arena.platforms {
@@ -928,9 +1028,10 @@ pub fn draw_arena(
             }
         }
 
+        let mut cool_mesh = alloc_mesh(1024, 1536);
         if f_steam.dirty {
             draw_metaball_layer_4(
-                painter, f_steam, ox, oy, scale,
+                &mut cool_mesh, f_steam, ox, oy, scale,
                 0.32, 0.68, 1.15, 1.75,
                 Color32::from_rgba_unmultiplied(186, 198, 212, 95),
                 Color32::from_rgba_unmultiplied(210, 220, 232, 145),
@@ -941,7 +1042,7 @@ pub fn draw_arena(
 
         if f_air.dirty {
             draw_metaball_layer_4(
-                painter, f_air, ox, oy, scale,
+                &mut cool_mesh, f_air, ox, oy, scale,
                 0.38, 0.74, 1.32, 2.05,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 95),  // bright translucent white crest (water-style)
                 Color32::from_rgba_unmultiplied(242, 248, 255, 135), // translucent white rim
@@ -952,43 +1053,42 @@ pub fn draw_arena(
 
         if f_water.dirty {
             draw_metaball_layer_4(
-                painter, f_water, ox, oy, scale,
+                &mut cool_mesh, f_water, ox, oy, scale,
                 0.38, 0.74, 1.32, 2.05,
                 Color32::from_rgb(138, 224, 255), // bright aqua foam crest
                 Color32::from_rgb(48, 168, 252),  // vivid liquid rim
                 Color32::from_rgb(24, 114, 228),  // rich ocean blue body
                 Color32::from_rgb(12, 74, 174),   // deep dense core
             );
-            let mut elec_mesh = Mesh::default();
             let sz = EguiVec2::splat(6.0 * scale);
             let elec_col = Color32::from_rgb(255, 244, 96);
             let foam_col = Color32::from_rgba_unmultiplied(228, 248, 255, 185);
             for (idx, p) in arena.particles.iter().enumerate() {
                 if p.kind == ParticleKind::Water {
                     if p.electrified > 0.0 {
-                        elec_mesh.add_colored_rect(EguiRect::from_center_size(to_s(p.pos), sz), elec_col);
+                        cool_mesh.add_colored_rect(EguiRect::from_center_size(to_s(p.pos), sz), elec_col);
                     } else if p.vel.len_sq() > 240.0 * 240.0 && idx % 2 == 0 {
-                        elec_mesh.add_colored_rect(
+                        cool_mesh.add_colored_rect(
                             EguiRect::from_center_size(to_s(p.pos + Vec2::new(-1.5, -2.0)), EguiVec2::splat(3.4 * scale)),
                             foam_col,
                         );
                     }
                 }
             }
-            if !elec_mesh.indices.is_empty() {
-                painter.add(Shape::mesh(elec_mesh));
-            }
         }
 
         if f_ice.dirty {
             draw_metaball_layer_4(
-                painter, f_ice, ox, oy, scale,
+                &mut cool_mesh, f_ice, ox, oy, scale,
                 0.36, 0.72, 1.30, 1.95,
                 Color32::from_rgb(236, 250, 255),
                 Color32::from_rgb(164, 228, 255),
                 Color32::from_rgb(104, 192, 242),
                 Color32::from_rgb(66, 152, 216),
             );
+        }
+        if !cool_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(cool_mesh));
         }
 
         // 4.2 DYNAMIC LIGHTING PASS (batched into 1 Mesh with precomputed 12-gon discs!)
@@ -997,7 +1097,7 @@ pub fn draw_arena(
             TimeOfDay::Evening => 0.72f32,
             TimeOfDay::Night => 1.15f32,
         };
-        let mut light_mesh = Mesh::default();
+        let mut light_mesh = alloc_mesh(1024, 3072);
         let fire_outer_a = (30.0 * light_boost) as u8;
         let fire_inner_a = (42.0 * light_boost) as u8;
         let bfire_outer_a = (46.0 * light_boost).min(200.0) as u8;
@@ -1084,9 +1184,10 @@ pub fn draw_arena(
             painter.add(Shape::mesh(light_mesh));
         }
 
+        let mut fire_mesh = alloc_mesh(512, 768);
         if f_fire.dirty {
             draw_metaball_layer_4(
-                painter, f_fire, ox, oy, scale,
+                &mut fire_mesh, f_fire, ox, oy, scale,
                 0.36, 0.70, 1.22, 1.85,
                 Color32::from_rgb(198, 46, 16),   // dark crimson outline
                 Color32::from_rgb(255, 128, 20),  // vivid orange flame
@@ -1097,7 +1198,7 @@ pub fn draw_arena(
 
         if f_bfire.dirty {
             draw_metaball_layer_4(
-                painter, f_bfire, ox, oy, scale,
+                &mut fire_mesh, f_bfire, ox, oy, scale,
                 0.34, 0.68, 1.20, 1.82,
                 Color32::from_rgb(14, 66, 198),   // deep royal blue aura
                 Color32::from_rgb(36, 164, 255),  // vivid electric blue halo
@@ -1105,10 +1206,13 @@ pub fn draw_arena(
                 Color32::from_rgb(245, 253, 255), // white-blue plasma core
             );
         }
+        if !fire_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(fire_mesh));
+        }
     });
 
     // 4.5 Physical Earth Shards, Ice Shards/Cracks, Air Streamlines & Beveled Stratified Blocks batched into one Mesh!
-    let mut rock_mesh = Mesh::default();
+    let mut rock_mesh = alloc_mesh(512, 768);
     for p in &arena.particles {
         if p.kind == ParticleKind::EarthShard {
             let r = p.radius * scale;
@@ -1349,7 +1453,7 @@ pub fn draw_arena(
     }
 
     // 8. VFX Sparks & Dynamic Weather Batched in a Single Mesh
-    let mut fx_mesh = Mesh::default();
+    let mut fx_mesh = alloc_mesh(256, 384);
     for sp in &arena.vfx {
         let a = ((sp.life / sp.max_life.max(0.01)).clamp(0.0, 1.0) * 235.0) as u8;
         let sz = sp.size * scale;
@@ -1487,11 +1591,11 @@ pub fn draw_podium_ceremony(
     };
     let arena_rect = rect_s(0.0, 0.0, WORLD_W, WORLD_H);
 
-    draw_scenic_background(painter, time_of_day, time_sec, scale, 0.0, &to_s, &rect_s);
+    draw_scenic_background(painter, time_of_day, time_sec, ox, oy, scale, 0.0, &to_s, &rect_s);
 
     // 2. Grass Island Stage (batched into 1 Mesh)
     {
-        let mut stage_mesh = Mesh::default();
+        let mut stage_mesh = alloc_mesh(12, 18);
         let w = TERRAIN_COLS as f32 * TERRAIN_COL_W + 0.5;
         let top_y = FLOOR_Y;
         let h = WORLD_H - top_y;
@@ -1522,7 +1626,7 @@ pub fn draw_podium_ceremony(
         );
     }
 
-    // 4. Real 240x135 Elemental Metaballs (zero-alloc reused layers)
+    // 4. Real 240x135 Elemental Metaballs (zero-alloc reused layers + 1 batched Mesh)
     RENDER_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         scratch.prepare();
@@ -1536,9 +1640,10 @@ pub fn draw_podium_ceremony(
                 _ => {}
             }
         }
+        let mut meta_mesh = alloc_mesh(1024, 1536);
         if f_air.dirty {
             draw_metaball_layer_4(
-                painter, f_air, ox, oy, scale, 0.32, 0.65, 1.12, 1.70,
+                &mut meta_mesh, f_air, ox, oy, scale, 0.32, 0.65, 1.12, 1.70,
                 Color32::from_rgba_unmultiplied(162, 190, 214, 110),
                 Color32::from_rgba_unmultiplied(196, 222, 242, 165),
                 Color32::from_rgba_unmultiplied(226, 242, 254, 205),
@@ -1547,24 +1652,27 @@ pub fn draw_podium_ceremony(
         }
         if f_water.dirty {
             draw_metaball_layer_4(
-                painter, f_water, ox, oy, scale, 0.38, 0.74, 1.32, 2.05,
+                &mut meta_mesh, f_water, ox, oy, scale, 0.38, 0.74, 1.32, 2.05,
                 Color32::from_rgb(122, 216, 255), Color32::from_rgb(46, 162, 250),
                 Color32::from_rgb(24, 114, 228), Color32::from_rgb(14, 78, 178),
             );
         }
         if f_fire.dirty {
             draw_metaball_layer_4(
-                painter, f_fire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
+                &mut meta_mesh, f_fire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
                 Color32::from_rgb(198, 46, 16), Color32::from_rgb(255, 128, 20),
                 Color32::from_rgb(255, 214, 58), Color32::from_rgb(255, 250, 196),
             );
         }
         if f_bfire.dirty {
             draw_metaball_layer_4(
-                painter, f_bfire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
+                &mut meta_mesh, f_bfire, ox, oy, scale, 0.36, 0.70, 1.22, 1.85,
                 Color32::from_rgb(18, 86, 212), Color32::from_rgb(48, 186, 255),
                 Color32::from_rgb(156, 236, 255), Color32::from_rgb(240, 252, 255),
             );
+        }
+        if !meta_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(meta_mesh));
         }
     });
 
