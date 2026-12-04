@@ -36,10 +36,32 @@ Pure-Rust physical elemental bending Deep RL (PPO) combat simulation with `wgpu`
 ### Prerequisites (Fedora Linux)
 
 ```bash
-sudo dnf install -y gcc pkg-config libxkbcommon-devel wayland-devel libX11-devel libXcursor-devel libXi-devel mesa-libGL-devel
+sudo dnf install -y gcc mold pkg-config libxkbcommon-devel wayland-devel libX11-devel libXcursor-devel libXi-devel mesa-libGL-devel
 ```
 
-### Build & Test
+> **Linker & Colab note:** `.cargo/config.toml` uses `mold` on `x86_64-unknown-linux-gnu` and caps `jobs = 6` to fit 7.4 GiB RAM hosts. On Linux systems without `mold` (or on Google Colab), pass `RUSTFLAGS="-C target-cpu=native" CARGO_BUILD_JOBS=$(nproc)`.
+
+### Fast Development & Testing (Recommended for Iteration)
+
+See [`AGENTS.md`](AGENTS.md) and [`BUILD_BENCHMARKS.md`](BUILD_BENCHMARKS.md) for full rules and timings.
+
+```bash
+# Instant type/warning check across all targets (0-warning policy enforced via [lints.rust]):
+cargo check --all-targets --no-default-features   # sim + rl only (116 crates)
+cargo check --all-targets                         # full project (326 crates)
+
+# Fast physics & RL unit/integration tests (~3s run, ~8-13s incremental):
+cargo test --no-default-features                  # 45 tests (CPU headless)
+cargo test --no-default-features --features gpu   # 45 tests (+ wgpu GPU)
+cargo test                                        # all 46 tests (+ GUI rendering)
+
+# Fast optimized binary/bench iteration (~8s incremental rebuild, lto = false):
+cargo build --profile fast
+cargo test --profile fast
+cargo run --profile fast -- perf
+```
+
+### Final Production Release Build (`lto = "fat"`, `codegen-units = 1`)
 
 ```bash
 cargo test --release
