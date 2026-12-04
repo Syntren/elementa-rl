@@ -1386,6 +1386,50 @@ pub fn draw_arena(
         painter.add(Shape::mesh(rock_mesh));
     }
 
+    // 5b. EarthShard -> EarthBlock Magnetic Gathering Tethers & Fusion Shockwave Pulses!
+    for b in &arena.benders {
+        if b.earth_sustain_active && b.is_alive() {
+            let center = b.earth_sustain_pos;
+            let r2 = (b.earth_sustain_radius * 2.4).powi(2);
+            let sc = to_s(center);
+            let tether_col = Color32::from_rgba_unmultiplied(224, 186, 108, 125);
+            for p in &arena.particles {
+                if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - center).len_sq() <= r2 {
+                    painter.line_segment([to_s(p.pos), sc], Stroke::new(1.3_f32 * scale, tether_col));
+                }
+            }
+        }
+    }
+    for fx in &arena.earth_fusions {
+        let t = (1.0 - fx.life / fx.max_life.max(0.01)).clamp(0.0, 1.0);
+        let alpha = ((1.0 - t) * 230.0) as u8;
+        let c = to_s(fx.pos);
+        let (ring_col, core_col) = if fx.is_basalt {
+            (
+                Color32::from_rgba_unmultiplied(136, 206, 255, alpha),
+                Color32::from_rgba_unmultiplied(164, 224, 255, (alpha as f32 * 0.35) as u8),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(238, 196, 112, alpha),
+                Color32::from_rgba_unmultiplied(214, 168, 88, (alpha as f32 * 0.35) as u8),
+            )
+        };
+        let impl_r = (fx.radius * (1.35 - 0.85 * t)).max(8.0) * scale;
+        let exp_r = (fx.radius * (0.45 + 1.05 * t)) * scale;
+        painter.circle_filled(c, exp_r * 0.65, core_col);
+        painter.circle_stroke(c, impl_r, Stroke::new(2.4_f32 * scale, ring_col));
+        painter.circle_stroke(c, exp_r, Stroke::new(1.8_f32 * scale, ring_col));
+        let rays = 6usize;
+        for k in 0..rays {
+            let ang = k as f32 * (std::f32::consts::TAU / rays as f32) + t * 0.6;
+            let (sa, ca) = ang.sin_cos();
+            let p0 = Pos2::new(c.x + ca * (impl_r * 0.55), c.y + sa * (impl_r * 0.55));
+            let p1 = Pos2::new(c.x + ca * (exp_r * 1.05), c.y + sa * (exp_r * 1.05));
+            painter.line_segment([p0, p1], Stroke::new(2.0_f32 * scale, ring_col));
+        }
+    }
+
     // 6. Forked Multi-Branch Golden Lightning Bolts + Impact Flash
     if !arena.bolts.is_empty() {
         RENDER_SCRATCH.with(|cell| {
@@ -2015,6 +2059,29 @@ fn draw_bender(
         }
     }
 
+    if b.earth_sustain_active {
+        let ec = to_s(b.earth_sustain_pos);
+        let frac = (b.earth_cluster_count as f32 / 6.0).clamp(0.0, 1.0);
+        let field_r = (b.earth_sustain_radius * (0.72 - 0.22 * frac)).max(32.0);
+        let outer_col = Color32::from_rgba_unmultiplied(
+            lerp_u8(192, 248, frac),
+            lerp_u8(152, 214, frac),
+            lerp_u8(94, 112, frac),
+            180,
+        );
+        let fill_col = Color32::from_rgba_unmultiplied(186, 146, 86, if frac > 0.65 { 34 } else { 18 });
+        painter.circle_filled(ec, field_r * scale, fill_col);
+        painter.circle_stroke(ec, field_r * scale, Stroke::new(1.7_f32, outer_col));
+        let spin = time_sec as f32 * (2.6 + frac * 3.0);
+        for k in 0..4usize {
+            let a = spin + k as f32 * std::f32::consts::FRAC_PI_2;
+            let (sa, ca) = a.sin_cos();
+            let p0 = Pos2::new(ec.x + ca * (field_r * 0.68 * scale), ec.y + sa * (field_r * 0.68 * scale));
+            let p1 = Pos2::new(ec.x + ca * (field_r * 1.02 * scale), ec.y + sa * (field_r * 1.02 * scale));
+            painter.line_segment([p0, p1], Stroke::new(2.0_f32, outer_col));
+        }
+    }
+
     if b.cursor_dir != CursorDir::None {
         let cur_s = to_s(b.cursor_pos);
         let col = rgb(b.element.primary_rgb(), 235);
@@ -2075,5 +2142,10 @@ fn draw_bender(
 
     let chi_frac = (b.chi / 100.0).clamp(0.0, 1.0);
     painter.rect_filled(rect_s(bar_x, bar_y + 8.5, bar_w, 3.0), Rounding::ZERO, Color32::from_rgb(30, 36, 48));
-    painter.rect_filled(rect_s(bar_x, bar_y + 8.5, bar_w * chi_frac, 3.0), Rounding::ZERO, Color32::from_rgb(76, 184, 255));
+    let chi_col = if b.element == Element::Earth && b.earth_grounded {
+        Color32::from_rgb(134, 224, 128)
+    } else {
+        Color32::from_rgb(76, 184, 255)
+    };
+    painter.rect_filled(rect_s(bar_x, bar_y + 8.5, bar_w * chi_frac, 3.0), Rounding::ZERO, chi_col);
 }

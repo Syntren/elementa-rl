@@ -995,7 +995,7 @@ fn rl_saved_brain_json_colab_compat_and_sensei_levels() {
 #[cfg(feature = "gui")]
 #[test]
 fn gui_rendering_day_evening_night_air_and_podium() {
-    use elementa_rl::sim::{Bender, LightningBolt, Weather, BENDER_H, FLOOR_Y};
+    use elementa_rl::sim::{Bender, EarthFusionFx, LightningBolt, Weather, BENDER_H, FLOOR_Y};
     use elementa_rl::ui::renderer::{draw_arena, draw_podium_ceremony, TimeOfDay};
 
     let mut arena = Arena::heavy_combat_fixture(true);
@@ -1006,6 +1006,18 @@ fn gui_rendering_day_evening_night_air_and_podium() {
     arena.benders[1].fire_sustain_active = true;
     arena.benders[1].fire_sustain_pos = arena.benders[1].pos + Vec2::new(-100.0, -40.0);
     arena.benders[1].fire_sustain_radius = 100.0;
+    arena.benders[1].earth_sustain_active = true;
+    arena.benders[1].earth_sustain_pos = arena.benders[1].pos + Vec2::new(-120.0, -15.0);
+    arena.benders[1].earth_sustain_radius = 84.0;
+    arena.benders[1].earth_cluster_count = 5;
+    arena.earth_fusions.push(EarthFusionFx {
+        pos: Vec2::new(860.0, FLOOR_Y - 50.0),
+        radius: 82.0,
+        life: 0.25,
+        max_life: 0.42,
+        is_basalt: true,
+        shard_count: 8,
+    });
     let mut cracked_basalt = EarthBlock::new(0, Vec2::new(860.0, FLOOR_Y - 50.0), Vec2::ZERO, 88.0, 72.0, 480.0, false, true);
     cracked_basalt.hp = 160.0;
     arena.blocks.push(cracked_basalt);
@@ -1850,4 +1862,376 @@ fn v018_earth_massive_boulder_cleave_spike_basalt_shockwave_and_shrapnel() {
         "Mode 5 must fire orbiting stone armor as a fast shotgun Shrapnel Burst"
     );
     let _ = TERRAIN_COLS;
+}
+
+#[test]
+fn earth_grounded_chi_regen_beats_air_and_platforms() {
+    use elementa_rl::sim::{MapBiome, BENDER_H, FLOOR_Y};
+
+    // 1. Resting on arena terrain vs airborne
+    let mut a_ground = Arena::new(Element::Earth, Element::Fire, false);
+    a_ground.benders[0].chi = 20.0;
+
+    let mut a_air = Arena::new(Element::Earth, Element::Fire, false);
+    a_air.benders[0].pos = Vec2::new(560.0, 200.0);
+    a_air.benders[0].chi = 20.0;
+
+    for _ in 0..20 {
+        a_ground.step([Action::default(), Action::default()]);
+        a_air.step([Action::default(), Action::default()]);
+    }
+    assert!(a_ground.benders[0].earth_grounded, "Earthbender standing on arena terrain must be earth_grounded");
+    assert!(!a_air.benders[0].earth_grounded, "Airborne Earthbender must not be earth_grounded");
+    assert!(
+        a_ground.benders[0].chi > a_air.benders[0].chi + 5.0,
+        "Grounded Earth Chi regen ({:.2}) must significantly outpace airborne regen ({:.2})",
+        a_ground.benders[0].chi,
+        a_air.benders[0].chi
+    );
+
+    // 2. Standing atop a non-ice EarthBlock in mid-air also grants grounded Chi regeneration!
+    let mut a_blk = Arena::new(Element::Earth, Element::Fire, false);
+    a_blk.blocks.push(EarthBlock::new(0, Vec2::new(560.0, 460.0), Vec2::ZERO, 72.0, 40.0, 220.0, false, false));
+    a_blk.benders[0].pos = Vec2::new(560.0, 460.0 - 20.0 - BENDER_H * 0.5);
+    a_blk.benders[0].chi = 20.0;
+    for _ in 0..20 {
+        a_blk.step([Action::default(), Action::default()]);
+    }
+    assert!(a_blk.benders[0].earth_grounded, "Standing on EarthBlock must count as earth_grounded");
+    assert!(
+        (a_blk.benders[0].chi - a_ground.benders[0].chi).abs() < 0.05,
+        "EarthBlock Chi regen ({:.2}) should match arena terrain regen ({:.2})",
+        a_blk.benders[0].chi,
+        a_ground.benders[0].chi
+    );
+
+    // 3. Active bending on ground also regens faster than active bending in mid-air
+    let mut a_act_g = Arena::new(Element::Earth, Element::Fire, false);
+    a_act_g.blocks.push(EarthBlock::new(0, Vec2::new(660.0, FLOOR_Y - 24.0), Vec2::ZERO, 50.0, 44.0, 200.0, false, false));
+    a_act_g.benders[0].chi = 20.0;
+
+    let mut a_act_a = Arena::new(Element::Earth, Element::Fire, false);
+    a_act_a.blocks.push(EarthBlock::new(0, Vec2::new(660.0, 200.0), Vec2::ZERO, 50.0, 44.0, 200.0, false, false));
+    a_act_a.benders[0].pos = Vec2::new(560.0, 200.0);
+    a_act_a.benders[0].chi = 20.0;
+
+    let pull = Action { bend_mode: 2, cursor_angle: 0, cursor_range: 1, cursor_power: 1, ..Default::default() };
+    for _ in 0..20 {
+        a_act_g.step([pull, Action::default()]);
+        a_act_a.step([pull, Action::default()]);
+    }
+    assert!(
+        a_act_g.benders[0].chi > a_act_a.benders[0].chi + 2.0,
+        "Active grounded Earth Chi ({:.2}) must exceed active airborne Chi ({:.2})",
+        a_act_g.benders[0].chi,
+        a_act_a.benders[0].chi
+    );
+
+    // 4. Air Temple floating platform & Ice block use base (air) regen, not earth_grounded bonus
+    let mut a_plat = Arena::new(Element::Earth, Element::Fire, false);
+    a_plat.biome = MapBiome::AirTemple;
+    a_plat.reset(Element::Earth, Element::Fire);
+    a_plat.benders[0].pos = Vec2::new(535.0, 650.0 - BENDER_H * 0.5);
+    a_plat.benders[0].chi = 20.0;
+
+    let mut a_ice = Arena::new(Element::Earth, Element::Water, false);
+    a_ice.blocks.push(EarthBlock::new(1, Vec2::new(560.0, 460.0), Vec2::ZERO, 72.0, 40.0, 80.0, true, false));
+    a_ice.benders[0].pos = Vec2::new(560.0, 460.0 - 20.0 - BENDER_H * 0.5);
+    a_ice.benders[0].chi = 20.0;
+
+    for _ in 0..20 {
+        a_plat.step([Action::default(), Action::default()]);
+        a_ice.step([Action::default(), Action::default()]);
+    }
+    assert!(!a_plat.benders[0].earth_grounded);
+    assert!(!a_ice.benders[0].earth_grounded);
+    assert!((a_plat.benders[0].chi - a_air.benders[0].chi).abs() < 0.05);
+    assert!((a_ice.benders[0].chi - a_air.benders[0].chi).abs() < 0.05);
+}
+
+#[test]
+fn earth_long_fight_never_exhausts_chi_and_fixes_sticky_drains() {
+    use elementa_rl::sim::TeacherLevel;
+    use std::path::Path;
+
+    // 1. Sticky drain guards: Meteor Slam, Seismic Spike cd fallthrough, and full Stone Orbit Armor
+    let mut ms = Arena::new(Element::Earth, Element::Fire, false);
+    ms.benders[0].pos = Vec2::new(760.0, 260.0);
+    ms.benders[0].crystal_armor = 2.0;
+    ms.benders[0].chi = 80.0;
+    for _ in 0..6 {
+        ms.step([Action { bend_mode: 4, ..Default::default() }, Action::default()]);
+    }
+    assert!(ms.benders[0].meteor_slam);
+    assert!(
+        ms.benders[0].chi >= 76.0,
+        "Meteor Slam must spend Chi ONCE instead of draining every airborne tick (chi={:.2})",
+        ms.benders[0].chi
+    );
+
+    let mut sp = Arena::new(Element::Earth, Element::Fire, false);
+    sp.benders[0].pos.x = 700.0;
+    sp.benders[1].pos.x = 810.0;
+    sp.benders[0].chi = 80.0;
+    sp.step_repeated([
+        Action { bend_mode: 4, cursor_range: 1, cursor_angle: 0, cursor_power: 2, ..Default::default() },
+        Action::default(),
+    ]);
+    assert_eq!(sp.blocks.len(), 1, "Seismic Spike on cd must not fall through to Pillar spam in 4-tick step");
+    assert!(
+        sp.benders[0].chi > 74.0,
+        "Seismic Spike held over ACTION_REPEAT must only pay spike cost once (chi={:.2})",
+        sp.benders[0].chi
+    );
+
+    // 2. 25-second (1500 ticks) intense Sensei Grandmaster Earth vs Fire combat without chronic Chi starvation
+    let mut arena = Arena::new(Element::Earth, Element::Fire, false);
+    let mut rng = rand::thread_rng();
+    let mut min_chi = 100.0f32;
+    let mut low_chi_steps = 0usize;
+    let mut sum_chi = 0.0f32;
+    for _ in 0..375 {
+        arena.benders[0].hp = arena.benders[0].max_hp;
+        arena.benders[1].hp = arena.benders[1].max_hp;
+        let a0 = arena.teacher_action(0, TeacherLevel::Grandmaster, &mut rng);
+        let a1 = arena.teacher_action(1, TeacherLevel::Grandmaster, &mut rng);
+        arena.step_repeated([a0, a1]);
+        let c = arena.benders[0].chi;
+        min_chi = min_chi.min(c);
+        sum_chi += c;
+        if c < 6.0 {
+            low_chi_steps += 1;
+        }
+    }
+    let avg_chi = sum_chi / 375.0;
+    let active_casts: u64 = arena.benders[0].mode_uses[1..7].iter().sum();
+    assert!(active_casts >= 250, "Earthbender must stay active across 25s fight (casts={})", active_casts);
+    assert!(
+        low_chi_steps < 10 && min_chi >= 8.0 && avg_chi >= 22.0,
+        "Sensei Earth must not suffer chronic Chi exhaustion (avg_chi={:.1}, min_chi={:.1}, low_steps={})",
+        avg_chi,
+        min_chi,
+        low_chi_steps
+    );
+    for _ in 0..120 {
+        arena.step([Action::default(), Action::default()]);
+    }
+    assert!(arena.benders[0].chi > 80.0, "Earth must recover Chi rapidly when combat pauses (got {:.1})", arena.benders[0].chi);
+
+    // 3. Real trained Everest neural network (`models/everest_earth.json`) 25s combat check
+    let mut pool = BrainPool::new();
+    let loaded = pool.load_dir(Path::new("models")).expect("load models dir");
+    assert_eq!(loaded, 5);
+    let mut nn_arena = Arena::new(Element::Earth, Element::Fire, false);
+    let mut nn_sum_chi = 0.0f32;
+    let mut nn_casts = 0u64;
+    for _ in 0..375 {
+        nn_arena.benders[0].hp = nn_arena.benders[0].max_hp;
+        nn_arena.benders[1].hp = nn_arena.benders[1].max_hp;
+        let (o0, o1) = nn_arena.observe_both_with_memory();
+        let (ca0, _, _, m0) = pool.nets[Element::Earth.index()].sample_action_mem(&o0, &nn_arena.benders[0].mem, &mut rng);
+        let (ca1, _, _, m1) = pool.nets[Element::Fire.index()].sample_action_mem(&o1, &nn_arena.benders[1].mem, &mut rng);
+        nn_arena.benders[0].mem = m0;
+        nn_arena.benders[1].mem = m1;
+        let act0 = nn_arena.unmirror_action(0, ca0);
+        if act0.bend_mode > 0 { nn_casts += 1; }
+        let out = nn_arena.step_repeated([act0, nn_arena.unmirror_action(1, ca1)]);
+        nn_sum_chi += nn_arena.benders[0].chi;
+        if out.done {
+            nn_arena = Arena::new(Element::Earth, Element::Fire, false);
+        }
+    }
+    let nn_avg_chi = nn_sum_chi / 375.0;
+    assert!(nn_casts >= 150, "Trained Everest NN must cast Earth techniques actively (casts={})", nn_casts);
+    assert!(
+        nn_avg_chi >= 4.5,
+        "Trained Everest NN must keep functioning without hard Chi lock (avg_chi={:.1})",
+        nn_avg_chi
+    );
+    // Pause after active combat: grounded Earth quickly refills Chi above 80
+    nn_arena = Arena::new(Element::Earth, Element::Fire, false);
+    nn_arena.benders[0].chi = 12.0;
+    for _ in 0..120 {
+        nn_arena.step([Action::default(), Action::default()]);
+    }
+    assert!(nn_arena.benders[0].chi > 80.0, "Everest NN grounded Chi recovery must pass 80 (got {:.1})", nn_arena.benders[0].chi);
+}
+
+#[test]
+fn earth_shard_cursor_assembly_scales_proportionally_without_duplication() {
+    let run_gather = |n_shards: usize, visual_fx: bool| -> Arena {
+        let mut a = Arena::new(Element::Earth, Element::Fire, visual_fx);
+        a.particles.clear();
+        let cursor = a.benders[0].pos + Vec2::new(155.0, 0.0);
+        for k in 0..n_shards {
+            let ang = (k as f32 / n_shards as f32) * std::f32::consts::TAU;
+            let dist = 85.0 + (k % 3) as f32 * 26.0;
+            let pt = cursor + Vec2::new(ang.cos() * dist, ang.sin() * dist * 0.65 - 18.0);
+            a.particles.push(ElemParticle::new(0, ParticleKind::EarthShard, pt, Vec2::ZERO, 7.8, 9999.0));
+        }
+        let pull = Action {
+            bend_mode: 2,
+            cursor_angle: 0,
+            cursor_range: 2,
+            cursor_power: 1,
+            ..Default::default()
+        };
+        for _ in 0..55 {
+            a.step([pull, Action::default()]);
+            if !a.blocks.is_empty() && a.particles.iter().all(|p| p.kind != ParticleKind::EarthShard) {
+                break;
+            }
+        }
+        a
+    };
+
+    // 1. Normal Mode 2 cursor pull gathers scattered shards and fuses them proportionally with visual
+    let a6 = run_gather(6, true);
+    let a12 = run_gather(12, true);
+    assert_eq!(a6.blocks.len(), 1, "6 gathered EarthShards must merge into 1 EarthBlock");
+    assert_eq!(a12.blocks.len(), 1, "12 gathered EarthShards must merge into 1 large EarthBlock");
+    assert_eq!(
+        a6.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count(),
+        0,
+        "All merged shards must be consumed with zero duplication (6-shard test)"
+    );
+    assert_eq!(
+        a12.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count(),
+        0,
+        "All merged shards must be consumed with zero duplication (12-shard test)"
+    );
+    assert!(!a6.earth_fusions.is_empty(), "Fusion visual pulse must be emitted when visual_fx=true");
+    assert!(!a12.floating_texts.is_empty(), "Fusion floating label must be emitted when visual_fx=true");
+
+    let area6 = a6.blocks[0].w * a6.blocks[0].h;
+    let hp6 = a6.blocks[0].max_hp;
+    let area12 = a12.blocks[0].w * a12.blocks[0].h;
+    assert!(
+        area12 > area6 * 1.65,
+        "12-shard block area ({:.0}) must scale proportionally over 6-shard block ({:.0})",
+        area12,
+        area6
+    );
+    assert!(
+        a12.blocks[0].max_hp > hp6 * 1.65,
+        "12-shard block HP ({:.0}) must scale proportionally over 6-shard block ({:.0})",
+        a12.blocks[0].max_hp,
+        hp6
+    );
+
+    // 2. Accretion onto existing assembled block + no duplication under repeated Mode 2 & dual-cursor
+    let mut acc = a6;
+    let cur = acc.benders[0].pos + Vec2::new(155.0, 0.0);
+    for k in 0..4 {
+        let ang = k as f32 * std::f32::consts::FRAC_PI_2;
+        let pt = cur + Vec2::new(ang.cos() * 115.0, ang.sin() * 65.0 - 15.0);
+        acc.particles.push(ElemParticle::new(0, ParticleKind::EarthShard, pt, Vec2::ZERO, 7.8, 9999.0));
+    }
+    let accrete_pull = Action {
+        bend_mode: 2,
+        cursor_angle: 0,
+        cursor_range: 2,
+        cursor_power: 1,
+        ..Default::default()
+    };
+    for _ in 0..40 {
+        acc.step([accrete_pull, Action::default()]);
+        if acc.particles.iter().all(|p| p.kind != ParticleKind::EarthShard) {
+            break;
+        }
+    }
+    assert_eq!(acc.blocks.len(), 1, "Extra shards should accrete into the held block rather than duplicating blocks");
+    assert_eq!(acc.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count(), 0);
+    let area_acc = acc.blocks[0].w * acc.blocks[0].h;
+    let hp_acc = acc.blocks[0].max_hp;
+    assert!(area_acc > area6 * 1.45 && hp_acc > hp6 * 1.45);
+
+    // Hold pull with 0 shards left -> must NEVER spawn extra shards or blocks
+    for _ in 0..12 {
+        acc.step([
+            Action { bend_mode: 2, cursor_angle: 0, cursor_range: 2, cursor_power: 1, ..Default::default() },
+            Action::default(),
+        ]);
+    }
+    assert_eq!(acc.blocks.len(), 1);
+    assert_eq!(acc.particles.iter().filter(|p| p.kind == ParticleKind::EarthShard).count(), 0);
+    assert!((acc.blocks[0].w * acc.blocks[0].h - area_acc).abs() < 1e-2);
+
+    // 3. Headless zero-alloc check: visual_fx=false allocates zero EarthFusionFx entries
+    let headless = run_gather(8, false);
+    assert_eq!(headless.blocks.len(), 1);
+    assert!(headless.earth_fusions.is_empty() && headless.earth_fusions.capacity() == 0);
+    assert!(headless.vfx.is_empty() && headless.vfx.capacity() == 0);
+}
+
+#[test]
+fn checkpoint_load_models_and_legacy_weight_surgery_migration() {
+    use elementa_rl::rl::nn::{ActorCriticNet, LinearLayer, HIDDEN_1, HIDDEN_2, TOTAL_LOGITS};
+    use elementa_rl::rl::trainer::SavedBrain;
+    use elementa_rl::sim::{NET_IN, OBS_DIM};
+    use std::path::Path;
+
+    // 1. Load all current trained models in `models/` directly with 100% compatibility
+    let mut pool = BrainPool::new();
+    let loaded = pool.load_dir(Path::new("models")).expect("load current models/");
+    assert_eq!(loaded, 5, "All 5 element checkpoints in models/ must load cleanly");
+    for elem in Element::ALL {
+        let idx = elem.index();
+        assert!(pool.nets[idx].matches_current_arch(), "{:?} model must match current arch", elem);
+        assert!(!pool.history_pool[idx].is_empty(), "{:?} HOF snapshots should load cleanly", elem);
+    }
+    let arena = Arena::new(Element::Earth, Element::Fire, false);
+    let obs = arena.observe_with_memory(0);
+    let probs = pool.nets[Element::Earth.index()].action_probs(&obs);
+    assert!(probs.value.is_finite() && probs.mode_probs.iter().all(|p| p.is_finite()));
+
+    // 2. Load & losslessly migrate legacy 100->31 checkpoints in `models/pretrain_backup/`
+    let backup_dir = Path::new("models/pretrain_backup");
+    if backup_dir.exists() {
+        let mut leg_pool = BrainPool::new();
+        let leg_loaded = leg_pool.load_dir(backup_dir).expect("load & migrate pretrain_backup/");
+        assert_eq!(leg_loaded, 5, "All 5 legacy checkpoints must auto-migrate via Weight Surgery");
+        for elem in Element::ALL {
+            let idx = elem.index();
+            assert!(leg_pool.nets[idx].matches_current_arch());
+            let raw_text = std::fs::read_to_string(backup_dir.join(format!("{}.json", elem.slug()))).unwrap();
+            let raw_saved: SavedBrain = serde_json::from_str(&raw_text).unwrap();
+            assert_eq!(raw_saved.net.actor.out_dim, 31);
+            assert_eq!(leg_pool.nets[idx].fc1.w, raw_saved.net.fc1.w);
+            assert_eq!(leg_pool.nets[idx].fc2.w, raw_saved.net.fc2.w);
+            assert_eq!(leg_pool.nets[idx].critic.w, raw_saved.net.critic.w);
+            assert_eq!(&leg_pool.nets[idx].actor.b[0..31], &raw_saved.net.actor.b[0..31]);
+            assert_eq!(
+                &leg_pool.nets[idx].actor.w[0..31 * HIDDEN_2],
+                &raw_saved.net.actor.w[0..31 * HIDDEN_2]
+            );
+        }
+    }
+
+    // 3. Lossless Weight Surgery from v0.7 (84-in -> 25-out) SavedBrain JSON roundtrip
+    let mut rng = rand::thread_rng();
+    let v07 = SavedBrain {
+        element: Element::Earth,
+        net: ActorCriticNet {
+            fc1: LinearLayer::new_xavier(OBS_DIM, HIDDEN_1, 1.414, &mut rng),
+            fc2: LinearLayer::new_xavier(HIDDEN_1, HIDDEN_2, 1.414, &mut rng),
+            actor: LinearLayer::new_xavier(HIDDEN_2, 25, 0.05, &mut rng),
+            critic: LinearLayer::new_xavier(HIDDEN_2, 1, 1.0, &mut rng),
+        },
+        stats: Default::default(),
+    };
+    let json = serde_json::to_string(&v07).expect("serialize v0.7 SavedBrain");
+    let decoded: SavedBrain = serde_json::from_str(&json).expect("deserialize v0.7 SavedBrain");
+    let mig = decoded.net.try_migrate_legacy().expect("migrate 84->25 to 100->60");
+    assert_eq!(mig.fc1.in_dim, NET_IN);
+    assert_eq!(mig.actor.out_dim, TOTAL_LOGITS);
+    assert!(mig.matches_current_arch());
+    for o in 0..HIDDEN_1 {
+        assert_eq!(
+            &mig.fc1.w[o * NET_IN..o * NET_IN + OBS_DIM],
+            &v07.net.fc1.w[o * OBS_DIM..(o + 1) * OBS_DIM]
+        );
+    }
+    assert_eq!(mig.fc2.w, v07.net.fc2.w);
+    assert_eq!(mig.critic.w, v07.net.critic.w);
 }

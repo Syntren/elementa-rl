@@ -521,6 +521,17 @@ pub struct VfxSpark {
     pub gravity_scale: f32,
 }
 
+/// Visual convergence/shockwave pulse emitted when clustered `EarthShard`s fuse into an `EarthBlock`.
+#[derive(Debug, Clone, Copy)]
+pub struct EarthFusionFx {
+    pub pos: Vec2,
+    pub radius: f32,
+    pub life: f32,
+    pub max_life: f32,
+    pub is_basalt: bool,
+    pub shard_count: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct Bender {
     pub element: Element,
@@ -551,6 +562,8 @@ pub struct Bender {
     /// Wet status timer (1.5x Lightning damage, 0.6x regular Fire damage)
     pub wet_timer: f32,
     pub on_ground: bool,
+    /// True specifically when standing on solid arena terrain or a stone/basalt/obsidian `EarthBlock`.
+    pub earth_grounded: bool,
     pub riding_element: bool,
     pub stuck_ice: f32,
     pub burn_timer: f32,
@@ -586,6 +599,11 @@ pub struct Bender {
     pub air_sustain_radius: f32,
     pub air_sustain_vel: Vec2,
     pub air_sustain_count: u16,
+    /// True while pulling Earth shards/blocks with Mode 2 magnetism
+    pub earth_sustain_active: bool,
+    pub earth_sustain_pos: Vec2,
+    pub earth_sustain_radius: f32,
+    pub earth_cluster_count: u16,
     pub seismic_spike_cd: f32,
 }
 
@@ -616,6 +634,7 @@ impl Bender {
             synergy_cd: 0.0,
             wet_timer: 0.0,
             on_ground: false,
+            earth_grounded: false,
             riding_element: false,
             stuck_ice: 0.0,
             burn_timer: 0.0,
@@ -648,6 +667,10 @@ impl Bender {
             air_sustain_radius: 112.0,
             air_sustain_vel: Vec2::ZERO,
             air_sustain_count: 0,
+            earth_sustain_active: false,
+            earth_sustain_pos: pos + Vec2::new(facing * 90.0, 0.0),
+            earth_sustain_radius: 84.0,
+            earth_cluster_count: 0,
             seismic_spike_cd: 0.0,
         }
     }
@@ -912,6 +935,7 @@ pub struct Arena {
     pub solar_beams: Vec<SolarBeam>,
     pub floating_texts: Vec<FloatingText>,
     pub vfx: Vec<VfxSpark>,
+    pub earth_fusions: Vec<EarthFusionFx>,
     pub sfx_events: Vec<SfxEvent>,
     pub screen_shake: f32,
     pub step_count: u32,
@@ -944,6 +968,7 @@ impl Arena {
             solar_beams: Vec::with_capacity(4),
             floating_texts: Vec::with_capacity(32),
             vfx: Vec::with_capacity(if visual_fx { MAX_VFX_SPARKS } else { 0 }),
+            earth_fusions: Vec::with_capacity(if visual_fx { 8 } else { 0 }),
             sfx_events: Vec::with_capacity(16),
             screen_shake: 0.0,
             step_count: 0,
@@ -1292,6 +1317,7 @@ impl Arena {
         self.solar_beams.clear();
         self.floating_texts.clear();
         self.vfx.clear();
+        self.earth_fusions.clear();
         self.sfx_events.clear();
         self.screen_shake = 0.0;
         self.step_count = 0;
@@ -1329,6 +1355,7 @@ impl Arena {
         self.solar_beams.clear();
         self.floating_texts.clear();
         self.vfx.clear();
+        self.earth_fusions.clear();
         self.sfx_events.clear();
         self.screen_shake = 0.0;
         self.step_count = 0;
@@ -2030,7 +2057,7 @@ impl Arena {
         // --- LV.2 TACTICIAN: active defense + solid fundamentals ---
         if level == TeacherLevel::Tactician {
             if me.chi < 10.0 {
-                return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 0, shape_mode: 0 };
             }
             if (incoming_proj || incoming_blk) && me.shield_timer <= 0.0 {
                 let (m, r, pwr) = match me.element {
@@ -2040,7 +2067,7 @@ impl Arena {
                     Element::Air => (4, 0, 1),
                     Element::Avatar => (4, 0, 1),
                 };
-                return Action { move_dir, jump, cursor_angle, cursor_range: r, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                return Action { move_dir, jump, cursor_angle, cursor_range: r, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj && me.chi > 18.0 { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
             }
             let bend_mode = match me.element {
                 Element::Water => if rng.gen_bool(0.30) { 6 } else if dist < 260.0 && rng.gen_bool(0.35) { 3 } else { 1 },
@@ -2055,12 +2082,12 @@ impl Arena {
                 Element::Air => if dist < 240.0 { 3 } else if rng.gen_bool(0.30) { 6 } else { 1 },
                 Element::Avatar => if me.chi > 28.0 && rng.gen_bool(0.20) { 5 } else { rng.gen_range(1..=6) },
             };
-            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj && me.chi > 18.0 { 1 } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
         }
 
         // --- LV.3 GRANDMASTER: full v0.10/v0.11 combos, counters & mobility! ---
         if me.chi < 7.0 {
-            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+            return Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 0, shape_mode: 0 };
         }
 
         // Fire / Avatar burning on self -> instantly ABSORB & fire back!
@@ -2093,34 +2120,75 @@ impl Arena {
                 Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
             }
             Element::Earth => {
+                let earth_jump = if me.chi < 32.0 && !offstage && !pit_ahead { 0 } else { jump };
+                if me.chi < 24.0 && (!incoming_proj || me.crystal_armor > 0.0 || me.chi < 5.0) {
+                    return Action { move_dir, jump: earth_jump, cursor_angle, cursor_range, cursor_power: 1, bend_mode: 0, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 0, shape_mode: 0 };
+                }
+                let earth_lmode = if incoming_proj && me.chi > 36.0 && me.crystal_armor <= 0.0 {
+                    1
+                } else if me.chi > 66.0 && rng.gen_bool(0.28) {
+                    3
+                } else if me.chi > 46.0 {
+                    2
+                } else {
+                    0
+                };
                 if incoming_proj && me.crystal_armor <= 0.0 {
                     // Crystal Armor + Stone Orbit Shield!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                    return Action { move_dir, jump: earth_jump, cursor_angle, cursor_range: 0, cursor_power: 2, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 };
                 }
-                if self.benders[idx].seismic_spike_cd <= 0.0 && dist < 240.0 && !opp.on_ground && opp.pos.y > FLOOR_Y - 210.0 && me.chi > 14.0 {
+                if self.benders[idx].seismic_spike_cd <= 0.0 && dist < 240.0 && !opp.on_ground && opp.pos.y > FLOOR_Y - 210.0 && me.chi > 18.0 {
                     // Seismic Spike to intercept low hovering/jumping enemy!
-                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 1, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 };
                 }
-                if dist > 220.0 && dist < 420.0 && me.on_ground && rng.gen_bool(0.20) {
+                let mut shard_cnt = 0usize;
+                let mut shard_sum = Vec2::ZERO;
+                for p in &self.particles {
+                    if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - me.pos).len_sq() < 260.0 * 260.0 {
+                        shard_cnt += 1;
+                        shard_sum += p.pos;
+                    }
+                }
+                if shard_cnt >= 5 && me.chi > 10.0 && rng.gen_bool(0.42) {
+                    // Gather scattered EarthShards into a large EarthBlock / Basalt boulder!
+                    let sc = shard_sum * (1.0 / shard_cnt as f32) - me.pos;
+                    let sd = sc.len().max(1.0);
+                    let s_ang = ((-sc.y.atan2(sc.x).to_degrees()).rem_euclid(360.0) + 15.0) / 30.0;
+                    let s_rng = if sd < 85.0 { 0 } else if sd < 155.0 { 1 } else if sd < 210.0 { 2 } else { 3 };
+                    return Action {
+                        move_dir,
+                        jump: earth_jump,
+                        cursor_angle: s_ang.floor() as usize % 12,
+                        cursor_range: s_rng,
+                        cursor_power: if me.chi > 32.0 { 2 } else { 1 },
+                        bend_mode: 2,
+                        left_angle: (cursor_angle + 11) % 12,
+                        left_range: 1,
+                        left_power: 1,
+                        left_mode: 0,
+                        shape_mode: 0,
+                    };
+                }
+                if dist > 220.0 && dist < 420.0 && me.on_ground && me.chi > 22.0 && rng.gen_bool(0.20) {
                     // Earth Burrow ambush!
-                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                    return Action { move_dir, jump: 0, cursor_angle, cursor_range: 3, cursor_power: 2, bend_mode: 2, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 };
                 }
-                if opp.on_ground && dist < 340.0 && rng.gen_bool(0.28) {
+                if opp.on_ground && dist < 340.0 && me.chi > 20.0 && rng.gen_bool(0.28) {
                     // Rock Trap Cage!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                    return Action { move_dir, jump: earth_jump, cursor_angle, cursor_range: 2, cursor_power: 2, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 };
                 }
-                if opp.on_ground && dist < 380.0 && rng.gen_bool(0.18) {
+                if opp.on_ground && dist < 380.0 && me.chi > 20.0 && rng.gen_bool(0.18) {
                     // Ground Shockwave / Seismic Ripple!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 };
+                    return Action { move_dir, jump: earth_jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 4, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 };
                 }
                 let big_own_blk = self.blocks.iter().any(|b| b.owner == idx && !b.is_ice && b.w.max(b.h) >= 48.0 && (b.pos - me.pos).len_sq() < 240.0 * 240.0);
-                if big_own_blk && dist > 160.0 && rng.gen_bool(0.28) {
+                if big_own_blk && dist > 160.0 && me.chi > 18.0 && rng.gen_bool(0.28) {
                     // Cleave own big boulder into dual split barrage!
-                    return Action { move_dir, jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 0, shape_mode: 0 };
+                    return Action { move_dir, jump: earth_jump, cursor_angle, cursor_range: 1, cursor_power: 0, bend_mode: 3, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: 0, shape_mode: 0 };
                 }
                 let has_blk = self.blocks.iter().any(|b| !b.is_ice && (b.pos - me.pos).len_sq() < 260.0 * 260.0);
                 let (m, pwr) = if has_blk && rng.gen_bool(0.45) { (5, 2) } else if rng.gen_bool(0.45) { (1, 2) } else { (3, 2) };
-                Action { move_dir, jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: if incoming_proj { 1  } else if me.chi > 55.0 && rng.gen_bool(0.35) { 3 } else if me.chi > 35.0 { 2 } else { 0 }, shape_mode: 0 }
+                Action { move_dir, jump: earth_jump, cursor_angle, cursor_range, cursor_power: pwr, bend_mode: m, left_angle: (cursor_angle + 11) % 12, left_range: 1, left_power: 1, left_mode: earth_lmode, shape_mode: 0 }
             }
             Element::Fire => {
                 let mut own_fire = 0usize;
@@ -2254,6 +2322,7 @@ impl Arena {
         }
 
         // 1. Bender movement, Avatar State, chi regen, cursor update, and bending execution
+        let mut chi_spent = [false; 4];
         for i in 0..nb {
             if !self.benders[i].is_alive() {
                 continue;
@@ -2284,28 +2353,12 @@ impl Arena {
                 b.fire_sustain_active = false;
                 b.fire_compressing = false;
                 b.air_sustain_active = false;
+                b.earth_sustain_active = false;
+                b.earth_cluster_count = 0;
                 b.seismic_spike_cd = (b.seismic_spike_cd - DT).max(0.0);
 
                 // Avatar State removed in v0.11.0 — Aaizen simply masters all 4 elements on equal footing!
                 b.avatar_state = 0.0;
-                let koth_bonus = if self.battle_mode == BattleMode::KingOfTheHill
-                    && b.pos.x >= 780.0
-                    && b.pos.x <= 1140.0
-                {
-                    22.0
-                } else {
-                    0.0
-                };
-                let base_regen = if act.bend_mode == 0 && act.left_mode == 0 {
-                    if b.element == Element::Air { 22.0 } else { 32.0 }
-                } else {
-                    15.0
-                };
-                b.chi = (b.chi + (base_regen + koth_bonus) * DT).min(100.0);
-                if self.battle_mode == BattleMode::Sandbox {
-                    b.hp = (b.hp + 18.0 * DT).min(b.max_hp);
-                    b.chi = (b.chi + 35.0 * DT).min(100.0);
-                }
 
                 let dir = angle_index_to_dir(act.cursor_angle);
                 let dist = range_index_to_dist(act.cursor_range);
@@ -2355,6 +2408,7 @@ impl Arena {
                 }
             }
 
+            let chi_before_actions = self.benders[i].chi;
             let mode = act.bend_mode % 7;
             self.benders[i].mode_uses[mode] += 1;
             if mode > 0 {
@@ -2401,6 +2455,9 @@ impl Arena {
                     }
                 }
             }
+            if i < 4 {
+                chi_spent[i] = self.benders[i].chi < chi_before_actions - 1e-4;
+            }
             if !self.benders[i].fire_compressing {
                 let decay = if self.benders[i].fire_sustain_active { 0.35 } else { 1.8 };
                 self.benders[i].fire_compress_charge = (self.benders[i].fire_compress_charge - decay * DT).max(0.0);
@@ -2428,6 +2485,40 @@ impl Arena {
         // 5. Integrate bender physics (buoyant water lifting, earth standing, wind drag, ring-out)
         self.integrate_benders(&mut rewards);
 
+        // 5b. Chi regeneration (evaluated after integrate_benders so grounded/EarthBlock state is exact on every tick!)
+        for i in 0..nb {
+            let b = &mut self.benders[i];
+            if !b.is_alive() {
+                continue;
+            }
+            let act = actions.get(i).copied().unwrap_or_default();
+            let koth_bonus = if self.battle_mode == BattleMode::KingOfTheHill
+                && b.pos.x >= 780.0
+                && b.pos.x <= 1140.0
+            {
+                22.0
+            } else {
+                0.0
+            };
+            let is_resting = (act.bend_mode == 0 && act.left_mode == 0)
+                || (b.element == Element::Earth && i < 4 && !chi_spent[i]);
+            let base_regen = if is_resting {
+                if b.element == Element::Air { 22.0 } else { 32.0 }
+            } else {
+                15.0
+            };
+            let grounded_mult = if b.element == Element::Earth && b.earth_grounded {
+                1.8
+            } else {
+                1.0
+            };
+            b.chi = (b.chi + (base_regen * grounded_mult + koth_bonus) * DT).min(100.0);
+            if self.battle_mode == BattleMode::Sandbox {
+                b.hp = (b.hp + 18.0 * DT).min(b.max_hp);
+                b.chi = (b.chi + 35.0 * DT).min(100.0);
+            }
+        }
+
         // 6. Update visual-only bolts, floating damage numbers & VFX sparks
         for bolt in &mut self.bolts {
             bolt.life -= DT;
@@ -2435,6 +2526,11 @@ impl Arena {
         self.bolts.retain(|b| b.life > 0.0);
 
         if self.visual_fx {
+            for fx in &mut self.earth_fusions {
+                fx.life -= DT;
+            }
+            self.earth_fusions.retain(|f| f.life > 0.0);
+
             for ft in &mut self.floating_texts {
                 ft.life -= DT;
                 ft.pos.y -= 34.0 * DT;
@@ -3061,7 +3157,7 @@ impl Arena {
                 self.push_particles(caster, &[ParticleKind::Water], pos + dir * 24.0, dir, 140.0, jet_spd);
             }
 
-            // === EVEREST (EARTH — Massive Monoliths, Block Cleave, Seismic Spike, Basalt Fusion, Shockwave & Shrapnel) ===
+            // === EVEREST (EARTH — Massive Monoliths, Block Cleave, Seismic Spike, Basalt Fusion, Shard Assembly, Shockwave & Shrapnel) ===
             // 1: Carve & launch standard or Overdrive MASSIVE Monolith Boulder (> > > O)
             (Element::Earth, 1) => {
                 // Kinetic downward shove directly into ground from above -> Ground Shockwave!
@@ -3069,22 +3165,38 @@ impl Arena {
                     && cursor.y >= FLOOR_Y - 35.0
                     && self.benders[caster].prev_cursor_pos.y < FLOOR_Y - 85.0
                     && self.benders[caster].seismic_spike_cd <= 0.0
-                    && self.spend_chi(caster, 5.0)
+                    && self.spend_chi(caster, 4.0)
                 {
                     self.benders[caster].seismic_spike_cd = 0.75;
                     return self.trigger_ground_shockwave(caster, cursor.x, 1.0);
                 }
                 let is_massive = power > 1.3;
-                let cost = if is_massive { 9.5 } else { 5.8 };
+                let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
+                let fresh_emerge = self.blocks.iter().any(|b| {
+                    b.owner == caster && !b.is_ice && b.ttl > 13.88 && (b.pos.x - carve_x).abs() < 64.0
+                });
+                let can_carve = !fresh_emerge && self.can_carve_at(carve_x);
+                let has_hurl_blk = self.blocks.iter().any(|b| (b.pos - pos).len_sq() <= 270.0 * 270.0);
+                if !can_carve && !has_hurl_blk {
+                    return 0.0;
+                }
+                let cost = if fresh_emerge {
+                    0.3
+                } else if !can_carve {
+                    1.2
+                } else if is_massive {
+                    3.8
+                } else {
+                    2.5
+                };
                 if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
-                let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
                 let (bw, bh, dig, launch_vel) = if is_massive {
                     (92.0, 74.0, 84.0, dir * 450.0 + Vec2::new(0.0, -170.0))
                 } else {
                     (50.0, 42.0, 52.0, dir * (550.0 * power.clamp(0.85, 1.25)) + Vec2::new(0.0, -140.0))
                 };
-                if !self.carve_earth_block(caster, carve_x, bw, bh, dig, launch_vel) {
+                if fresh_emerge || !self.carve_earth_block(caster, carve_x, bw, bh, dig, launch_vel) {
                     self.hurl_blocks(caster, pos, dir, 270.0, 640.0 * power.clamp(0.85, 1.25));
                 } else if is_massive {
                     self.carve_crater(carve_x, 1.15, 76.0, CraterStyle::Kinetic);
@@ -3099,7 +3211,7 @@ impl Arena {
                     }
                 }
             }
-            // 2: Magnetize & Lift + Compressed Basalt Fusion (Overdrive on >=2 Blocks or >=6 Shards!) + Earth Burrow
+            // 2: Magnetize & Lift + Shard->Block Assembly + Compressed Basalt Fusion + Earth Burrow
             (Element::Earth, 2) => {
                 if power > 1.3 {
                     // Priority 1: Fuse >=2 clustered blocks OR >=6 EarthShards into dense Compressed Basalt!
@@ -3112,71 +3224,31 @@ impl Arena {
                             if nb_cl == 2 { break; }
                         }
                     }
-                    if nb_cl == 2 && self.spend_chi(caster, 6.5) {
+                    if nb_cl == 2 && self.spend_chi(caster, 3.5) {
                         self.benders[caster].cursor_dir = CursorDir::Pull;
                         let b1 = self.blocks.remove(b_idx[1]);
                         let b0 = self.blocks.remove(b_idx[0]);
                         let mid_p = (b0.pos + b1.pos) * 0.5;
                         let fused_v = (b0.vel + b1.vel) * 0.5 + Vec2::new(0.0, -35.0);
-                        let area = (b0.w * b0.h + b1.w * b1.h).clamp(2400.0, 6200.0);
-                        let side = area.sqrt().clamp(52.0, 74.0);
-                        self.blocks.push(EarthBlock::new(caster, mid_p, fused_v, side, side * 0.92, 560.0, false, true));
-                        self.spawn_vfx_burst(mid_p, [120, 148, 188], 10, 195.0);
-                        if self.visual_fx {
-                            self.floating_texts.push(FloatingText {
-                                pos: mid_p + Vec2::new(0.0, -36.0),
-                                text: "BASALT FUSION!".to_string(),
-                                color: [164, 210, 255],
-                                life: 0.85,
-                            });
-                        }
-                        self.push_sfx(SfxEvent::Earth);
+                        let area = (b0.w * b0.h + b1.w * b1.h).clamp(2400.0, 8200.0);
+                        let w = (area * 1.08).sqrt().clamp(52.0, 92.0);
+                        let h = (area / w).clamp(48.0, 86.0);
+                        let fused_hp = (b0.hp + b1.hp + 160.0).clamp(460.0, 860.0);
+                        self.blocks.push(EarthBlock::new(caster, mid_p, fused_v, w, h, fused_hp, false, true));
+                        self.emit_earth_fusion_fx(mid_p, w.max(h) * 0.95, true, 2, "BASALT FUSION!");
                         return instant_dmg;
                     }
-                    let mut cluster = [0usize; 6];
-                    let mut n_cl = 0usize;
-                    for (pi, p) in self.particles.iter().enumerate() {
-                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - cursor).len_sq() < 115.0 * 115.0 {
-                            cluster[n_cl] = pi;
-                            n_cl += 1;
-                            if n_cl == 6 { break; }
-                        }
-                    }
-                    if n_cl == 6 && self.spend_chi(caster, 5.5) {
-                        self.benders[caster].cursor_dir = CursorDir::Pull;
-                        for &pi in cluster.iter().rev() {
-                            self.particles.swap_remove(pi);
-                        }
-                        self.blocks.push(EarthBlock::new(
-                            caster,
-                            cursor,
-                            Vec2::new(0.0, -40.0),
-                            54.0,
-                            50.0,
-                            480.0,
-                            false,
-                            true,
-                        ));
-                        if self.blocks.len() > MAX_EARTH_BLOCKS { self.blocks.remove(0); }
-                        self.spawn_vfx_burst(cursor, [120, 148, 188], 9, 175.0);
-                        if self.visual_fx {
-                            self.floating_texts.push(FloatingText {
-                                pos: cursor + Vec2::new(0.0, -34.0),
-                                text: "BASALT FUSION!".to_string(),
-                                color: [164, 210, 255],
-                                life: 0.85,
-                            });
-                        }
-                        self.push_sfx(SfxEvent::Earth);
+                    if self.try_assemble_earth_shards(caster, cursor, true) {
                         return instant_dmg;
                     }
-                    if self.benders[caster].on_ground && self.benders[caster].burrow_timer <= 0.0 && self.spend_chi(caster, 4.5) {
+                    if self.benders[caster].on_ground && self.benders[caster].burrow_timer <= 0.0 && self.spend_chi(caster, 3.0) {
                         // EARTH BURROW: underground dash to cursor X with brief invulnerability, erupting upward!
                         let target_x = cursor.x.clamp(STAGE_LEFT + 32.0, STAGE_RIGHT - 32.0);
                         let sy = self.terrain_surface_at(target_x).unwrap_or(FLOOR_Y);
                         self.benders[caster].pos = Vec2::new(target_x, sy - BENDER_H * 0.5 - 6.0);
                         self.benders[caster].vel = Vec2::new(dir.x * 160.0, -340.0);
                         self.benders[caster].on_ground = false;
+                        self.benders[caster].earth_grounded = false;
                         self.benders[caster].burrow_timer = 0.45;
                         self.benders[caster].dash_iframes = 0.32;
                         self.spawn_vfx_burst(Vec2::new(target_x, sy - 6.0), [138, 102, 72], 10, 210.0);
@@ -3189,13 +3261,21 @@ impl Arena {
                         return instant_dmg;
                     }
                 }
-                if !self.spend_chi(caster, 1.2) { return 0.0; }
+                if !self.spend_chi(caster, 0.4) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Pull;
-                let near_blocks = self.blocks.iter().filter(|b| (b.pos - pos).len() < 210.0).count();
-                let near_shards = self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 210.0);
-                if near_blocks == 0 && near_shards < 4 && self.spend_chi(caster, 2.5) {
+
+                // Weld incoming EarthShards onto an already held block at cursor, or assemble dense shard cluster into a large EarthBlock!
+                let _ = self.try_accrete_shards_to_block(caster, cursor);
+                let _ = self.try_assemble_earth_shards(caster, cursor, power > 1.3);
+
+                let near_blocks = self.blocks.iter().filter(|b| (b.pos - pos).len_sq() < 210.0 * 210.0 || (b.pos - cursor).len_sq() < 150.0 * 150.0).count();
+                let near_shards = self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 210.0)
+                    + self.count_nearby_particles(&[ParticleKind::EarthShard], cursor, 260.0);
+                if near_blocks == 0 && near_shards < 4 {
                     let carve_x = self.safe_carve_x(pos.x, pos.x + self.benders[caster].facing * 44.0, self.benders[caster].facing);
-                    self.carve_earth_block(caster, carve_x, 52.0, 40.0, 44.0, Vec2::new(0.0, -200.0));
+                    if self.can_carve_at(carve_x) && self.spend_chi(caster, 1.4) {
+                        self.carve_earth_block(caster, carve_x, 52.0, 40.0, 44.0, Vec2::new(0.0, -200.0));
+                    }
                 }
                 let mag_r = 300.0 * power.clamp(0.8, 1.35);
                 let my_cvel = self.benders[caster].cursor_vel;
@@ -3235,13 +3315,20 @@ impl Arena {
                         });
                     }
                 }
-                self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 23.0 * power, false);
+                self.magnetize_particles(caster, &[ParticleKind::EarthShard], cursor, mag_r, 27.0 * power.max(0.85), false);
+                let cl_cnt = self.count_nearby_particles(&[ParticleKind::EarthShard], cursor, 115.0) as u16;
+                if cl_cnt > 0 || self.blocks.iter().any(|b| !b.is_ice && (b.pos - cursor).len_sq() < mag_r * mag_r) {
+                    let b = &mut self.benders[caster];
+                    b.earth_sustain_active = true;
+                    b.earth_sustain_pos = cursor;
+                    b.earth_sustain_radius = 84.0 * power.clamp(0.85, 1.35);
+                    b.earth_cluster_count = cl_cnt;
+                }
             }
             // 3: Block Cleave (Precise / X) | Shatter Shards | Stone Orbit Armor around self!
             (Element::Earth, 3) => {
-                if !self.spend_chi(caster, 4.0) { return 0.0; }
                 // Precise (`power < 0.8` or Key X): cleave nearest large block in half along cursor axis!
-                if power < 0.8 {
+                if power < 0.8 && self.blocks.len() < MAX_EARTH_BLOCKS {
                     let cut_ref = if cursor == pos { pos + dir * 70.0 } else { cursor };
                     if let Some((bi, _)) = self
                         .blocks
@@ -3250,6 +3337,7 @@ impl Arena {
                         .filter(|(_, b)| b.w.max(b.h) >= 34.0 && ((b.pos - cut_ref).len_sq() < 210.0 * 210.0 || (b.pos - pos).len_sq() < 210.0 * 210.0))
                         .min_by(|a, b| (a.1.pos - cut_ref).len_sq().total_cmp(&(b.1.pos - cut_ref).len_sq()))
                     {
+                        if !self.spend_chi(caster, 2.0) { return 0.0; }
                         let cut_axis = if self.benders[caster].cursor_vel.len_sq() > 900.0 {
                             self.benders[caster].cursor_vel
                         } else {
@@ -3261,47 +3349,81 @@ impl Arena {
                         }
                     }
                 }
-                if let Some(bi) = self.blocks.iter().position(|b| !b.is_ice && (b.pos - cursor).len() < 180.0) {
-                    let b = self.blocks.remove(bi);
-                    self.spawn_vfx_burst(b.pos, [138, 102, 72], 8, 180.0);
-                    if is_near {
+                if is_near {
+                    let existing_orbit = self
+                        .particles
+                        .iter()
+                        .filter(|p| p.owner == caster && p.kind == ParticleKind::EarthShard && p.shield_orbit > 0.0)
+                        .count();
+                    if (existing_orbit >= 10 && self.benders[caster].crystal_armor > 1.6)
+                        || (existing_orbit >= 4 && self.benders[caster].crystal_armor > 2.3)
+                    {
+                        if !self.spend_chi(caster, 0.2) { return 0.0; }
+                        self.benders[caster].cursor_dir = CursorDir::Pull;
+                        self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 0, 12, 8.0, 2.4);
+                        self.benders[caster].crystal_armor = 2.6;
+                        return 0.0;
+                    }
+                    let blk_idx = if existing_orbit < 6 {
+                        self.blocks.iter().position(|b| !b.is_ice && (b.pos - cursor).len() < 180.0)
+                    } else {
+                        None
+                    };
+                    let has_free_shard = self.particles.iter().any(|p| {
+                        p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - pos).len_sq() < 260.0 * 260.0
+                    });
+                    let carve_x = self.safe_carve_x(pos.x, pos.x + self.benders[caster].facing * 42.0, self.benders[caster].facing);
+                    let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                    let can_dig = pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT && self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0;
+                    if blk_idx.is_none() && !has_free_shard && !can_dig && self.benders[caster].crystal_armor > 1.6 {
+                        return 0.0;
+                    }
+                    if !self.spend_chi(caster, 2.0) { return 0.0; }
+                    if let Some(bi) = blk_idx {
+                        let b = self.blocks.remove(bi);
+                        self.spawn_vfx_burst(b.pos, [138, 102, 72], 8, 180.0);
                         self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 6, 12, 8.0, 2.4);
                         self.benders[caster].crystal_armor = 2.6;
+                        self.push_sfx(SfxEvent::Earth);
                     } else {
-                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, b.pos, dir * 670.0, 8, 8.0, 9999.0);
-                    }
-                    self.push_sfx(SfxEvent::Earth);
-                } else if is_near {
-                    self.benders[caster].cursor_dir = CursorDir::Pull;
-                    let mut pulled = 0usize;
-                    for p in &mut self.particles {
-                        if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - pos).len() < 260.0 && pulled < 6 {
-                            p.owner = caster;
-                            p.shield_orbit = 2.4;
-                            p.orbit_angle = pulled as f32 * 1.05;
-                            pulled += 1;
+                        self.benders[caster].cursor_dir = CursorDir::Pull;
+                        let mut pulled = 0usize;
+                        for p in &mut self.particles {
+                            if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - pos).len() < 260.0 && pulled < 6 {
+                                p.owner = caster;
+                                p.shield_orbit = 2.4;
+                                p.orbit_angle = pulled as f32 * 1.05;
+                                pulled += 1;
+                            }
                         }
-                    }
-                    if pulled == 0 && pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT {
-                        let carve_x = self.safe_carve_x(pos.x, pos.x + self.benders[caster].facing * 42.0, self.benders[caster].facing);
-                        let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
-                        if self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                        if pulled == 0 && can_dig {
                             self.terrain_depth[col] = (self.terrain_depth[col] + 20.0).min(MAX_DIG_DEPTH);
                             self.spawn_orbit_shield(caster, ParticleKind::EarthShard, 4, 12, 8.0, 2.4);
                         }
+                        self.benders[caster].crystal_armor = 2.6;
+                        self.push_sfx(SfxEvent::Earth);
                     }
-                    self.benders[caster].crystal_armor = 2.6;
+                } else if let Some(bi) = self.blocks.iter().position(|b| !b.is_ice && (b.pos - cursor).len() < 180.0) {
+                    if !self.spend_chi(caster, 2.2) { return 0.0; }
+                    let b = self.blocks.remove(bi);
+                    self.spawn_vfx_burst(b.pos, [138, 102, 72], 8, 180.0);
+                    self.spawn_particle_cluster(caster, ParticleKind::EarthShard, b.pos, dir * 670.0, 8, 8.0, 9999.0);
                     self.push_sfx(SfxEvent::Earth);
                 } else {
-                    self.benders[caster].cursor_dir = CursorDir::Push;
                     let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
                     let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
-                    if self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                    let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
+                    let fresh_shatter = self.count_nearby_particles(&[ParticleKind::EarthShard], origin, 95.0) >= 4;
+                    if !fresh_shatter && self.terrain_depth[col] < MAX_DIG_DEPTH - 10.0 {
+                        if !self.spend_chi(caster, 2.0) { return 0.0; }
+                        self.benders[caster].cursor_dir = CursorDir::Push;
                         self.terrain_depth[col] = (self.terrain_depth[col] + 20.0).min(MAX_DIG_DEPTH);
-                        let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
-                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, origin, dir * 680.0 + Vec2::new(0.0, -75.0), 6, 8.0, 9999.0);
+                        let dig_origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 18.0);
+                        self.spawn_particle_cluster(caster, ParticleKind::EarthShard, dig_origin, dir * 680.0 + Vec2::new(0.0, -75.0), 6, 8.0, 9999.0);
                         self.push_sfx(SfxEvent::Earth);
-                    } else {
+                    } else if self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 260.0) > 0 {
+                        if !self.spend_chi(caster, 0.45) { return 0.0; }
+                        self.benders[caster].cursor_dir = CursorDir::Push;
                         self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, 260.0, 680.0);
                     }
                 }
@@ -3309,22 +3431,33 @@ impl Arena {
             // 4: Meteor Slam (Airborne+Crystal Armor) | Seismic Spike (Near+Overdrive / Up-Flick) | Ground Shockwave (Precise) | Rock Trap | Pillar
             (Element::Earth, 4) => {
                 if self.benders[caster].crystal_armor > 0.0 && !self.benders[caster].on_ground {
-                    if !self.spend_chi(caster, 6.0) { return 0.0; }
+                    if self.benders[caster].meteor_slam {
+                        self.benders[caster].vel.y = self.benders[caster].vel.y.max(780.0);
+                        return 0.0;
+                    }
+                    if !self.spend_chi(caster, 3.2) { return 0.0; }
                     self.benders[caster].cursor_dir = CursorDir::Push;
                     self.benders[caster].vel.y = 780.0;
                     self.benders[caster].meteor_slam = true;
                     self.push_sfx(SfxEvent::Earth);
                     return 0.0;
                 }
-                if (is_near && power > 1.3 || (self.benders[caster].cursor_vel.y < -420.0 && cursor.y >= FLOOR_Y - 175.0))
+                if is_near && power > 1.3 {
+                    return self.trigger_seismic_spike(caster, cursor.x);
+                }
+                if self.benders[caster].cursor_vel.y < -420.0
+                    && cursor.y >= FLOOR_Y - 175.0
                     && self.benders[caster].seismic_spike_cd <= 0.0
                 {
                     return self.trigger_seismic_spike(caster, cursor.x);
                 }
-                if !self.spend_chi(caster, 8.5) { return 0.0; }
-                self.benders[caster].cursor_dir = CursorDir::Push;
-                self.push_sfx(SfxEvent::Earth);
                 if power < 0.8 {
+                    if self.benders[caster].seismic_spike_cd > 0.0 || !self.spend_chi(caster, 3.6) {
+                        return 0.0;
+                    }
+                    self.benders[caster].seismic_spike_cd = 0.55;
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    self.push_sfx(SfxEvent::Earth);
                     for col in 0..TERRAIN_COLS {
                         self.terrain_depth[col] *= 0.45;
                     }
@@ -3332,18 +3465,51 @@ impl Arena {
                 } else if power > 1.3 && !is_near {
                     let opp = self.nearest_enemy(caster);
                     let ox = self.benders[opp].pos.x;
-                    for side in [-1.0f32, 1.0] {
-                        let sx = (ox + side * 46.0).clamp(STAGE_LEFT + 28.0, STAGE_RIGHT - 28.0);
+                    let sx_l = (ox - 46.0).clamp(STAGE_LEFT + 28.0, STAGE_RIGHT - 28.0);
+                    let sx_r = (ox + 46.0).clamp(STAGE_LEFT + 28.0, STAGE_RIGHT - 28.0);
+                    let fresh_trap = self.blocks.iter().any(|b| {
+                        b.owner == caster && !b.is_ice && b.ttl > 13.86 && (b.pos.x - ox).abs() < 90.0
+                    });
+                    if fresh_trap || (!self.can_carve_at(sx_l) && !self.can_carve_at(sx_r)) {
+                        return 0.0;
+                    }
+                    if !self.spend_chi(caster, 3.8) { return 0.0; }
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    self.push_sfx(SfxEvent::Earth);
+                    for (side, sx) in [(-1.0f32, sx_l), (1.0f32, sx_r)] {
                         self.carve_earth_block(caster, sx, 34.0, 84.0, 32.0, Vec2::new(-side * 95.0, -290.0));
                     }
                 } else {
                     let spawn_x = cursor.x.clamp(STAGE_LEFT + 28.0, STAGE_RIGHT - 28.0);
+                    let fresh_pillar = self.blocks.iter().any(|b| {
+                        b.owner == caster && !b.is_ice && b.ttl > 13.86 && (b.pos.x - spawn_x).abs() < 64.0
+                    });
+                    if fresh_pillar || !self.can_carve_at(spawn_x) || !self.spend_chi(caster, 3.5) {
+                        return 0.0;
+                    }
+                    self.benders[caster].cursor_dir = CursorDir::Push;
+                    self.push_sfx(SfxEvent::Earth);
                     self.carve_earth_block(caster, spawn_x, 54.0, 92.0, 92.0, Vec2::new(dir.x * 165.0, -360.0));
                 }
             }
             // 5: Hurl EarthBlocks + Orbiting Stone Armor Shrapnel Burst! + Metalbending Magnetic Repulse
             (Element::Earth, 5) => {
-                if !self.spend_chi(caster, 3.5) { return 0.0; }
+                let r = 310.0 * power.clamp(0.85, 1.3);
+                let r2 = r * r;
+                let has_orbit = self.particles.iter().any(|p| p.owner == caster && p.kind == ParticleKind::EarthShard && p.shield_orbit > 0.0);
+                let has_blk = self.blocks.iter().any(|b| (b.pos - pos).len_sq() <= r2);
+                let has_shard = self.particles.iter().any(|p| p.kind == ParticleKind::EarthShard && (p.pos - pos).len_sq() <= r2);
+                let has_repel = self.benders[caster].crystal_armor > 0.0
+                    && self.particles.iter().any(|p| p.owner != caster && matches!(p.kind, ParticleKind::Ice | ParticleKind::EarthShard) && (p.pos - pos).len_sq() < 230.0 * 230.0);
+                if !has_orbit && !has_blk && !has_shard && !has_repel {
+                    return 0.0;
+                }
+                let need_launch = has_orbit
+                    || has_repel
+                    || self.blocks.iter().any(|b| (b.pos - pos).len_sq() <= r2 && b.vel.dot(dir) < 420.0)
+                    || self.particles.iter().any(|p| p.kind == ParticleKind::EarthShard && (p.pos - pos).len_sq() <= r2 && p.vel.dot(dir) < 450.0);
+                let cost = if need_launch { 2.0 } else { 0.25 };
+                if !self.spend_chi(caster, cost) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 if self.benders[caster].crystal_armor > 0.0 {
                     let mut repelled = 0u32;
@@ -3390,7 +3556,6 @@ impl Arena {
                         life: 0.75,
                     });
                 }
-                let r = 310.0 * power.clamp(0.85, 1.3);
                 self.hurl_blocks(caster, pos, dir, r, 730.0 * power.clamp(0.85, 1.25));
                 if fired_orbit == 0 {
                     self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, r, 770.0 * power.clamp(0.85, 1.25));
@@ -3398,35 +3563,41 @@ impl Arena {
             }
             // 6: Sandstorm (Overdrive) | Continuous Rock / Gravel Stream (>>>)
             (Element::Earth, 6) => {
-                if !self.spend_chi(caster, 2.6) { return 0.0; }
+                let existing_near = self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 260.0);
+                let near_blk = self.blocks.iter().position(|b| !b.is_ice && (b.pos - pos).len() < 240.0);
+                let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
+                let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+                let can_dig = pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT && self.terrain_depth[col] < MAX_DIG_DEPTH - 8.0;
+                if power <= 1.3 && existing_near == 0 && near_blk.is_none() && !can_dig {
+                    return 0.0;
+                }
+                if !self.spend_chi(caster, 1.0) { return 0.0; }
                 self.benders[caster].cursor_dir = CursorDir::Push;
                 if power > 1.3 {
                     // SANDSTORM: swirling dust + gravel + wind blur that disrupts flight!
-                    self.mist_clouds.push(MistCloud { owner: caster, pos: cursor, radius: 135.0, ttl: 2.8 });
-                    if self.mist_clouds.len() > 4 { self.mist_clouds.remove(0); }
+                    let has_mist_near = self.mist_clouds.iter().any(|m| m.owner == caster && (m.pos - cursor).len_sq() < 90.0 * 90.0);
+                    if !has_mist_near {
+                        self.mist_clouds.push(MistCloud { owner: caster, pos: cursor, radius: 135.0, ttl: 2.8 });
+                        if self.mist_clouds.len() > 4 { self.mist_clouds.remove(0); }
+                    }
                     self.wind.add_impulse(cursor, dir * 320.0, 170.0);
                 }
                 let spd = 710.0 * power.clamp(0.85, 1.25);
                 // Rock Stream: launches EXISTING shards, OR chips shards off a nearby EarthBlock / excavatable soil (no free air-spawning!)
-                let existing_near = self.count_nearby_particles(&[ParticleKind::EarthShard], pos, 260.0);
                 if existing_near > 0 {
                     self.push_particles(caster, &[ParticleKind::EarthShard], pos, dir, 260.0, spd);
-                } else if let Some(bi) = self.blocks.iter().position(|b| !b.is_ice && (b.pos - pos).len() < 240.0) {
+                } else if let Some(bi) = near_blk {
                     let bpos = self.blocks[bi].pos;
                     self.blocks[bi].hp -= 12.0;
                     for k in 0..2 {
                         self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, bpos + dir * (k as f32 * 10.0), dir * spd, 7.8, 9999.0));
                     }
                     self.trim_particles();
-                } else if pos.x >= STAGE_LEFT && pos.x <= STAGE_RIGHT {
-                    let carve_x = self.safe_carve_x(pos.x, cursor.x, dir.x);
-                    let col = (((carve_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
-                    if self.terrain_depth[col] < MAX_DIG_DEPTH - 8.0 {
-                        self.terrain_depth[col] = (self.terrain_depth[col] + 10.0).min(MAX_DIG_DEPTH);
-                        let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 14.0);
-                        self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, origin, dir * spd + Vec2::new(0.0, -45.0), 7.8, 9999.0));
-                        self.trim_particles();
-                    }
+                } else if can_dig {
+                    self.terrain_depth[col] = (self.terrain_depth[col] + 10.0).min(MAX_DIG_DEPTH);
+                    let origin = Vec2::new(carve_x, FLOOR_Y + self.terrain_depth[col] - 14.0);
+                    self.particles.push(ElemParticle::new(caster, ParticleKind::EarthShard, origin, dir * spd + Vec2::new(0.0, -45.0), 7.8, 9999.0));
+                    self.trim_particles();
                 }
             }
 
@@ -4436,7 +4607,8 @@ impl Arena {
                 p.shield_orbit = 0.0;
                 let to_t = target - p.pos;
                 let mut acc = to_t * strength - p.vel * 5.2 + my_cvel * 3.4;
-                acc.y -= GRAVITY * 0.92;
+                let grav_cancel = if p.kind == ParticleKind::EarthShard { 1.02 } else { 0.92 };
+                acc.y -= GRAVITY * grav_cancel;
                 if swirl || my_shape == 2 {
                     let tang = Vec2::new(-to_t.y, to_t.x).normalized() * 340.0;
                     acc += tang;
@@ -4644,6 +4816,250 @@ impl Arena {
         instant_dmg
     }
 
+    #[inline]
+    fn can_carve_at(&self, target_x: f32) -> bool {
+        let x = target_x.clamp(STAGE_LEFT + 22.0, STAGE_RIGHT - 22.0);
+        let col = (((x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
+        self.terrain_depth[col] < MAX_DIG_DEPTH - 6.0
+    }
+
+    fn emit_earth_fusion_fx(&mut self, pos: Vec2, radius: f32, is_basalt: bool, shard_count: u16, label: &str) {
+        self.push_sfx(SfxEvent::Earth);
+        if !self.visual_fx {
+            return;
+        }
+        if self.earth_fusions.len() >= 8 {
+            self.earth_fusions.remove(0);
+        }
+        self.earth_fusions.push(EarthFusionFx {
+            pos,
+            radius,
+            life: 0.42,
+            max_life: 0.42,
+            is_basalt,
+            shard_count,
+        });
+        let burst_col = if is_basalt { [120, 148, 188] } else { [214, 174, 108] };
+        self.spawn_vfx_burst(pos, burst_col, (6 + shard_count as usize).min(16), 185.0);
+        self.screen_shake = (self.screen_shake + 2.4 + (shard_count as f32 * 0.22)).min(9.5);
+        self.floating_texts.push(FloatingText {
+            pos: pos + Vec2::new(0.0, -34.0),
+            text: label.to_string(),
+            color: if is_basalt { [164, 210, 255] } else { [232, 194, 118] },
+            life: 0.85,
+        });
+    }
+
+    /// Merges a dense cluster of `EarthShard`s gathered around `cursor` into a single `EarthBlock`
+    /// whose dimensions and HP scale proportionally with the collected shard mass (zero mass duplication).
+    fn try_assemble_earth_shards(&mut self, caster: usize, cursor: Vec2, is_overdrive: bool) -> bool {
+        const MAX_FUSE_SHARDS: usize = 32;
+        let mut cluster = [0usize; MAX_FUSE_SHARDS];
+        let mut n_cl = 0usize;
+
+        if is_overdrive {
+            let r2 = 115.0 * 115.0;
+            for (pi, p) in self.particles.iter().enumerate() {
+                if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 && (p.pos - cursor).len_sq() < r2 {
+                    cluster[n_cl] = pi;
+                    n_cl += 1;
+                    if n_cl == MAX_FUSE_SHARDS {
+                        break;
+                    }
+                }
+            }
+            if n_cl < 6 {
+                return false;
+            }
+        } else {
+            let core_r2 = 58.0 * 58.0;
+            let inflow_r2 = 128.0 * 128.0;
+            let mut core_cnt = 0usize;
+            let mut core_sum = Vec2::ZERO;
+            let mut inflow_cnt = 0usize;
+            for p in &self.particles {
+                if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 {
+                    let to_c = cursor - p.pos;
+                    let d2 = to_c.len_sq();
+                    if d2 < core_r2 {
+                        core_cnt += 1;
+                        core_sum += p.pos;
+                    } else if d2 < inflow_r2 && to_c.dot(p.vel) > 35.0 * d2.sqrt() {
+                        inflow_cnt += 1;
+                    }
+                }
+            }
+            if core_cnt < 5 || (inflow_cnt > 0 && core_cnt < 12) {
+                return false;
+            }
+            let centroid = core_sum * (1.0 / core_cnt as f32);
+            let gather_r2 = 78.0 * 78.0;
+            let tight_r2 = 50.0 * 50.0;
+            let mut tight_cnt = 0usize;
+            for (pi, p) in self.particles.iter().enumerate() {
+                if p.kind == ParticleKind::EarthShard && p.shield_orbit <= 0.0 {
+                    let d2 = (p.pos - centroid).len_sq();
+                    if d2 <= gather_r2 {
+                        if d2 <= tight_r2 {
+                            tight_cnt += 1;
+                        }
+                        cluster[n_cl] = pi;
+                        n_cl += 1;
+                        if n_cl == MAX_FUSE_SHARDS {
+                            break;
+                        }
+                    }
+                }
+            }
+            if n_cl < 5 || tight_cnt < 4 {
+                return false;
+            }
+        }
+
+        let cost = if is_overdrive { 3.5 } else { 2.5 };
+        if !self.spend_chi(caster, cost) {
+            return false;
+        }
+
+        let mut total_mass = 0.0f32;
+        let mut pos_sum = Vec2::ZERO;
+        let mut vel_sum = Vec2::ZERO;
+        let mut heat_sum = 0.0f32;
+        for &pi in &cluster[..n_cl] {
+            let p = &self.particles[pi];
+            let m_i = (p.radius / 7.8).powi(2).clamp(0.65, 1.55);
+            total_mass += m_i;
+            pos_sum += p.pos * m_i;
+            vel_sum += p.vel * m_i;
+            heat_sum += ((p.temp - 25.0) / 500.0).clamp(0.0, 1.0) * m_i;
+        }
+        for &pi in cluster[..n_cl].iter().rev() {
+            self.particles.swap_remove(pi);
+        }
+
+        let is_basalt = is_overdrive;
+        let area = (total_mass * 490.0).clamp(1800.0, 10200.0);
+        let w = (area * 1.08).sqrt().clamp(44.0, 102.0);
+        let h = (area / w).clamp(40.0, 94.0);
+        let hp_per_unit = if is_basalt { 82.0 } else { 48.0 };
+        let max_cap = if is_basalt { 960.0 } else { 780.0 };
+        let hp = (total_mass * hp_per_unit).clamp(190.0, max_cap);
+
+        let inv_m = 1.0 / total_mass.max(1e-3);
+        let mut mid_pos = pos_sum * inv_m;
+        if let Some(sy) = self.terrain_surface_at(mid_pos.x) {
+            mid_pos.y = mid_pos.y.min(sy - h * 0.5 - 1.0);
+        }
+        let avg_vel = vel_sum * inv_m;
+        let blk_vel = Vec2::new(avg_vel.x * 0.65, (avg_vel.y * 0.45 - 35.0).clamp(-160.0, 40.0));
+        let mut blk = EarthBlock::new(caster, mid_pos, blk_vel, w, h, hp, false, is_basalt);
+        blk.heat = (heat_sum * inv_m).clamp(0.0, 0.75);
+        self.blocks.push(blk);
+        if self.blocks.len() > MAX_EARTH_BLOCKS {
+            self.blocks.remove(0);
+        }
+
+        self.benders[caster].cursor_dir = CursorDir::Pull;
+        self.benders[caster].earth_sustain_active = true;
+        self.benders[caster].earth_sustain_pos = mid_pos;
+        self.benders[caster].earth_sustain_radius = w.max(h) * 0.85;
+        self.benders[caster].earth_cluster_count = n_cl as u16;
+        let label = if is_basalt {
+            "BASALT FUSION!"
+        } else if n_cl >= 9 {
+            "MEGA BOULDER!"
+        } else {
+            "EARTH FORGE!"
+        };
+        self.emit_earth_fusion_fx(mid_pos, w.max(h) * 0.95, is_basalt, n_cl as u16, label);
+        true
+    }
+
+    /// Welds pulled `EarthShard`s directly onto a held non-ice `EarthBlock` near `cursor`,
+    /// growing its dimensions and HP proportionally without duplicating shard mass.
+    fn try_accrete_shards_to_block(&mut self, caster: usize, cursor: Vec2) -> bool {
+        const MAX_ACCRETE: usize = 24;
+        let mut best_bi = None;
+        let mut best_d2 = 115.0 * 115.0;
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if blk.is_ice || blk.w * blk.h >= 102.0 * 94.0 - 40.0 {
+                continue;
+            }
+            let d2 = (blk.pos - cursor).len_sq();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_bi = Some(bi);
+            }
+        }
+        let Some(bi) = best_bi else {
+            return false;
+        };
+
+        let blk_pos = self.blocks[bi].pos;
+        let grab_r = self.blocks[bi].w.max(self.blocks[bi].h) * 0.55 + 24.0;
+        let grab_r2 = grab_r * grab_r;
+        let mut hits = [0usize; MAX_ACCRETE];
+        let mut n_hits = 0usize;
+        for (pi, p) in self.particles.iter().enumerate() {
+            if p.kind == ParticleKind::EarthShard
+                && p.shield_orbit <= 0.0
+                && (p.pos - blk_pos).len_sq() <= grab_r2
+            {
+                hits[n_hits] = pi;
+                n_hits += 1;
+                if n_hits == MAX_ACCRETE {
+                    break;
+                }
+            }
+        }
+        if n_hits == 0 {
+            return false;
+        }
+
+        let mut added_mass = 0.0f32;
+        let mut heat_sum = 0.0f32;
+        for &pi in &hits[..n_hits] {
+            let p = &self.particles[pi];
+            let m_i = (p.radius / 7.8).powi(2).clamp(0.65, 1.55);
+            added_mass += m_i;
+            heat_sum += ((p.temp - 25.0) / 500.0).clamp(0.0, 1.0) * m_i;
+        }
+        for &pi in hits[..n_hits].iter().rev() {
+            self.particles.swap_remove(pi);
+        }
+
+        let is_basalt = self.blocks[bi].is_basalt;
+        let hp_per_unit = if is_basalt { 82.0 } else { 48.0 };
+        let max_cap = if is_basalt { 960.0 } else { 780.0 };
+        let hp_gain = added_mass * hp_per_unit;
+        let new_area = (self.blocks[bi].w * self.blocks[bi].h + added_mass * 490.0).min(102.0 * 94.0);
+        let new_w = (new_area * 1.08).sqrt().clamp(44.0, 102.0);
+        let new_h = (new_area / new_w).clamp(40.0, 94.0);
+        let mut new_pos = self.blocks[bi].pos;
+        if let Some(sy) = self.terrain_surface_at(new_pos.x) {
+            new_pos.y = new_pos.y.min(sy - new_h * 0.5);
+        }
+
+        {
+            let blk = &mut self.blocks[bi];
+            blk.owner = caster;
+            blk.pos = new_pos;
+            blk.w = new_w;
+            blk.h = new_h;
+            blk.max_hp = (blk.max_hp + hp_gain).min(max_cap);
+            blk.hp = (blk.hp + hp_gain).min(blk.max_hp);
+            blk.heat = (blk.heat + (heat_sum / added_mass.max(1e-3)) * 0.25).clamp(0.0, 0.85);
+            blk.ttl = blk.ttl.max(14.0);
+        }
+        if n_hits >= 2 {
+            self.emit_earth_fusion_fx(new_pos, new_w.max(new_h) * 0.90, is_basalt, n_hits as u16, "EARTH MERGE!");
+        } else {
+            self.spawn_vfx_burst(new_pos, [214, 174, 108], 4, 130.0);
+            self.push_sfx(SfxEvent::Earth);
+        }
+        true
+    }
+
     pub fn carve_earth_block(&mut self, owner: usize, target_x: f32, w: f32, h: f32, dig_depth: f32, vel: Vec2) -> bool {
         let x = target_x.clamp(STAGE_LEFT + 22.0, STAGE_RIGHT - 22.0);
         let col = (((x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
@@ -4767,7 +5183,7 @@ impl Arena {
 
     /// Erupts a tall piercing stone spire out of the floor at `target_x`, launching & interrupting foes.
     pub fn trigger_seismic_spike(&mut self, caster: usize, target_x: f32) -> f32 {
-        if self.benders[caster].seismic_spike_cd > 0.0 || !self.spend_chi(caster, 6.5) {
+        if self.benders[caster].seismic_spike_cd > 0.0 || !self.spend_chi(caster, 3.6) {
             return 0.0;
         }
         self.benders[caster].seismic_spike_cd = 0.85;
@@ -7340,6 +7756,7 @@ impl Arena {
             let bv = self.benders[i].vel;
             self.benders[i].pos += bv * DT;
             self.benders[i].on_ground = false;
+            self.benders[i].earth_grounded = false;
             self.benders[i].riding_element = false;
             self.benders[i].on_ice = false;
 
@@ -7444,25 +7861,32 @@ impl Arena {
                 let dy = self.benders[i].pos.y - blk.pos.y;
                 let pen_x = hw - dx.abs();
                 let pen_y = hh - dy.abs();
-                if pen_x > 0.0 && pen_y > 0.0 {
-                    let top = blk.pos.y - blk.h * 0.5;
-                    if prev_foot <= top + 24.0 && dy < 0.0 {
-                        // True Earth-Surfing / Flying Boulder Support: strongly couples bender to lifted/moving rock platform!
-                        self.benders[i].pos.y = top - BENDER_H * 0.5;
-                        if blk.vel.y < -10.0 {
-                            let lift = blk.vel.y.clamp(-460.0, 0.0);
-                            self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (14.0 * DT).min(1.0);
-                        } else {
-                            self.benders[i].vel.y = blk.vel.y.min(0.0);
-                        }
-                        let x_couple = if blk.owner == i { 14.0 } else { 7.0 };
-                        self.benders[i].vel.x += (blk.vel.x - self.benders[i].vel.x) * (x_couple * DT).min(1.0);
-                        self.benders[i].on_ground = true;
-                        self.benders[i].riding_element = true;
-                        if blk.is_ice {
-                            self.benders[i].on_ice = true;
-                        }
-                    } else if pen_x < pen_y {
+                let top = blk.pos.y - blk.h * 0.5;
+                let flush_stand = pen_x > 0.0
+                    && pen_y >= -0.5
+                    && prev_foot <= top + 24.0
+                    && dy < 0.0
+                    && self.benders[i].vel.y >= blk.vel.y - 5.0;
+                if flush_stand {
+                    // True Earth-Surfing / Flying Boulder Support: strongly couples bender to lifted/moving rock platform!
+                    self.benders[i].pos.y = top - BENDER_H * 0.5;
+                    if blk.vel.y < -10.0 {
+                        let lift = blk.vel.y.clamp(-460.0, 0.0);
+                        self.benders[i].vel.y += (lift - self.benders[i].vel.y) * (14.0 * DT).min(1.0);
+                    } else {
+                        self.benders[i].vel.y = blk.vel.y;
+                    }
+                    let x_couple = if blk.owner == i { 14.0 } else { 7.0 };
+                    self.benders[i].vel.x += (blk.vel.x - self.benders[i].vel.x) * (x_couple * DT).min(1.0);
+                    self.benders[i].on_ground = true;
+                    self.benders[i].riding_element = true;
+                    if blk.is_ice {
+                        self.benders[i].on_ice = true;
+                    } else {
+                        self.benders[i].earth_grounded = true;
+                    }
+                } else if pen_x > 0.0 && pen_y > 0.0 {
+                    if pen_x < pen_y {
                         // Solid side wall push
                         let s = if dx >= 0.0 { 1.0 } else { -1.0 };
                         self.benders[i].pos.x += s * pen_x;
@@ -7577,6 +8001,7 @@ impl Arena {
                         self.benders[i].pos.y = surf_y - BENDER_H * 0.5;
                         self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
                         self.benders[i].on_ground = true;
+                        self.benders[i].earth_grounded = true;
                         let fcol = (((cur_x - STAGE_LEFT) / TERRAIN_COL_W).floor() as usize).min(TERRAIN_COLS - 1);
                         if self.surface_frost[fcol] > 0.35 {
                             self.benders[i].on_ice = true;
@@ -7612,6 +8037,7 @@ impl Arena {
                             self.benders[i].pos.y = center_surf - BENDER_H * 0.5;
                             self.benders[i].vel.y = self.benders[i].vel.y.min(0.0);
                             self.benders[i].on_ground = true;
+                            self.benders[i].earth_grounded = true;
                         }
                     }
                 }
