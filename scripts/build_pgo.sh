@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Profile-Guided Optimization (PGO) build helper for ElementaRL v0.18.0
+# Profile-Guided Optimization (PGO) build helper for ElementaRL v0.18.1
 # Requires: cargo install cargo-pgo && rustup component add llvm-tools-preview
 echo "[1/3] Building PGO-instrumented release binary..."
 cargo pgo build -- --release

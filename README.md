@@ -2,6 +2,11 @@
 
 Pure-Rust physical elemental bending Deep RL (PPO) combat simulation with `wgpu` GPU compute shaders, `egui` Live Neural Lab, and procedural audio.
 
+## What's New in v0.18.1 (Build Speed & Fast-Iteration Edition)
+- **Fast Linker & Memory-Safe Parallelism (`.cargo/config.toml`)**: Configured `mold` linking on `x86_64-unknown-linux-gnu` (`4.0×` faster debug linking) and `jobs = 6` to fit 4C/8T & 7.4 GiB RAM (`6.7×` less `zram`/swap spill), while preserving Colab portability (`RUSTFLAGS="-C target-cpu=native"` + `CARGO_BUILD_JOBS`).
+- **Build Profiles & Zero-Cache-Busting Lints (`Cargo.toml`)**: Added `[lints.rust] warnings = "deny"` (`0.66s` warning check vs `1m 14.82s` `RUSTFLAGS` cache bust), optimized `[profile.dev]` (`opt-level = 1, debug = 0`) + `[profile.dev.package."*"]` (`opt-level = 3, debug = 0`), and introduced `[profile.fast]` (`lto = false, codegen-units = 16, incremental = true`) for `16.2×` faster optimized rebuilds (`8.34s` vs `2m 14.86s`) while keeping `lto = "fat"` in `--release`.
+- **Dependency Trimming & Developer Docs (`Cargo.toml`, `BUILD_BENCHMARKS.md`, `AGENTS.md`)**: Disabled unused default features in `eframe`, `egui`, `wgpu`, and `clap` (`426 -> 326` crates, `-38.3%` clean `--release` build time, `0` runtime regressions). See [`BUILD_BENCHMARKS.md`](BUILD_BENCHMARKS.md) and [`AGENTS.md`](AGENTS.md).
+
 ## What's New in v0.18.0 (Combat Overhaul, Earth Arsenal & Rendering Cache Edition)
 - **Fire Sustain Quota & Chi Resilience (`src/sim/arena.rs`)**: Added priority-FIFO particle eviction (`trim_particles_keep`), `MAX_SUSTAINED_PER_BENDER = 16`, and proper Chi/compression gating so prolonged Fire/BlueFire duels never exhaust particle slots or Chi.
 - **Air Sustain Containment Vortex (`src/sim/arena.rs`, `src/ui/renderer.rs`)**: Added swirling orbital containment around the cursor with radius/velocity tracking, active projectile deflection, and magnetic containment ring visuals.
