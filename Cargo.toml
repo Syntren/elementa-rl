@@ -37,8 +37,26 @@ criterion = { version = "0.8", default-features = false, features = ["rayon", "c
 name = "benchmarks"
 harness = false
 
+[profile.dev]
+opt-level = 1
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+panic = "unwind"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[lints.rust]
+warnings = "deny"

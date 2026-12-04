@@ -121,3 +121,77 @@
 | `gui_frame/arena_v018_night` | 0.24 ms/frame | 4,139.3 FPS_cpu |
 | `gui_frame/podium_ceremony` | 0.08 ms/frame | 13,006.1 FPS_cpu |
 | `peak_rss_hwm` | 131.57 MB | — |
+
+
+---
+
+## Етап 1: Лінкер, профілі, гігієна кешу та паралелізм
+
+### 1.1. Швидкий лінкер (`mold`) у `.cargo/config.toml`
+
+Перевірено системні лінкери: встановлений **`mold 2.40.4`** (`/usr/bin/mold`), `lld` і `wild` відсутні. Налаштовано у `.cargo/config.toml`:
+```toml
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=native", "-C", "link-arg=-fuse-ld=mold"]
+```
+**Сумісність з Colab/CI:** `notebooks/ElementaRL_Colab_Trainer.ipynb` передає `RUSTFLAGS="-C target-cpu=native"`, що автоматично перевизначає секцію `rustflags` із `.cargo/config.toml`, тому Colab не потребує `mold` і збирається без помилок.
+
+| Сценарій (тільки `mold`, профіль без змін) | Бейзлайн (GNU `ld`) | З `mold 2.40.4` | Ефект |
+|---|---:|---:|---|
+| Чистий `cargo build` (`dev`) | 3m 08.86s (1.24 GiB) | **2m 04.51s** (1.03 GiB) | **-34.1%** часу; `bin` link `11.94s -> 2.97s` (4.0×) |
+| Інкрементальний `cargo test` (`dev` build+link) | 18.49s (1.24 GiB) | **10.31s** (585 MiB) | **-44.2%** часу компіляції/лінку, **-54.1%** Peak RSS |
+| Лінкування 4 тест-бінарників (`dev`) | `lib_test 4.02s`, `bin 15.65s`, `sim_tests 13.85s` | `1.57s` / `2.86s` / `3.17s` | **2.6×–5.5×** швидше лінкування |
+
+### 1.2. Усунення інвалідації кешу `RUSTFLAGS` (`[lints.rust]`)
+
+Додано у `Cargo.toml`:
+```toml
+[lints.rust]
+warnings = "deny"
+```
+Налаштування `[lints.rust]` діє **виключно на крейт `elementa-rl`** (усі залежності лишаються з `--cap-lints allow` і не перекомпілюються):
+
+| Перевірка на warnings (`-D warnings`) | До (`RUSTFLAGS="... -D warnings"`) | Після (`[lints.rust] warnings = "deny"`) |
+|---|---|---|
+| Перевірено крейтів на теплому кеші | **321** крейт | **1** (`elementa-rl` only) |
+| Час `cargo check --all-targets` | **1m 14.82s** (891 MiB RSS) | **2.44s** при зміні `Cargo.toml`, **0.66s** повторно |
+| Ловлення нового warning у `arena.rs` | Ловить після 1m 15s перебудови | Миттєво блокує з помилкою `-D warnings` |
+
+(`cargo-clippy` у системі не встановлений; перевірку виконує безпосередньо `rustc` для `lib`, `bin`, `tests` і `benches`).
+
+### 1.3. Оптимізація `[profile.dev]` + `[profile.dev.package."*"]` (з `mold`)
+
+Експериментальне порівняння варіантів `[profile.dev]` при `[profile.dev.package."*"] opt-level = 3, debug = 0`:
+
+| Конфігурація `[profile.dev]` | Інкрем. збірка тестів | Виконання 46 тестів | Повний `cargo test` | Peak RSS | Розмір `debug/elementa-rl` | Вердикт |
+|---|---:|---:|---:|---:|---:|---|
+| Бейзлайн (`opt=0, debug=full, ld`) | 18.49s | 32.49s | **52.12s** | 1.24 GiB | 368 MB | — |
+| `V1`: `opt=0, debug="line-tables-only"` | **2.92s** | 30.24s | 33.56s | 508 MiB | — | Відкинуто: власний код `sim` гальмує тести |
+| `V2`: `opt=1, debug="line-tables-only"` | 11.57s | **2.94s** | 14.63s | 569 MiB | 51 MB | Відкинуто: генерація DWARF line-tables уповільнює лінк у 2.7× |
+| `V3`: **`opt=1, debug=0` (обрано)** | **4.30s** | **4.05s** | **9.94s** | **420 MiB** | **35 MB** | **5.24× швидше, 3× менше RSS, бінарник 10.5× менший** |
+
+*Примітка:* чиста збірка `dev` при `[profile.dev.package."*"] opt-level = 3` зростає з `2m 04.51s` до `6m 52.78s` (через компіляцію всіх 426 крейтів з `opt-level = 3`, що буде вирішено у Етапі 2 обрізанням важких залежностей), проте далі кожен інкрементальний `cargo test` триває **9.94s** (`1.8 GB` у `.bench-target-1c`), а за потреби повних стектрейсів достатньо передати `CARGO_PROFILE_DEV_DEBUG=line-tables-only`.
+
+### 1.4. Швидкий робочий профіль `[profile.fast]`: `lto = false` проти `lto = "thin"`
+
+Профіль `[profile.fast]` успадковує `release` (`opt-level = 3`), задає `codegen-units = 16`, `incremental = true`, `panic = "unwind"` (спільний кеш для `build --profile fast`, `run --profile fast` і `test --profile fast` без другого кешу для `panic = "abort"`):
+
+| Варіант `[profile.fast]` | Чиста збірка | Інкрем. `build --profile fast` | Інкрем. `test --profile fast` | Peak RSS (інкрем.) | `sim_step/heavy` (`perf`) | `e2e_train/cpu` (`perf`) | Вердикт |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Бейзлайн `--release` (`lto="fat", cgu=1`) | 7m 01.04s | 2m 14.86s | 2m 51.55s | 1.52–1.66 GiB | 4,529 steps/s | 44,866 steps/s | Лишається для фіналу |
+| **`lto = false` (обрано)** | 4m 44.14s | **10.93s** (**12.3×**) | **16.88s** (11.98s+4.38s, **10.2×**) | **552–553 MiB** | **4,527 steps/s** (`220.91 us`) | 30,273 steps/s (`2.08M PPO trans/s`) | **Обрано для `[profile.fast]`** |
+| `lto = "thin"` (**відкинуто**) | 4m 10.90s | 1m 38.88s | 2m 56.94s (40,295 faults) | 864–873 MiB | 3,689 steps/s (`271.08 us`) | 21,544 steps/s | **Відкинуто:** у **9×–10.5× повільніше** інкрементально |
+
+### 1.5. Пам’ять і паралелізм (`jobs` на 4C/8T і 7.4 GiB RAM)
+
+Замір чистої збірки `cargo build --profile fast` (`lto = false`) з моніторингом системної RAM та swap/`zram0` кожні 0.25с:
+
+| `jobs` (`-j`) | Час (wall-clock) | CPU % | Sys RAM (старт → пік / Δ) | Swap/`zram` (старт → пік / Δ) | Peak RSS (1 proc) | Major page faults | Вердикт |
+|---:|---:|---:|---|---:|---:|---:|---|
+| `4` | 6m 20.71s | 362% | 3,880 → 5,393 MiB (+1,513 MiB) | 4,279 → 4,552 MiB (+274 MiB) | 1,142,864 KB | 8,663 | Повільніше на 36s |
+| **`6` (обрано)** | **5m 44.84s** | 506% | 3,629 → **5,754 MiB** (+2,125 MiB) | 4,369 → **4,538 MiB** (**+169 MiB**) | 1,114,704 KB | **10,222** | **Оптимум:** той же час, що `-j8`, але на **782 MiB** менший пік RAM і у **6.7×** менше swap |
+| `8` (дефолт) | 5m 41.30s | 553% | 4,087 → 6,536 MiB (+2,449 MiB) | 4,341 → 5,470 MiB (+1,129 MiB) | 1,102,976 KB | 91,362 | Надмірний тиск на RAM (`+1.1 GiB` у swap/`zram`) |
+
+- У `.cargo/config.toml` виставлено `jobs = 6`, а в `notebooks/ElementaRL_Colab_Trainer.ipynb` додано `CARGO_BUILD_JOBS={build_jobs}`, щоб багатоядерні VM у Colab не обмежувались локальним лімітом.
+- `sccache` та `cargo-nextest` не встановлені у системі.
+- Перевірено сумісність Етапу 1: `cargo check --all-targets` (`0` warnings), `cargo test --no-default-features` (`45/45` тестів за `3.40s`), та симуляція Colab (`RUSTFLAGS="-C target-cpu=native" CARGO_BUILD_JOBS=8 cargo check --no-default-features --features gpu`) — усе проходить без помилок.

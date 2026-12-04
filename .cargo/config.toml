@@ -1,2 +1,9 @@
 [build]
+# Cap parallel rustc jobs at 6 to fit 4C/8T & 7.4 GiB RAM without zram/swap thrashing.
+# Override on high-core CI/Colab machines with CARGO_BUILD_JOBS=$(nproc) or -j$(nproc).
+jobs = 6
 rustflags = ["-C", "target-cpu=native"]
+
+[target.x86_64-unknown-linux-gnu]
+# Use mold for fast linking on x86_64 Linux; Colab overrides RUSTFLAGS="-C target-cpu=native" so it remains portable.
+rustflags = ["-C", "target-cpu=native", "-C", "link-arg=-fuse-ld=mold"]
