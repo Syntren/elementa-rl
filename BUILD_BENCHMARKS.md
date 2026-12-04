@@ -195,3 +195,56 @@ warnings = "deny"
 - У `.cargo/config.toml` виставлено `jobs = 6`, а в `notebooks/ElementaRL_Colab_Trainer.ipynb` додано `CARGO_BUILD_JOBS={build_jobs}`, щоб багатоядерні VM у Colab не обмежувались локальним лімітом.
 - `sccache` та `cargo-nextest` не встановлені у системі.
 - Перевірено сумісність Етапу 1: `cargo check --all-targets` (`0` warnings), `cargo test --no-default-features` (`45/45` тестів за `3.40s`), та симуляція Colab (`RUSTFLAGS="-C target-cpu=native" CARGO_BUILD_JOBS=8 cargo check --no-default-features --features gpu`) — усе проходить без помилок.
+
+
+---
+
+## Етап 2: Аудит залежностей, фіч і структури модулів/крейтів
+
+### 2.1. Обрізання невикористаних фіч і залежностей (`Cargo.toml`, `Cargo.lock`)
+
+Аналіз `Cargo.toml` усіх ключових залежностей і реверсивного графу (`cargo tree -i`) виявив, що найбільше часу компіляції витрачалось на непотрібні для симуляції/GUI фічі за замовчуванням:
+
+- **`eframe`:** переведено на `default-features = false, features = ["default_fonts", "glow", "wayland", "x11"]`, що вимкнуло:
+  - `accesskit` (весь стек screen-reader + D-Bus: `accesskit_winit`, `accesskit_unix`, `atspi`, `atspi-common`, `atspi-proxies`, `zbus`, `zvariant`, `quick-xml 0.30`, `futures-*`, `async-*`, `nix` — раніше давали >286 CPU-с у `release`!);
+  - `web_screen_reader`;
+  - `winit/default` (`sctk-adwaita`, `tiny-skia`, `ab_glyph`).
+- **`egui`:** `default-features = false, features = ["default_fonts"]`.
+- **`wgpu`:** `default-features = false, features = ["wgsl", "dx12", "metal"]` — вимкнено `webgpu` (`naga/wgsl-out`), збережено Linux Vulkan/GLES, macOS Metal та Windows DX12/Vulkan.
+- **`clap`:** `default-features = false, features = ["std", "derive", "help", "usage", "error-context"]` — вимкнено `color` та `suggestions` (`anstream`, `anstyle-*`, `colorchoice`, `strsim`).
+- **`bytemuck`, `rand`, `serde`, `serde_json`, `wide`, `faer`, `rodio`:** явно зафіксовані `default-features = false` із мінімально потрібними фічами.
+- *Незведені транзитні дублікати:* `calloop` (`0.13/0.14`), `smithay-client-toolkit` (`0.19/0.20`), `glow` (`0.13/0.14`), `getrandom` (`0.2/0.4`), `equator` (`0.2/0.6`), `syn` (`1.0/2.0/3.0`) знаходяться всередині зовнішніх крейтів (`eframe`/`winit`/`wgpu`/`faer`) і не керуються фічами кореневого `Cargo.toml`.
+
+**Вплив на граф залежностей та чисту / інкрементальну збірку:**
+
+| Метрика | Після Етапу 1 (426 крейтів) | Після Етапу 2 (326 крейтів) | Покращення |
+|---|---:|---:|---|
+| Крейтів (`default` / `--no-default-features` / `gpu`) | 426 / 123 / 177 | **326 / 116 / 170** | **-100** крейтів (`-23.5%`), `-923` рядки `Cargo.lock` |
+| Чистий `cargo build --profile fast` (`-j6`) | 5m 44.84s | **4m 41.12s** | **-18.5%** (`-63.7s`) |
+| Чистий `cargo build --release` (`lto = "fat"`) | 7m 01.04s *(бейзлайн)* | **4m 19.86s** | **-38.3%** (`-2m 41s`), `bin` `158.42s -> 90.38s` |
+| Peak RSS / Major faults (`cargo build --release`) | 1.66 GiB / 193,549 | **1.36 GiB / 18,638** | **-18%** RSS, **10.4× менше** major faults |
+| Розмір `target/release` | 8.7 GiB *(бейзлайн)* | **1.1 GiB** | **7.9× менше** диску |
+| Інкрем. `cargo build --release` | 2m 14.86s *(бейзлайн)* | **1m 45.03s** | **-22.1%** |
+| Інкрем. `cargo check` (`default`) | 2.03s *(бейзлайн)* | **1.41s** | **-30.5%** |
+| Інкрем. `cargo test` (`dev`) | 9.94s *(Етап 1)* / 52.12s *(бейзлайн)* | **12.74s** (8.92s build + 3.76s run) | **4.1×** швидше бейзлайну (`516 MiB` RSS) |
+| Інкрем. `cargo test --profile fast` | 16.88s | **13.62s** (9.87s build + 3.48s run) | **-19.3%** vs Етап 1, **12.6×** vs бейзлайн |
+| Інкрем. `cargo build --profile fast` | 10.93s | **8.34s** | **-23.7%** vs Етап 1, **16.2×** vs бейзлайн |
+
+### 2.2. Оцінка структури збірки: `--no-default-features` проти Workspace-розділення
+
+1. **Ізоляція логіки без GUI (`--no-default-features`, 116 крейтів):**
+   - Чиста збірка `--profile fast --no-default-features`: **1m 47.65s** (`2.6×` швидше за `4m 41.12s` з GUI; `934 MiB` RSS, `2,906` major faults).
+   - Інкрементальний `cargo test --no-default-features` (`dev`): **11.15s** (`7.28s` build + `3.42s` run, **375 MiB** Peak RSS, `45/45` тестів; у режимі `cargo test` виконує всі логічні/RL/фізичні тести без `ui`).
+   - *Примітка про `criterion` (`[dev-dependencies]`):* перемикання між `cargo test --no-default-features` (вмикає `either/std` через `criterion`) і `cargo check --no-default-features` (без `dev-dependencies`) перекомпільовує спільні крейти; тому при ітераціях варто послідовно використовувати `cargo check --all-targets --no-default-features` (який теж включає `dev-dependencies` і має однаковий хеш фіч із `cargo test`).
+
+2. **Експериментальне порівняння: поточна структура (`lib` + тонкий `bin`) проти 2-крейтного Cargo Workspace (`elementa-core` + `elementa-rl`):**
+   Створено ізольований прототип Workspace (крейт `crates/elementa-core` для `sim + rl + tournament` без UI/audio, кореневий `elementa-rl` для `ui + bin + tests`) і виміряно інкрементальну правку 1 рядка в `arena.rs`:
+
+| Сценарій (правка 1 рядка в `arena.rs`) | Поточна (`lib` + `bin`) | Workspace (`elementa-core` + `elementa-rl`) | Різниця |
+|---|---:|---:|---|
+| Інкрем. `cargo check` | **1.41s** | 2.15s | Workspace на **+52% повільніше** |
+| Інкрем. `cargo test` (`dev` build) | **8.92s** | 10.44s | Workspace на **+17% повільніше** |
+| Інкрем. `cargo test --profile fast` | **13.62s** (9.87s+3.48s) | 17.21s (12.43s+4.49s) | Workspace на **+26% повільніше** |
+| Інкрем. `cargo build --profile fast` | **8.34s** | 14.96s | Workspace на **+79% повільніше** |
+
+**Висновок (розділення на Workspace відхилено):** оскільки `sim` і `rl` є upstream-залежностями для `ui`, бінарника та інтеграційних тестів, винесення їх в окремий крейт не ізолює правки `src/sim/` чи `src/rl/`, а навпаки додає послідовний запуск двох `rustc`-сесій, серіалізацію `.rmeta` і міжкрейтну мономорфізацію. Поточна структура `src/lib.rs` + тонкий `src/main.rs` разом із `--no-default-features` дає максимальну швидкість без ускладнення графу й без ризику для `Colab`.
